@@ -30,7 +30,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo install ciri-toolkit
 ```
 
-Alternatively, you can download a prebuilt binary from the [release page](https://bioinfo.ioz.ac.cn/git/zhangjy/CIRI-toolkit/releases), or build CIRI-toolkit from source:
+Alternatively, you can download a prebuilt binary from the [GitHub release page](https://github.com/Kevinzjy/CIRI-toolkit/releases), or build CIRI-toolkit from source:
 
 ```bash
 git clone https://bioinfo.ioz.ac.cn/git/zhangjy/CIRI-toolkit.git
@@ -43,10 +43,12 @@ cargo build --release
 
 ### Linux x86-64 static binaries
 
-Release assets are Linux x86-64 static binaries built with the configuration in
-`docker/`. Download and unpack a release tarball:
+Prebuilt Linux x86-64 static binaries are attached to each [GitHub
+release](https://github.com/Kevinzjy/CIRI-toolkit/releases). Download and
+verify a release tarball:
 
 ```bash
+sha256sum -c ciri-toolkit-*-linux-x86_64-musl.tar.gz.sha256
 tar -xzf ciri-toolkit-*-linux-x86_64-musl.tar.gz
 ./ciri --help
 ```

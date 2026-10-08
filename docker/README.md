@@ -85,6 +85,17 @@ The workflow fails early if the tag does not match the `Cargo.toml` version.
 If a job fails, re-run it from the GitHub Actions page: release creation and
 asset upload are both idempotent.
 
+## Verify a release download
+
+Each release asset has a matching `.sha256` checksum. From the directory with
+the downloaded files:
+
+```bash
+sha256sum -c ciri-toolkit-*-linux-x86_64-musl.tar.gz.sha256
+```
+
+Expected result is `ciri-toolkit-<version>-linux-x86_64-musl.tar.gz: OK`.
+
 ## Dry run
 
 To exercise the build on a real GitHub runner without publishing, trigger the
