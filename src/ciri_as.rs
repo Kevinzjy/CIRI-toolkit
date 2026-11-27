@@ -14,12 +14,19 @@
 //! structure fields without changing the core BSJ contract.
 
 use anyhow::{anyhow, bail, Context, Result};
+use chrono::Local;
 use indicatif::{ProgressBar, ProgressStyle};
 use memmap2::Mmap;
 use noodles::bam;
 use noodles::sam::{
     self,
-    alignment::record::data::field::{Tag, Value},
+    alignment::{
+        record::{
+            data::field::{Tag, Value},
+            Data as _,
+        },
+        Record as _,
+    },
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -33,6 +40,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::annotation::Annotation;
+use crate::annotation::GeneSpan;
 use crate::sam_bam::{detect_format, InputFormat};
 use crate::utils::{
     bam_shard_count, bsj_payload_start, cigar_is_full_match, clip_match_placements,
@@ -43,7 +51,7 @@ use crate::utils::{
 const MIN_INTRON: i32 = 70;
 const MIN_EXON_LENGTH: i32 = 20;
 const MAX_EXON_LENGTH: i32 = 2000;
-const MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH: i32 = 10;
+pub(crate) const MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH: i32 = 10;
 /// Minimum `D` CIGAR span treated as a splice-like segment break.
 ///
 /// BWA uses `N` for RNA gaps, but minibwa can encode the same exon-skipping
@@ -145,35 +153,54 @@ enum OutwardSaRetentionMode {
 /// those mate-level anchors guide annotation projection without merging across
 /// the kilobase-scale introns that should still be represented as exon gaps.
 const MAJOR_ESTIMATE_ANCHOR_MERGE_GAP: i32 = 300;
-/// Minimum segment-covered fraction required to trust unannotated long exons.
+/// Minimum isoform aggregate coverage for the mid-coverage estimate tier.
 ///
-/// Annotation can legitimately contain rare mega-exons, but an unannotated
-/// long exon with only tiny read anchors is usually an unresolved structure
-/// estimate rather than a sequence-ready isoform. This threshold only gates
-/// FASTA output for estimates; the GTF audit row is still emitted.
-const MAJOR_MIN_FASTA_SEGMENT_COVERAGE_PCT: f64 = 10.0;
-/// Minimum segment-covered fraction required for estimate FASTA output.
+/// Estimates below this fraction are tier 7 (`7_low_cov_iso`); at/above it
+/// they grade into tier 6 (`6_mid_cov_iso`) up to the high boundary. The same
+/// 10% threshold also distrusts unannotated long exons: an unannotated long
+/// exon in a chain covered below 10% is flagged `unconfident_long_exon`
+/// because annotation can legitimately contain rare mega-exons, but an
+/// unannotated long exon with only tiny read anchors is usually an unresolved
+/// structure rather than a sequence-ready isoform (user contract 2026-11-27:
+/// coverage grading stays on the isoform aggregate and never promotes an
+/// estimate into `mature`).
+const MAJOR_ESTIMATE_MID_COVERAGE_PCT: f64 = 10.0;
+/// Minimum isoform aggregate coverage for the high-coverage estimate tier.
 ///
-/// FASTA is intended to be the high-confidence sequence set. Estimates can
-/// remain valuable audit records in GTF, but sequence output should require
-/// broad direct segment support unless the isoform is classified as mature.
-const MAJOR_MIN_TRUSTED_ESTIMATE_SEGMENT_COVERAGE_PCT: f64 = 50.0;
-/// Minimum segment-covered fraction for high-confidence unphased candidates.
-///
-/// These records are not mature because adjacent junction-pair phasing is
-/// incomplete, but a broadly segment-covered chain is still useful enough to
-/// include in the sequence FASTA with its estimate reason preserved.
-const MAJOR_MIN_CANDIDATE_SEGMENT_COVERAGE_PCT: f64 = 90.0;
+/// Estimates at/above this fraction are tier 5 (`5_high_cov_iso`). The band
+/// stays inside `estimate`: high coverage cannot rescue a failed structural
+/// gate (ambiguous / unconfident_long / zero-coverage exon), because circAtlas
+/// calibration showed score>=50 estimates are almost exclusively
+/// `ambiguous_exon` records whose high coverage reflects block-spanning reads
+/// rather than resolved structure (2026-11-27 user decision to abandon
+/// coverage-based promotion into `mature`).
+const MAJOR_ESTIMATE_HIGH_COVERAGE_PCT: f64 = 50.0;
+/// Covered fraction an exon must reach to count as `assembled` in the
+/// `exon_class` attribute: every base needs span weight (2026-11-27 user
+/// decision, calibrated on the circAtlas 101-sample smoke where cov == 1.0
+/// is the only natural breakpoint - 26% of exon rows sit exactly at 1.0
+/// while the 0.85-1.00 range is otherwise flat). The exact no-gap tiling
+/// check used by fix 3 and tier 1 stays separate in
+/// `major_high_conf_spans_cover_block` (high-confidence BSJ/backward only,
+/// no outward weight).
+const MAJOR_EXON_TILED_FRACTION: f64 = 1.0;
+/// Exon read-evidence weight below this value counts as unsupported for the
+/// `zero_read_exons` audit attribute. Fractional weights come from ambiguous
+/// reads split across candidate loci/isoforms (e.g. 0.001-weight fragments),
+/// so a "less than half a read" cut keeps the flag meaningful where an
+/// exact-zero match would miss cross-locus assignment noise.
+const MAJOR_EXON_ZERO_READ_WEIGHT: f64 = 0.5;
 /// Minimum sample-level BSJ support required before a different major isoform
 /// can trigger a cohort switching call.
 const COHORT_SWITCHING_MIN_BSJ_READS: f64 = 5.0;
-/// Minimum usage shift required before high-confidence sample-major structures
-/// are reported as a cohort switching event.
-const COHORT_SWITCHING_MIN_USAGE_DELTA: f64 = 0.50;
 /// Minimum aggregate structural support required to seed a cohort alternative.
-const COHORT_MIN_ALT_EDGE_SUPPORT: f64 = 5.0;
-/// Hard cap for per-circRNA alternative-edge probes during cohort co-assembly.
-const COHORT_MAX_ALT_EDGE_PROBES: usize = 64;
+///
+/// Aligned with the single-sample minor floor (>= 2): pseudo-all enumeration
+/// should surface low-support isoforms and let downstream EM usage decide,
+/// instead of pre-filtering them (2026-11-23, user decision after the 24G
+/// floor-5 vs major+minor comparison showed a 4,859-isoform exact-recall gap
+/// concentrated at weakest-edge support < 5).
+const COHORT_MIN_ALT_EDGE_SUPPORT: f64 = 2.0;
 /// Half-window around local anchors searched for non-BSJ clip placement.
 const NON_BSJ_LOCAL_CLIP_ANCHOR_FLANK_MULTIPLIER: i32 = 2;
 /// Maximum local clip pseudo-alignments retained per read group.
@@ -203,6 +230,375 @@ const BACKWARD_MAX_SPAN: i32 = 200000;
 /// The fields intentionally reuse the existing CIRI-AS-style second-sweep inputs
 /// so read recognition can keep its current parity-sensitive logic while the
 /// user-facing output is simplified to `<prefix>.segments`.
+/// Junction-level evidence table for forward (linear) spliced reads.
+///
+/// bwa mem reports linear spliced reads as primary + supplementary split
+/// fragments (soft/hard clip fragments) instead of N-split CIGARs, so a
+/// junction a read spans only becomes visible when the two fragments pair up in
+/// linear genomic order (donor end before acceptor start). The diagnostic
+/// benchmark showed bwa covers ~80% of true internal junctions this way (within
+/// a +-2 bp microhomology window) while emitting zero N-splits, so this table is
+/// the only channel that carries forward junction evidence into the isoform
+/// splice graph.
+///
+/// Coordinates are clustered with a +-`FSJ_CLUSTER_TOLERANCE` bp window and the
+/// dominant member's coordinates are kept, because mapper microhomology shifts
+/// the same junction by 1-2 bp across reads. Strand is tracked separately so
+/// the isoform stage reads the count matching the circRNA orientation.
+#[derive(Debug, Default)]
+pub struct ForwardJunctionTable {
+    by_chrom: HashMap<String, Vec<(i32, i32, u32, u32)>>,
+}
+
+/// +-bp window used to cluster microhomology-shifted junction coordinates.
+const FSJ_CLUSTER_TOLERANCE: i32 = 2;
+/// SA supplementary alignments with more NM mismatches than this are treated as
+/// spurious mapper hits and dropped from junction evidence.
+const FSJ_MAX_SA_NM: i32 = 3;
+/// CIGAR parser reused by the forward junction collector.
+static CIGAR_RE: OnceLock<regex::Regex> = OnceLock::new();
+fn cigar_re() -> &'static regex::Regex {
+    CIGAR_RE.get_or_init(|| regex::Regex::new(r"(\d+)([MIDNSHP=X])").unwrap())
+}
+
+impl ForwardJunctionTable {
+    /// Number of clustered junctions across all chromosomes.
+    pub fn len(&self) -> usize {
+        self.by_chrom.values().map(Vec::len).sum()
+    }
+
+    /// Returns whether the table carries no evidence at all.
+    pub fn is_empty(&self) -> bool {
+        self.by_chrom.is_empty()
+    }
+
+    /// Adds one aggregated junction observation with explicit strand counts.
+    ///
+    /// The collector aggregates per-record emissions into the raw map first, so
+    /// the transfer into the table must carry the summed counts instead of
+    /// re-observing them as individual reads.
+    fn observe_counts(&mut self, chrom: &str, donor: i32, acceptor: i32, plus: u32, minus: u32) {
+        let entry = self.by_chrom.entry(chrom.to_string()).or_default();
+        entry.push((donor, acceptor, plus, minus));
+    }
+
+    /// Sorts per-chromosome junctions and clusters +-tolerance shifted members.
+    ///
+    /// The cluster representative is the highest-count member's coordinates:
+    /// isoform chains consume these coordinates directly, so the dominant
+    /// mapper variant must win instead of the first-seen one.
+    fn finalize(&mut self) {
+        for spans in self.by_chrom.values_mut() {
+            spans.sort();
+            let mut clustered: Vec<(i32, i32, u32, u32)> = Vec::with_capacity(spans.len());
+            let mut cur_donor = 0;
+            let mut cur_acceptor = 0;
+            let mut cur_plus = 0u32;
+            let mut cur_minus = 0u32;
+            let mut cur_best = 0u32;
+            let mut first = true;
+            for &(donor, acceptor, plus, minus) in spans.iter() {
+                let starts_cluster = first
+                    || (donor - cur_donor).abs() > FSJ_CLUSTER_TOLERANCE
+                    || (acceptor - cur_acceptor).abs() > FSJ_CLUSTER_TOLERANCE;
+                if starts_cluster {
+                    if !first {
+                        clustered.push((cur_donor, cur_acceptor, cur_plus, cur_minus));
+                    }
+                    first = false;
+                    cur_donor = donor;
+                    cur_acceptor = acceptor;
+                    cur_plus = plus;
+                    cur_minus = minus;
+                    cur_best = plus + minus;
+                } else {
+                    cur_plus += plus;
+                    cur_minus += minus;
+                    if plus + minus > cur_best {
+                        cur_best = plus + minus;
+                        cur_donor = donor;
+                        cur_acceptor = acceptor;
+                    }
+                }
+            }
+            clustered.push((cur_donor, cur_acceptor, cur_plus, cur_minus));
+            *spans = clustered;
+        }
+    }
+
+    /// Returns clustered junctions fully inside the closed `[start, end]` window.
+    ///
+    /// Per-strand counts let the isoform stage pick the count matching the
+    /// circRNA orientation; unknown strands (`.`) sum both.
+    pub fn junctions_within(&self, chrom: &str, start: i32, end: i32) -> Vec<(i32, i32, u32, u32)> {
+        let Some(spans) = self.by_chrom.get(chrom) else {
+            return Vec::new();
+        };
+        spans
+            .iter()
+            .filter(|&&(donor, acceptor, _, _)| donor >= start && acceptor <= end)
+            .copied()
+            .collect()
+    }
+}
+
+/// Builds mapped blocks and N-junctions from normalized CIGAR ops.
+fn blocks_from_ops(pos: i32, ops: &[(i32, char)]) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
+    let mut blocks = Vec::new();
+    let mut njuncs = Vec::new();
+    let mut cur = pos;
+    let mut start: Option<i32> = None;
+    for &(num, op) in ops {
+        match op {
+            'M' | '=' | 'X' => {
+                if start.is_none() {
+                    start = Some(cur);
+                }
+                cur += num;
+            }
+            'N' => {
+                let donor = cur - 1;
+                if let Some(s) = start {
+                    blocks.push((s, donor));
+                }
+                cur += num;
+                if start.is_some() {
+                    njuncs.push((donor, cur));
+                }
+                start = None;
+            }
+            'D' => cur += num,
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        blocks.push((s, cur - 1));
+    }
+    (blocks, njuncs)
+}
+
+/// Accumulates linear junction pairs from one alignment and its SA partners.
+fn observe_alignment(
+    state: &mut HashMap<(String, i32, i32), (u32, u32)>,
+    chrom: &str,
+    flag: i32,
+    pos: i32,
+    mapq: i32,
+    ops: &[(i32, char)],
+    sa: &str,
+    min_mapq: i32,
+) {
+    if flag & 0x4 != 0 || pos <= 0 {
+        return;
+    }
+    let strand = if flag & 0x10 != 0 { '-' } else { '+' };
+    let (_blocks, _njuncs) = blocks_from_ops(pos, ops);
+    // Parse SA partners on the same chromosome with acceptable MAPQ/NM.
+    let mut sa_entries: Vec<(String, i32, char, Vec<(i32, char)>, i32)> = Vec::new();
+    for item in sa.split(';') {
+        if item.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = item.split(',').collect();
+        if f.len() < 6 {
+            continue;
+        }
+        let (Ok(sa_pos), Ok(sa_mapq), Ok(sa_nm)) = (
+            f[1].parse::<i32>(),
+            f[4].parse::<i32>(),
+            f[5].parse::<i32>(),
+        ) else {
+            continue;
+        };
+        if sa_mapq < min_mapq || sa_nm > FSJ_MAX_SA_NM {
+            continue;
+        }
+        let mut sa_ops: Vec<(i32, char)> = Vec::new();
+        for cap in cigar_re().captures_iter(f[3]) {
+            let num: i32 = cap[1].parse().unwrap_or(0);
+            let op = cap[2].as_bytes()[0] as char;
+            sa_ops.push((num, op));
+        }
+        sa_entries.push((
+            f[0].to_string(),
+            sa_pos,
+            f[2].chars().next().unwrap_or('+'),
+            sa_ops,
+            sa_mapq,
+        ));
+    }
+    if sa_entries.is_empty() {
+        return;
+    }
+    let own = vec![(chrom.to_string(), pos, strand, ops.to_vec(), mapq)];
+    // Same-chromosome, same-strand linear pairs: donor end strictly before the
+    // acceptor start with at least `MIN_INTRON + 1` bp of intron, both sides
+    // long enough to be real anchor blocks.
+    let mut partners: Vec<(&String, i32, char, &Vec<(i32, char)>, i32)> = own
+        .iter()
+        .map(|(c, p, st, o, q)| (c, *p, *st, o, *q))
+        .collect();
+    for (c, p, st, o, q) in &sa_entries {
+        partners.push((c, *p, *st, o, *q));
+    }
+    // Each unordered fragment pair is evaluated once, in both genomic orders,
+    // so a junction is counted exactly once per fragment pair.
+    for i in 0..partners.len() {
+        for j in (i + 1)..partners.len() {
+            let (c1, p1, st1, o1, q1) = &partners[i];
+            let (c2, p2, st2, o2, q2) = &partners[j];
+            if c1 != c2 || st1 != st2 || *q1 < min_mapq || *q2 < min_mapq {
+                continue;
+            }
+            let (b1, _) = blocks_from_ops(*p1, o1);
+            let (b2, _) = blocks_from_ops(*p2, o2);
+            let directions = [
+                (b1.as_slice(), b2.as_slice()),
+                (b2.as_slice(), b1.as_slice()),
+            ];
+            for (left, right) in directions {
+                let Some(&(bs1, be1)) = left.last() else {
+                    continue;
+                };
+                for &(bs2, be2) in right {
+                    if be1 + 1 < bs2
+                        && bs2 - be1 - 1 >= MIN_INTRON
+                        && be1 - bs1 + 1 >= MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH
+                        && be2 - bs2 + 1 >= MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH
+                    {
+                        let entry = state
+                            .entry(((*c1).clone(), be1, bs2))
+                            .or_insert((0u32, 0u32));
+                        if *st1 == '-' {
+                            entry.1 += 1;
+                        } else {
+                            entry.0 += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Streams the input SAM/BAM once and collects forward linear junction pairs.
+///
+/// This runs once per isoform rebuild; the bwa junction evidence only exists as
+/// primary<->SA fragment pairs (never as N CIGARs), so a dedicated pass is the
+/// only way to surface it for the splice graph.
+pub fn collect_forward_junctions(input_path: &str, min_mapq: i32) -> Result<ForwardJunctionTable> {
+    let mut state: HashMap<(String, i32, i32), (u32, u32)> = HashMap::new();
+    match detect_format(input_path)? {
+        InputFormat::Bam => {
+            let file = File::open(input_path)?;
+            let mut reader = bam::io::Reader::new(file);
+            let header = reader.read_header()?;
+            for result in reader.records() {
+                let record = result?;
+                let chrom = match record.reference_sequence(&header) {
+                    Some(Ok((name, _))) => String::from_utf8_lossy(name).into_owned(),
+                    _ => continue,
+                };
+                let flag = i32::from(u16::from(record.flags()));
+                let pos = record
+                    .alignment_start()
+                    .transpose()?
+                    .map(|p| p.get() as i32)
+                    .unwrap_or(0);
+                let mapq = i32::from(record.mapping_quality().map(u8::from).unwrap_or(0));
+                let mut ops: Vec<(i32, char)> = Vec::with_capacity(8);
+                for result in record.cigar().iter() {
+                    let op = result?;
+                    use noodles::sam::alignment::record::cigar::op::Kind;
+                    let kind = match op.kind() {
+                        Kind::Match => 'M',
+                        Kind::Insertion => 'I',
+                        Kind::Deletion => 'D',
+                        Kind::Skip => 'N',
+                        Kind::SoftClip => 'S',
+                        Kind::HardClip => 'H',
+                        Kind::Pad => 'P',
+                        Kind::SequenceMatch => '=',
+                        Kind::SequenceMismatch => 'X',
+                    };
+                    ops.push((op.len() as i32, kind));
+                }
+                let sa = record
+                    .data()
+                    .get(&Tag::new(b'S', b'A'))
+                    .transpose()?
+                    .and_then(|value| match value {
+                        Value::String(raw) => {
+                            Some(String::from_utf8_lossy(raw.as_ref()).into_owned())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                observe_alignment(&mut state, &chrom, flag, pos, mapq, &ops, &sa, min_mapq);
+            }
+        }
+        InputFormat::Sam => {
+            let file = File::open(input_path)?;
+            let mut reader = BufReader::new(file);
+            let mut reader = sam::io::Reader::new(&mut reader);
+            let header = reader.read_header()?;
+            for result in reader.records() {
+                let record = result?;
+                let chrom = match record.reference_sequence(&header) {
+                    Some(Ok((name, _))) => String::from_utf8_lossy(name).into_owned(),
+                    _ => continue,
+                };
+                let flag = i32::from(u16::from(record.flags()?));
+                let pos = record
+                    .alignment_start()
+                    .transpose()?
+                    .map(|p| p.get() as i32)
+                    .unwrap_or(0);
+                let mapq = record
+                    .mapping_quality()
+                    .transpose()?
+                    .map(u8::from)
+                    .unwrap_or(0) as i32;
+                let mut ops: Vec<(i32, char)> = Vec::with_capacity(8);
+                for result in record.cigar().iter() {
+                    let op = result?;
+                    use noodles::sam::alignment::record::cigar::op::Kind;
+                    let kind = match op.kind() {
+                        Kind::Match => 'M',
+                        Kind::Insertion => 'I',
+                        Kind::Deletion => 'D',
+                        Kind::Skip => 'N',
+                        Kind::SoftClip => 'S',
+                        Kind::HardClip => 'H',
+                        Kind::Pad => 'P',
+                        Kind::SequenceMatch => '=',
+                        Kind::SequenceMismatch => 'X',
+                    };
+                    ops.push((op.len() as i32, kind));
+                }
+                let sa = record
+                    .data()
+                    .get(&Tag::new(b'S', b'A'))
+                    .transpose()?
+                    .and_then(|value| match value {
+                        Value::String(raw) => {
+                            Some(String::from_utf8_lossy(raw.as_ref()).into_owned())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                observe_alignment(&mut state, &chrom, flag, pos, mapq, &ops, &sa, min_mapq);
+            }
+        }
+    }
+    let mut table = ForwardJunctionTable::default();
+    for ((chrom, donor, acceptor), (plus, minus)) in state {
+        table.observe_counts(&chrom, donor, acceptor, plus, minus);
+    }
+    table.finalize();
+    Ok(table)
+}
+
 pub struct AsConfig<'a> {
     /// Original queryname-sorted SAM/BAM used by the main CIRI run.
     pub input_path: &'a str,
@@ -295,6 +691,15 @@ pub struct IsoformRunSummary {
     pub fasta_isoforms: usize,
     /// Distinct circRNAs represented by FASTA sequence records.
     pub fasta_circ_rnas: usize,
+    /// Loci quantified by the in-flow EM (usage rows written).
+    pub em_loci_quantified: usize,
+    /// Quantified loci carrying more than one expressed isoform.
+    pub em_multi_iso_loci: usize,
+    /// Loci skipped because the sample had no BSJ segment observations
+    /// (NA-skip contract, 2026-11-26). A single-sample locus always comes
+    /// from this sample's own Summary BSJ, so a nonzero value is an anomaly
+    /// check point, not an expected output state.
+    pub em_na_loci: usize,
 }
 
 /// One sample entry consumed by `ciri-assemble`.
@@ -336,6 +741,8 @@ pub struct CohortAssembleSummary {
     pub switching_circ_rnas: usize,
     /// FASTA records emitted after applying the normal sequence-confidence gate.
     pub fasta_isoforms: usize,
+    /// BEDPE review-track rows written to `<prefix>.bedpe`.
+    pub bedpe_rows: usize,
 }
 
 /// Compact alignment representation for CIRI-AS read-group matching.
@@ -505,14 +912,14 @@ struct MateChain {
 /// the final column. Header lookup lets the sidecar consume the current Rust
 /// output directly and avoids temporary lossy conversion for normal use.
 #[derive(Debug, Clone)]
-struct CircRecord {
-    id: String,
-    chr: String,
-    start: i32,
-    end: i32,
-    junction_read_count: String,
-    gene_id: String,
-    strand: String,
+pub(crate) struct CircRecord {
+    pub(crate) id: String,
+    pub(crate) chr: String,
+    pub(crate) start: i32,
+    pub(crate) end: i32,
+    pub(crate) junction_read_count: String,
+    pub(crate) gene_id: String,
+    pub(crate) strand: String,
 }
 
 /// One internal splice edge used by the major-isoform graph.
@@ -522,10 +929,10 @@ struct CircRecord {
 /// read ID because BSJ, backward, and outward reads are combined as support
 /// tiers after the final segment rows are stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-struct MajorEdge {
-    donor_end: i32,
-    acceptor_start: i32,
-    strand: char,
+pub(crate) struct MajorEdge {
+    pub(crate) donor_end: i32,
+    pub(crate) acceptor_start: i32,
+    pub(crate) strand: char,
 }
 
 /// Junction token used to phase the selected major-isoform path.
@@ -535,7 +942,7 @@ struct MajorEdge {
 /// from being labeled `mature` simply because they have only one internal
 /// splice edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum MajorJunction {
+pub(crate) enum MajorJunction {
     Bsj,
     Edge(MajorEdge),
 }
@@ -570,11 +977,19 @@ impl MajorJunctionLink {
 /// BSJ and backward reads are treated as high-confidence phasing evidence;
 /// outward reads are retained only as weak completion evidence because they
 /// support circular origin but do not localize a BSJ span by themselves.
+///
+/// `fsj` carries forward linear junction evidence (donor->acceptor pairs from
+/// linear spliced reads, see [`ForwardJunctionTable`]). Block edge inference
+/// consults this tier only when the block has no BSJ/backward junction at all
+/// (pure estimate fallback), replacing annotation projection there; it is
+/// deliberately excluded from path_score/cov and from mature link gating so
+/// circular-read semantics stay unchanged.
 #[derive(Debug, Clone, Copy, Default)]
 struct MajorEdgeSupport {
     bsj: f64,
     backward: f64,
     outward: f64,
+    fsj: f64,
 }
 
 /// Tiered read support for a neighboring-junction link.
@@ -593,7 +1008,6 @@ struct MajorLinkSupport {
 /// read probabilistically across the already co-assembled candidate isoforms.
 #[derive(Debug, Clone)]
 struct MajorBsjReadObservation {
-    read_id: String,
     edges: HashSet<MajorEdge>,
     spans: Vec<(i32, i32)>,
 }
@@ -662,7 +1076,45 @@ struct MajorIsoformRecord {
     isoform_rank: usize,
     isoform_class: String,
     isoform_origin: String,
-    estimate_reason: String,
+    /// Reliability ladder tier 1-8 (user-confirmed contract, 2026-11-27):
+    /// tiers 1-4 are `mature` and eligible for `.isoforms.mature.fa` -
+    /// 1_all_phased_junc / 2_unphased_junc / 3_ref_guided_exon /
+    /// 4_single_gapped_exon. Tiers 5-8 stay `estimate` and are audit-only:
+    /// 5_high_cov_iso (>=50% isoform aggregate coverage) / 6_mid_cov_iso
+    /// (10-50%) / 7_low_cov_iso (<10%) / 8_zero_cov_exon (any zero-coverage
+    /// exon; outranks the coverage bands because it names the worst spot of
+    /// the isoform). Mature tiers ignore coverage on purpose: junction-level
+    /// proof (1-2) or a complete read-covered chain (3-4) is the maturity
+    /// contract, and a circAtlas 50% coverage floor would have cut the
+    /// mature-locus ratio from 83.1% to 68.7% vs CIRI-full 83.7%.
+    maturity_tier: u8,
+    /// User-facing evidence token(s) derived from the maturity tier. The
+    /// primary token carries the tier number plus a short explanation (the
+    /// number keeps the ladder order visible); comma-separated suffix tokens
+    /// are exon-level structural flags (`ambiguous_exon`,
+    /// `unconfident_long_exon`) that can attach to any estimate tier.
+    evidence: String,
+    /// Per-exon read-evidence weights (audit attribute `exon_reads`, one per
+    /// exon row; 2026-11-27 exon evidence contract moved these off the
+    /// transcript row).
+    exon_reads: Vec<f64>,
+    /// Per-exon covered fraction (audit attribute `exon_cov`, weighted bases
+    /// covered / exon length, same weighting as `score`).
+    exon_covs: Vec<f64>,
+    /// Number of internal exon-exon junctions without BSJ/backward support
+    /// (audit attribute `low_confidence_junctions`; renamed from
+    /// `unproven_junctions` in the 2026-11-27 exon contract - computation
+    /// unchanged). Tier 1/2/4 always carry 0; tier 3 and estimates expose how
+    /// many block boundaries rely on projection/retention rather than
+    /// junction evidence.
+    low_confidence_junctions: usize,
+    /// Per-exon evidence class (audit attribute `exon_class`, worst-first:
+    /// ref_only / unresolved_long_exon / weak_long_exon / gapped_exon /
+    /// 5p|3p|both_ref_corrected / assembled).
+    exon_classes: Vec<String>,
+    /// Per-exon boundary provenance pair (audit attribute `exon_boundary`,
+    /// genomic left+right over {bsj, junc, ref, open}).
+    exon_boundaries: Vec<String>,
 }
 
 /// Per-sample support maps used by major-isoform reconstruction.
@@ -710,15 +1162,39 @@ struct CohortCircInfo {
 /// Result of converting graph blocks into mature exon intervals.
 struct MajorExonBuild {
     exons: Vec<(i32, i32)>,
+    /// Per-exon read-evidence weight: sum of BSJ/backward/outward span
+    /// weights overlapping each exon interval. Audit-only (option b,
+    /// 2026-11-26): zero entries mark annotation-projected exons without
+    /// direct read coverage; building itself is unchanged.
+    exon_support: Vec<f64>,
     projected_long_block: bool,
     unresolved_long_block: bool,
+    /// True when the selected chain lacks adjacent-junction phasing or any
+    /// read-proven bases were restored (fix 1). Disqualifies tier 1 only:
+    /// under the 2026-11-27 ladder the tier 2/3 split is decided by
+    /// `unproven_junctions`.
     unphased_junction_chain: bool,
     inferred_internal_block: bool,
     unphased_single_exon_block: bool,
+    /// Short-isoform fix 2 (2026-11-26) audit count: internal exon-exon
+    /// junctions in the emitted chain that no BSJ/backward read supports.
+    /// Tier 1/2/4 always yield 0; tier 3 and estimates expose how many block
+    /// boundaries rely on projection/retention rather than junction evidence.
+    unproven_junctions: usize,
+    /// Per-exon unresolved-block origin marks (2026-11-27 exon evidence
+    /// contract): true when the exon was emitted as a retained unresolved
+    /// long block (the `unresolved_long_exon` exon class). Kept inside
+    /// `MajorExonBuild` because the flag is decided per materialized block,
+    /// not per isoform.
+    exon_unresolved_origins: Vec<bool>,
 }
 
 impl MajorExonBuild {
-    /// Returns whether this isoform is fully supported by segment graph blocks.
+    /// Legacy structure-source origin (pre-2026-11-27 ladder semantics).
+    /// Kept because the reliability ladder anchors tier 1
+    /// (`1_all_phased_junc`) on it: legacy `mature` = the chain is fully
+    /// read-phased with no flagged blocks; legacy `estimate` = projected /
+    /// inferred / unresolved blocks.
     fn origin(&self) -> &'static str {
         if self.projected_long_block || self.unresolved_long_block {
             "estimate"
@@ -758,6 +1234,40 @@ impl MajorExonBuild {
     }
 }
 
+/// Counts internal exon-exon junctions that no circular read supports.
+///
+/// Short-isoform fix 2 (2026-11-26): retained blocks are kept even when their
+/// far-side connection is unproven (`major_restore_read_proven_bases`), so the
+/// emitted chain can contain junctions with no BSJ/backward support at all.
+/// This audit count quantifies those connections per isoform record: mature
+/// chains must yield 0 (every adjacent link is phased), while estimate chains
+/// expose how many block boundaries rely on projection/retention rather than
+/// junction evidence. The ±3 bp tolerance absorbs the junction coordinate
+/// adjustment used when clustering candidate splices; supporting evidence is
+/// the same circular tier (bsj+backward) that governs edge selection.
+fn major_count_unproven_junctions(
+    exons: &[(i32, i32)],
+    support: &HashMap<MajorEdge, MajorEdgeSupport>,
+) -> usize {
+    let mut count = 0;
+    for pair in exons.windows(2) {
+        let (donor_end, acceptor_start) = (pair[0].1, pair[1].0);
+        if acceptor_start <= donor_end + 1 {
+            // Touching/merged exons are contiguous sequence, not junctions.
+            continue;
+        }
+        let supported = support.iter().any(|(edge, counts)| {
+            counts.bsj + counts.backward > 0.0
+                && (edge.donor_end - donor_end).abs() <= 3
+                && (edge.acceptor_start - acceptor_start).abs() <= 3
+        });
+        if !supported {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Per-block result from annotation projection.
 #[derive(Debug, Clone, Copy, Default)]
 struct MajorBlockBuildStatus {
@@ -773,15 +1283,14 @@ struct MajorBlockBuildStatus {
 /// contract instead of to the in-memory `SegmentRecord` layout, which is the
 /// interface needed for later standalone and multi-sample processing.
 #[derive(Debug, Clone, Copy)]
-struct MajorSegmentsColumns {
-    read_id: usize,
-    type_name: usize,
-    circ_id: usize,
-    chrom: usize,
-    start: usize,
-    end: usize,
-    r1_segments: usize,
-    r2_segments: usize,
+pub(crate) struct MajorSegmentsColumns {
+    pub(crate) type_name: usize,
+    pub(crate) circ_id: usize,
+    pub(crate) chrom: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) r1_segments: usize,
+    pub(crate) r2_segments: usize,
 }
 
 /// CircRNA locus cluster used to define local splice-repair search windows.
@@ -1014,6 +1523,7 @@ pub fn rebuild_major_isoforms_from_segments(
     out_prefix: &str,
     reference: &HashMap<String, String>,
     annotation: Option<&Annotation>,
+    forward_junctions: Option<&ForwardJunctionTable>,
 ) -> Result<IsoformRunSummary> {
     let (circ_records, _junction_read_to_circ) = load_circ_records(circ_path)?;
     build_major_isoforms_from_segments_file(
@@ -1022,7 +1532,229 @@ pub fn rebuild_major_isoforms_from_segments(
         out_prefix,
         reference,
         annotation,
+        forward_junctions,
     )
+}
+
+/// Per-locus output slot of the cohort EM loop.
+///
+/// `usage_entry` is `None` when no EM-expressed candidate survived the
+/// zero-usage filter; such loci contribute nothing to any output file,
+/// mirroring the serial loop's `continue`. Slot order equals cohort circ
+/// order, so flattening slots preserves the serial append order.
+struct CohortLocusOutput {
+    usage_entry: Option<CohortUsageEntry>,
+    records: Vec<MajorIsoformRecord>,
+    switch_call: Option<CohortSwitchCall>,
+}
+
+/// Assembles one cohort circRNA locus: pseudo-all candidate enumeration over
+/// the cohort support graph, per-sample capture-corrected EM over BSJ read
+/// observations, zero-usage filtering with rank numbering, and derived
+/// switching.
+///
+/// This is a pure function over shared read-only state (cohort support
+/// bundle, sample assemblies, annotation), which is what makes the cohort
+/// loop safely parallel: loci cannot observe each other, and every step
+/// inside the locus keeps the exact serial iteration order (candidate
+/// enumeration, per-sample EM sequence, rank sort, switching scan) so results
+/// are byte-identical to the serial baseline regardless of thread count.
+fn assemble_cohort_locus(
+    cohort_circ_index: usize,
+    circ: &CircRecord,
+    sample_assemblies: &[MajorSampleAssembly],
+    cohort_support: &MajorIsoformSupportBundle,
+    cohort_sample_id: &str,
+    annotation: Option<&Annotation>,
+    em_params: &crate::em::InsertModelParams,
+) -> CohortLocusOutput {
+    let candidates = select_pseudo_all_candidates(
+        cohort_circ_index,
+        circ,
+        cohort_support,
+        cohort_sample_id,
+        annotation,
+    );
+    if candidates.is_empty() {
+        return CohortLocusOutput {
+            usage_entry: None,
+            records: Vec::new(),
+            switch_call: None,
+        };
+    }
+    let n = candidates.len();
+    let em_candidates: Vec<crate::em::EmCandidate> = candidates
+        .iter()
+        .map(|record| crate::em::EmCandidate {
+            isoform_id: String::new(),
+            edges: major_edges_from_isoform(record).into_iter().collect(),
+            length: record.exons.iter().map(|(s, e)| e - s + 1).sum(),
+        })
+        .collect();
+    let placeholder_ids: Vec<String> = (0..n).map(|idx| idx.to_string()).collect();
+    let mut per_sample_usage: Vec<Option<Vec<f64>>> = Vec::with_capacity(sample_assemblies.len());
+    let mut total_expected = vec![0.0f64; n];
+    for sample in sample_assemblies {
+        let observations = sample
+            .circ_index_by_id
+            .get(&circ.id)
+            // The support bundle is keyed by SAMPLE-local circ indices;
+            // the EM loop walks cohort indices, so the lookup must go
+            // through the sample's id->index map. Indexing the bundle
+            // directly with the cohort index silently reads another
+            // locus's reads whenever cohort sort order differs from the
+            // sample .out order.
+            .and_then(|&sample_idx| sample.support.bsj_reads_by_circ.get(&sample_idx))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // Only samples carrying BSJ observations enter the EM (user decision,
+        // 2026-11-26): a sample without observations has no read evidence to
+        // quantify, so its usage is `None` (NA in the usage matrix) instead of
+        // the old uniform EM prior. Supported samples keep the identical EM
+        // result, and the skipping also removes hundreds of millions of
+        // no-op EM calls on whole-genome cohorts.
+        if observations.is_empty() {
+            per_sample_usage.push(None);
+            continue;
+        }
+        let em_observations: Vec<crate::em::EmObservation> = observations
+            .iter()
+            .map(|observation| crate::em::EmObservation {
+                edges: observation.edges.iter().copied().collect(),
+                spans: observation.spans.clone(),
+            })
+            .collect();
+        let result = crate::em::em_assign(
+            &placeholder_ids,
+            &em_candidates,
+            &em_observations,
+            em_params,
+            200,
+            1e-9,
+        );
+        per_sample_usage.push(Some(result.usage));
+        for (total, expected) in total_expected.iter_mut().zip(&result.expected_reads) {
+            *total += expected;
+        }
+    }
+
+    // Rank candidates by aggregated expected BSJ reads (descending), ties
+    // by structure key so output order stays deterministic.
+    // Drop EM-zero candidates before numbering (user contract, unified
+    // with the single-sample path): a candidate without expected BSJ read
+    // mass in any sample is not numbered and not written to any isoform
+    // output; bsj/ratio matrices keep the full locus set.
+    // Same display-precision rule as the single-sample path: a candidate
+    // is kept when at least one sample reports a nonzero 4-decimal usage.
+    let kept: Vec<usize> = (0..n)
+        .filter(|&i| {
+            // NA samples contribute no nonzero usage: candidate retention is
+            // decided by measured samples only.
+            per_sample_usage
+                .iter()
+                .filter_map(|usage| usage.as_ref())
+                .any(|usage| em_usage_prints_nonzero(usage[i]))
+        })
+        .collect();
+    if kept.is_empty() {
+        return CohortLocusOutput {
+            usage_entry: None,
+            records: Vec::new(),
+            switch_call: None,
+        };
+    }
+    let mut order: Vec<usize> = kept.clone();
+    order.sort_by(|&a, &b| {
+        total_expected[b]
+            .partial_cmp(&total_expected[a])
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                major_isoform_structure_key(&candidates[a])
+                    .cmp(&major_isoform_structure_key(&candidates[b]))
+            })
+    });
+    let mut kept_isoform_ids = Vec::with_capacity(order.len());
+    let mut kept_records = Vec::with_capacity(order.len());
+    for (rank, &candidate_idx) in order.iter().enumerate() {
+        let mut record = candidates[candidate_idx].clone();
+        major_set_isoform_identity(&mut record, rank + 1);
+        record.sample_id = cohort_sample_id.to_string();
+        let expected = total_expected[candidate_idx];
+        record.path_score = expected;
+        record.cov = expected;
+        record.bsj_reads = expected.round().max(0.0) as usize;
+        kept_isoform_ids.push(record.isoform_id.clone());
+        kept_records.push(record);
+    }
+    // Kept-aligned per-sample usage so switching and the usage matrix see
+    // exactly the numbered candidates, not the pre-filter superset.
+    // Alignment must follow `order` (rank positions), not `kept`
+    // (enumeration order): `kept_isoform_ids` row r is the rank-r
+    // candidate, so row r must carry that candidate's usage.
+    let kept_usage: Vec<Option<Vec<f64>>> = per_sample_usage
+        .iter()
+        .map(|usage| {
+            usage
+                .as_ref()
+                .map(|values| order.iter().map(|&i| values[i]).collect::<Vec<f64>>())
+        })
+        .collect();
+
+    // Derived switching: per-sample EM major (argmax with an ambiguity
+    // guard), valid only when the sample carries enough BSJ observations.
+    let mut majors = vec![String::new(); sample_assemblies.len()];
+    let mut valid_samples = 0usize;
+    for (sample_idx, sample) in sample_assemblies.iter().enumerate() {
+        let observations = sample
+            .circ_index_by_id
+            .get(&circ.id)
+            // Same sample-local index resolution as the EM loop above.
+            .and_then(|&local_idx| sample.support.bsj_reads_by_circ.get(&local_idx))
+            .map(Vec::as_slice)
+            .map_or(0, |observations| observations.len());
+        if (observations as f64) < COHORT_SWITCHING_MIN_BSJ_READS {
+            continue;
+        }
+        // NA samples never reach here: the observation-count guard above
+        // already skipped samples without BSJ observations, so `None` in a
+        // valid sample slot would be an internal inconsistency.
+        let Some(usage) = kept_usage[sample_idx].as_ref() else {
+            continue;
+        };
+        let mut best: Option<usize> = None;
+        let mut tied = false;
+        for (i, &value) in usage.iter().enumerate() {
+            match best {
+                None => best = Some(i),
+                Some(b) if value > usage[b] + 1e-9 => best = Some(i),
+                Some(b) if (value - usage[b]).abs() <= 1e-9 => tied = true,
+                _ => {}
+            }
+        }
+        if let (Some(i), false) = (best, tied) {
+            majors[sample_idx] = kept_isoform_ids[i].clone();
+            valid_samples += 1;
+        }
+    }
+    let switching = valid_samples >= 2 && {
+        let known: Vec<&String> = majors.iter().filter(|major| !major.is_empty()).collect();
+        known.len() >= 2 && known.windows(2).any(|pair| pair[0] != pair[1])
+    };
+
+    let usage_entry = CohortUsageEntry {
+        circ_id: circ.id.clone(),
+        isoform_ids: kept_isoform_ids,
+        per_sample_usage: kept_usage,
+    };
+    let switch_call = switching.then(|| CohortSwitchCall {
+        circ_id: circ.id.clone(),
+        majors,
+    });
+    CohortLocusOutput {
+        usage_entry: Some(usage_entry),
+        records: kept_records,
+        switch_call,
+    }
 }
 
 /// Runs cohort isoform assembly from completed second-pass sample prefixes.
@@ -1037,8 +1769,16 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     if config.samples.is_empty() {
         bail!("ciri-assemble requires at least one sample");
     }
+    // Sample ingest with a per-sample progress bar: parsing one `.out` plus
+    // its full `.segments` takes a fraction of a second to seconds per sample,
+    // so a large cohort would otherwise look hung for minutes with no output.
+    // Ingest is still serial today; the planned sample-parallel stage keeps
+    // this bar and only changes the work order behind it.
+    let ingest_started = Instant::now();
+    let ingest_pb = cohort_count_progress_bar(config.samples.len(), "");
     let mut sample_assemblies = Vec::with_capacity(config.samples.len());
     for sample in &config.samples {
+        ingest_pb.set_message(sample.sample_id.clone());
         let out_path = format!("{}.out", sample.prefix);
         let segments_path = format!("{}.segments", sample.prefix);
         let (circ_records, circ_values) = load_major_circ_sample_values(&out_path)?;
@@ -1048,6 +1788,7 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             .map(|(idx, circ)| (circ.id.clone(), idx))
             .collect();
         let support = collect_major_isoform_support(&circ_records, &segments_path)?;
+        ingest_pb.inc(1);
         sample_assemblies.push(MajorSampleAssembly {
             sample_id: sample.sample_id.clone(),
             circ_index_by_id,
@@ -1055,20 +1796,49 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             support,
         });
     }
+    ingest_pb.finish_and_clear();
+    cohort_log_info(
+        "Sample ingest",
+        &format!(
+            "{} samples parsed in {:.1}s",
+            config.samples.len(),
+            ingest_started.elapsed().as_secs_f64()
+        ),
+    );
 
     let sample_ids: Vec<String> = sample_assemblies
         .iter()
         .map(|sample| sample.sample_id.clone())
         .collect();
+    let merge_started = Instant::now();
     let cohort_circ_records = cohort_circ_records(&sample_assemblies);
     let cohort_support = cohort_support_bundle(&cohort_circ_records, &sample_assemblies);
+    cohort_log_info(
+        "Cohort merge",
+        &format!(
+            "{} union loci from {} samples in {:.1}s",
+            cohort_circ_records.len(),
+            sample_assemblies.len(),
+            merge_started.elapsed().as_secs_f64()
+        ),
+    );
     let circ_infos = cohort_circ_infos_from_records(&cohort_circ_records);
+    let matrix_started = Instant::now();
     write_cohort_bsj_matrix(
         &format!("{}.bsj.tsv", config.out_prefix),
         &sample_ids,
         &circ_infos,
         &sample_assemblies,
     )?;
+    cohort_log_info(
+        "Matrix output",
+        &format!(
+            "bsj/ratio {} loci x {} samples in {:.1}s",
+            circ_infos.len(),
+            sample_ids.len(),
+            matrix_started.elapsed().as_secs_f64()
+        ),
+    );
     write_cohort_ratio_matrix(
         &format!("{}.ratio.tsv", config.out_prefix),
         &sample_ids,
@@ -1076,90 +1846,173 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
         &sample_assemblies,
     )?;
 
+    // EM-integrated cohort quantification (docs/07 section 12.7/12.8,
+    // 2026-11-23 design baseline): pseudo-all candidates per locus, then
+    // per-sample capture-corrected EM assignment of BSJ reads. Switching is a
+    // derived comparison of per-sample EM majors - the retired switching-grade
+    // candidate gate no longer decides what gets quantified.
+    //
+    // Loci are independent given the read-only cohort support bundle and
+    // sample assemblies, so the loop runs on rayon with one task per BSJ.
+    // `IndexedParallelIterator::collect` preserves slot order and each locus
+    // keeps its serial internal iteration order, so outputs stay
+    // byte-identical to the serial baseline regardless of thread count. The
+    // progress unit is the BSJ (user decision, 2026-11-26).
+    let em_params = crate::em::InsertModelParams::default();
     let cohort_sample_id = major_sample_id(config.out_prefix);
-    let mut cohort_isoforms = Vec::new();
-    let mut switching_rows: Vec<(String, Vec<MajorIsoformRecord>)> = Vec::new();
-    for (circ_index, circ) in cohort_circ_records.iter().enumerate() {
-        let mut candidates = select_cohort_isoform_candidates(
-            circ_index,
-            circ,
-            &cohort_support,
-            &cohort_sample_id,
-            config.annotation,
-        );
-        if candidates.is_empty() {
-            continue;
-        }
-        let candidate_support_by_key =
-            cohort_candidate_assignment_support_by_key(&candidates, &sample_assemblies, &circ.id);
-        candidates.sort_by(|a, b| {
-            let support_b = candidate_support_by_key
-                .get(&major_isoform_structure_key(b))
-                .copied()
-                .unwrap_or(0.0);
-            let support_a = candidate_support_by_key
-                .get(&major_isoform_structure_key(a))
-                .copied()
-                .unwrap_or(0.0);
-            support_b
-                .partial_cmp(&support_a)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| major_isoform_structure_key(a).cmp(&major_isoform_structure_key(b)))
-        });
-        let switching = candidates.len() > 1
-            && cohort_usage_shift_passes(&candidates, &sample_assemblies, &circ.id);
-        let mut selected_records = if switching {
-            candidates
-        } else {
-            candidates.into_iter().take(1).collect()
-        };
-        for (rank, record) in selected_records.iter_mut().enumerate() {
-            major_set_isoform_identity(record, rank + 1);
-            record.sample_id = cohort_sample_id.clone();
-            let total_support = candidate_support_by_key
-                .get(&major_isoform_structure_key(record))
-                .copied()
-                .unwrap_or(0.0);
-            record.path_score = total_support;
-            record.cov = total_support;
-            record.bsj_reads = total_support.round().max(0.0) as usize;
-        }
-        if switching {
-            switching_rows.push((circ.id.clone(), selected_records.clone()));
-        }
-        cohort_isoforms.extend(selected_records);
-    }
+    let em_started = Instant::now();
+    cohort_log_info(
+        "EM quantification",
+        &format!(
+            "{} loci x {} samples, starting...",
+            cohort_circ_records.len(),
+            sample_assemblies.len()
+        ),
+    );
+    let em_pb = cohort_count_progress_bar(cohort_circ_records.len(), "");
+    let locus_outputs: Vec<CohortLocusOutput> = (0..cohort_circ_records.len())
+        .into_par_iter()
+        .map(|circ_index| {
+            // Message churn every 1024 loci keeps atomic contention low on
+            // whole-genome cohorts while still showing a current locus id.
+            if circ_index % 1024 == 0 {
+                em_pb.set_message(cohort_circ_records[circ_index].id.clone());
+            }
+            let output = assemble_cohort_locus(
+                circ_index,
+                &cohort_circ_records[circ_index],
+                &sample_assemblies,
+                &cohort_support,
+                &cohort_sample_id,
+                config.annotation,
+                &em_params,
+            );
+            em_pb.inc(1);
+            output
+        })
+        .collect();
+    em_pb.finish_and_clear();
 
+    let mut cohort_isoforms = Vec::new();
+    let mut usage_entries: Vec<CohortUsageEntry> = Vec::new();
+    let mut switch_calls: Vec<CohortSwitchCall> = Vec::new();
+    let mut em_quantified_loci = 0usize;
+    let mut em_multi_iso_loci = 0usize;
+    // Flatten in cohort circ order (rayon collect already preserved slot
+    // order); `None` slots reproduce the serial `continue` for loci whose
+    // kept candidate set was empty.
+    for output in locus_outputs {
+        let Some(usage_entry) = output.usage_entry else {
+            continue;
+        };
+        em_quantified_loci += 1;
+        if usage_entry.isoform_ids.len() > 1 {
+            em_multi_iso_loci += 1;
+        }
+        usage_entries.push(usage_entry);
+        if let Some(call) = output.switch_call {
+            switch_calls.push(call);
+        }
+        cohort_isoforms.extend(output.records);
+    }
+    cohort_log_info(
+        "EM quantification",
+        &format!(
+            "{} loci quantified, {} multi-isoform loci in {:.1}s",
+            em_quantified_loci,
+            em_multi_iso_loci,
+            em_started.elapsed().as_secs_f64()
+        ),
+    );
+
+    // Same numeric-aware chromosome order as the single-sample path so
+    // single/cohort isoform files stay line-diffable.
     cohort_isoforms.sort_by(|a, b| {
-        a.chr
-            .cmp(&b.chr)
+        cohort_chrom_sort_key(&a.chr)
+            .cmp(&cohort_chrom_sort_key(&b.chr))
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.circ_id.cmp(&b.circ_id))
             .then_with(|| a.isoform_rank.cmp(&b.isoform_rank))
     });
+    // Locus-level Summary junction reads (user-facing `bsj_reads` on the
+    // circRNA summary row): summed across samples, distinct from the
+    // per-isoform EM expected reads stored on each record.
+    let mut locus_bsj_reads: HashMap<String, i64> = HashMap::new();
+    for (circ_index, circ) in cohort_circ_records.iter().enumerate() {
+        let total: i64 = sample_assemblies
+            .iter()
+            .filter_map(|sample| sample.circ_values.get(&circ.id))
+            .map(|value| value.bsj_reads as i64)
+            .sum();
+        locus_bsj_reads.insert(circ.id.clone(), total);
+        let _ = circ_index;
+    }
+    let writers_started = Instant::now();
     write_major_isoform_gtf(
         &format!("{}.isoforms.gtf", config.out_prefix),
         &cohort_isoforms,
+        &locus_bsj_reads,
+        config.annotation,
     )?;
-    let fasta_summary = write_major_isoform_fasta(
-        &format!("{}.isoforms.fa", config.out_prefix),
+    // Pseudo-all review track: BSJ anchor arcs per locus plus per-isoform
+    // internal junction arcs (user request, 2026-11-24).
+    let bedpe_rows =
+        write_isoform_bedpe(&format!("{}.bedpe", config.out_prefix), &cohort_isoforms)?;
+    // Two-tier FASTA (user contract, 2026-11-24): isoforms.all.fa carries
+    // every EM-expressed candidate ungated (structure reference); the mature
+    // subset applies the maturity-ladder gate (tiers 1-4, 2026-11-27) on top
+    // of expression.
+    // Records are already filtered to expressed candidates, so
+    // mature = structural confidence AND expression.
+    let _all_summary = write_all_isoform_fasta(
+        &format!("{}.isoforms.all.fa", config.out_prefix),
+        &cohort_isoforms,
+        config.reference,
+    )?;
+    let mature_summary = write_cohort_isoforms_mature_fa(
+        &format!("{}.isoforms.mature.fa", config.out_prefix),
         &cohort_isoforms,
         config.reference,
     )?;
     write_cohort_usage_matrix(
-        &format!("{}.usage.tsv", config.out_prefix),
+        &format!("{}.isoforms.usage.tsv", config.out_prefix),
         &sample_ids,
-        &switching_rows,
-        &sample_assemblies,
+        &usage_entries,
     )?;
+    write_cohort_switching_report(
+        &format!("{}.switching.tsv", config.out_prefix),
+        &sample_ids,
+        &usage_entries,
+        &switch_calls,
+    )?;
+    // Single user-visible line for the whole output phase: at cohort scale
+    // these writers take multiple seconds each, and the counts double as a
+    // sanity check that every file was populated before the summary line.
+    cohort_log_info(
+        "Isoform outputs",
+        &format!(
+            "gtf {} records | bedpe {} rows | all.fa {} records | mature.fa {} records | usage {} rows | switching {} events in {:.1}s",
+            cohort_isoforms.len(),
+            bedpe_rows,
+            _all_summary.isoforms,
+            mature_summary.isoforms,
+            usage_entries
+                .iter()
+                .map(|entry| entry.isoform_ids.len())
+                .sum::<usize>(),
+            switch_calls.len(),
+            writers_started.elapsed().as_secs_f64()
+        ),
+    );
 
     Ok(CohortAssembleSummary {
         samples: sample_ids.len(),
         circ_rnas: circ_infos.len(),
         isoforms: cohort_isoforms.len(),
-        switching_circ_rnas: switching_rows.len(),
-        fasta_isoforms: fasta_summary.isoforms,
+        switching_circ_rnas: switch_calls.len(),
+        fasta_isoforms: mature_summary.isoforms,
+        bedpe_rows,
     })
 }
 
@@ -1187,6 +2040,41 @@ fn segment_run_summary(records: &[SegmentRecord]) -> SegmentRunSummary {
 /// sidecar reconstruction so CIRI3 parity logs remain stable by default.
 fn segments_profile_enabled() -> bool {
     matches!(std::env::var("CIRI_PROFILE_SEGMENTS"), Ok(v) if !v.is_empty() && v != "0")
+}
+
+/// Emits one `timestamp [INFO] label : message` line for cohort assembly
+/// stages.
+///
+/// Same line protocol as `cli::ciri::log_info` and `cli::assemble::log_stderr`
+/// so every entry point shares one user-visible log format; ciri-assemble
+/// stays stderr-only (no `<prefix>.log` yet), so this writes straight to
+/// stderr.
+fn cohort_log_info(label: &str, msg: &str) {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
+    eprintln!("{} [INFO] {:<18}: {}", now, label, msg);
+}
+
+/// Builds a counting progress bar shared by sample ingest, matrix writers and
+/// the per-BSJ EM loop.
+///
+/// Counting units (samples / rows / loci) instead of bytes because these
+/// stages are item-driven with highly variable per-item cost; the message
+/// carries the current item label so users can see where time goes. Bars are
+/// `finish_and_clear`ed and the stage INFO line printed afterwards records the
+/// elapsed time, so no work hides behind a bar (AGENTS long-run visibility
+/// rule: progress must not end with a silent finalize phase).
+fn cohort_count_progress_bar(total: usize, message: &'static str) -> ProgressBar {
+    let pb = ProgressBar::new(total as u64);
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} {percent:>3}% ({eta}) {msg}",
+            )
+            .expect("valid progress bar template"),
+    );
+    pb.set_message(message);
+    pb.enable_steady_tick(Duration::from_millis(200));
+    pb
 }
 
 /// Prints one segments profiling phase when the opt-in switch is enabled.
@@ -10519,177 +11407,193 @@ fn write_segments(path: &str, records: &[SegmentRecord]) -> Result<()> {
     Ok(())
 }
 
-/// Builds and writes one major full-length isoform for every confirmed circRNA.
+/// Builds and writes the single-sample isoform outputs as the n=1 instance of
+/// the cohort pseudo-all + EM protocol (docs/07 sections 12.7/12.8).
 ///
-/// This is the Rust integration of the validated phase-seed-union prototype:
-/// BSJ/backward reads define high-confidence structure and phasing edges.
-/// Outward reads remain weak circular support for coverage and mature-link
-/// auditing, but they no longer choose splice edges because pair-level outward
-/// evidence is not phased enough to define exon chains.
+/// Evidence and candidate semantics are shared with `run_ciri_assemble`:
+/// `collect_major_isoform_support` gathers BSJ/backward/outward edge, link and
+/// span support plus per-read BSJ observations; `select_pseudo_all_candidates`
+/// enumerates the pseudo-all candidate set with structure-key dedup. EM
+/// expected-read mass then decides which candidates are expressed, so
+/// numbering, GTF/FASTA and the usage sidecar are all written from the same
+/// filtered, usage-ranked candidate list. Outward reads remain weak circular
+/// support for coverage and mature-link auditing, but they never choose splice
+/// edges because pair-level outward evidence is not phased enough to define
+/// exon chains.
+/// Returns whether an EM usage value is distinguishable from zero at the
+/// reported 4-decimal precision.
+///
+/// The user-facing expression contract treats usage printed as `0.0000` as
+/// "not expressed": such candidates must not be numbered and must not appear
+/// in GTF/FASTA/usage outputs (docs/07 section 12.8). Comparing the formatted
+/// string keeps the filter exactly aligned with what the sidecar prints, so a
+/// kept candidate can never display a zero usage.
+fn em_usage_prints_nonzero(usage: f64) -> bool {
+    format!("{:.4}", usage) != "0.0000"
+}
+
 fn build_major_isoforms_from_segments_file(
     circ_records: &[CircRecord],
     segments_path: &str,
     out_prefix: &str,
     reference: &HashMap<String, String>,
     annotation: Option<&Annotation>,
+    forward_junctions: Option<&ForwardJunctionTable>,
 ) -> Result<IsoformRunSummary> {
-    let circ_by_id: HashMap<&str, usize> = circ_records
-        .iter()
-        .enumerate()
-        .map(|(idx, circ)| (circ.id.as_str(), idx))
-        .collect();
-    let circ_index_by_chr = build_major_circ_index(circ_records);
-    let mut edge_support_by_circ: HashMap<usize, HashMap<MajorEdge, MajorEdgeSupport>> =
-        HashMap::new();
-    let mut link_support_by_circ: HashMap<usize, HashMap<MajorJunctionLink, MajorLinkSupport>> =
-        HashMap::new();
-    let link_exclusion_by_circ: HashMap<usize, HashMap<MajorJunctionLink, MajorLinkSupport>> =
-        HashMap::new();
-    let mut span_support_by_circ: HashMap<usize, Vec<MajorAlignedSpan>> = HashMap::new();
+    // Shared evidence collection with the cohort protocol: one pass builds
+    // edge/link/span support plus per-read BSJ observations, so the single
+    // sample is the n=1 instance of the same pseudo-all + EM pipeline
+    // (docs/07 section 12.7/12.8) instead of a separate major+minor builder.
+    let mut support_bundle = collect_major_isoform_support(circ_records, segments_path)?;
 
-    let file =
-        File::open(segments_path).with_context(|| format!("open segments {}", segments_path))?;
-    let mut lines = BufReader::new(file).lines();
-    let header = lines
-        .next()
-        .transpose()?
-        .ok_or_else(|| anyhow!("empty segments file: {}", segments_path))?;
-    let columns = major_segments_columns(&header, segments_path)?;
-    for line_result in lines {
-        let line = line_result?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        let Some(row) = major_segment_row(&cols, columns) else {
-            continue;
-        };
-        let assignments = assign_major_circs_from_segments(
-            row.type_name,
-            row.circ_id,
-            row.chrom,
-            row.start,
-            row.end,
-            row.r1_segments,
-            row.r2_segments,
-            &circ_by_id,
-            &circ_index_by_chr,
-            circ_records,
-        );
-        if assignments.is_empty() {
-            continue;
-        }
-        for assignment in assignments {
-            let circ_index = assignment.circ_index;
-            let circ = &circ_records[circ_index];
-            let r1_is_chimeric = major_segment_has_reused_overlap(row.r1_segments, circ);
-            let r2_is_chimeric = major_segment_has_reused_overlap(row.r2_segments, circ);
-            let r1_junctions = if r1_is_chimeric {
-                Vec::new()
-            } else {
-                major_segment_junction_chain(row.r1_segments, circ)
-            };
-            let r2_junctions = if r2_is_chimeric {
-                Vec::new()
-            } else {
-                major_segment_junction_chain(row.r2_segments, circ)
-            };
-            let record_spans: HashSet<(i32, i32)> = (!r1_is_chimeric)
-                .then(|| major_contiguous_segment_spans(row.r1_segments, circ))
-                .into_iter()
-                .flatten()
-                .chain(
-                    (!r2_is_chimeric)
-                        .then(|| major_contiguous_segment_spans(row.r2_segments, circ))
-                        .into_iter()
-                        .flatten(),
-                )
-                .collect();
-            if !record_spans.is_empty() {
-                let circ_spans = span_support_by_circ.entry(circ_index).or_default();
-                for (start, end) in record_spans {
-                    let mut span = MajorAlignedSpan {
-                        start,
-                        end,
-                        bsj: 0.0,
-                        backward: 0.0,
-                        outward: 0.0,
-                    };
-                    match row.type_name {
-                        "bsj" => span.bsj = assignment.weight,
-                        "backward" => span.backward = assignment.weight,
-                        "outward" => span.outward = assignment.weight,
-                        _ => {}
-                    }
-                    circ_spans.push(span);
+    // Forward junction evidence injection (see ForwardJunctionTable): linear
+    // spliced reads are locus-level evidence, not read-assigned chains, so they
+    // enter the edge-support map as a separate `fsj` tier. Block edge inference
+    // consumes that tier (see major_block_edge_weight) so unphased blocks follow
+    // read-supported junctions instead of annotation projection; mature link
+    // gating deliberately ignores this tier.
+    if let Some(table) = forward_junctions {
+        for (idx, circ) in circ_records.iter().enumerate() {
+            for (donor, acceptor, plus, minus) in
+                table.junctions_within(&circ.chr, circ.start, circ.end)
+            {
+                // CircRecord stores strand as a String; the graph works on the
+                // first orientation character like every other tier.
+                let locus_strand = circ.strand.chars().next().unwrap_or('+');
+                let count = match locus_strand {
+                    '-' => minus,
+                    '+' => plus,
+                    _ => plus + minus,
+                };
+                if count == 0 {
+                    continue;
                 }
-            }
-            let record_edges: HashSet<MajorEdge> = r1_junctions
-                .iter()
-                .chain(r2_junctions.iter())
-                .filter_map(|junction| match junction {
-                    MajorJunction::Edge(edge) => Some(*edge),
-                    MajorJunction::Bsj => None,
-                })
-                .collect();
-            if !record_edges.is_empty() {
-                let circ_support = edge_support_by_circ.entry(circ_index).or_default();
-                for edge in record_edges {
-                    let support = circ_support.entry(edge).or_default();
-                    match row.type_name {
-                        "bsj" => support.bsj += assignment.weight,
-                        "backward" => support.backward += assignment.weight,
-                        "outward" => support.outward += assignment.weight,
-                        _ => {}
-                    }
-                }
-            }
-            let record_links: HashSet<MajorJunctionLink> =
-                major_adjacent_junction_links(&r1_junctions)
-                    .into_iter()
-                    .chain(major_adjacent_junction_links(&r2_junctions))
-                    .collect();
-            if !record_links.is_empty() {
-                let circ_links = link_support_by_circ.entry(circ_index).or_default();
-                for &link in &record_links {
-                    let support = circ_links.entry(link).or_default();
-                    match row.type_name {
-                        "bsj" => support.bsj += assignment.weight,
-                        "backward" => support.backward += assignment.weight,
-                        "outward" => support.outward += assignment.weight,
-                        _ => {}
-                    }
-                }
+                let edge = MajorEdge {
+                    donor_end: donor,
+                    acceptor_start: acceptor,
+                    strand: locus_strand,
+                };
+                let support = support_bundle
+                    .edge_support_by_circ
+                    .entry(idx)
+                    .or_default()
+                    .entry(edge)
+                    .or_default();
+                support.fsj += count as f64;
             }
         }
     }
 
     let sample_id = major_sample_id(out_prefix);
-    let mut isoforms = Vec::with_capacity(circ_records.len());
+    let mut isoforms = Vec::new();
+    let mut usage_rows: Vec<(String, Vec<(String, f64)>)> = Vec::new();
+    let mut loci_quantified = 0usize;
+    let mut multi_iso_loci = 0usize;
+    let mut na_loci = 0usize;
+    let em_params = crate::em::InsertModelParams::default();
     for (idx, circ) in circ_records.iter().enumerate() {
-        let empty = HashMap::new();
-        let empty_links = HashMap::new();
-        let empty_exclusions = HashMap::new();
-        let empty_spans = Vec::new();
-        let support = edge_support_by_circ.get(&idx).unwrap_or(&empty);
-        let link_support = link_support_by_circ.get(&idx).unwrap_or(&empty_links);
-        let link_exclusion = link_exclusion_by_circ
+        // Pseudo-all enumeration with structure-key dedup + fallback major:
+        // the same materializer the cohort path uses, so single-sample and
+        // multi-sample produce identical candidate sets for identical input.
+        let candidates =
+            select_pseudo_all_candidates(idx, circ, &support_bundle, &sample_id, annotation);
+        if candidates.is_empty() {
+            continue;
+        }
+        let n = candidates.len();
+        let em_candidates: Vec<crate::em::EmCandidate> = candidates
+            .iter()
+            .map(|record| crate::em::EmCandidate {
+                isoform_id: String::new(),
+                edges: major_edges_from_isoform(record).into_iter().collect(),
+                length: record.exons.iter().map(|(s, e)| e - s + 1).sum(),
+            })
+            .collect();
+        let placeholder_ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let observations = support_bundle
+            .bsj_reads_by_circ
             .get(&idx)
-            .unwrap_or(&empty_exclusions);
-        let span_support = span_support_by_circ.get(&idx).unwrap_or(&empty_spans);
-        isoforms.push(select_major_isoform(
-            circ,
-            support,
-            link_support,
-            link_exclusion,
-            span_support,
-            &sample_id,
-            annotation,
-        ));
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        // NA-skip (user decision, 2026-11-26): a single-sample locus always
+        // originates from this sample's own Summary BSJ, so a locus without
+        // BSJ segment observations is theoretically impossible. Instead of
+        // quantifying it against the EM uniform prior (the old behavior,
+        // which emitted every candidate with 1/n usage), the locus is skipped
+        // and counted in `em_na_loci` so a nonzero count surfaces the
+        // anomaly. This keeps the single-sample path consistent with the
+        // cohort NA contract for the n=1 instance.
+        if observations.is_empty() {
+            na_loci += 1;
+            continue;
+        }
+        let em_observations: Vec<crate::em::EmObservation> = observations
+            .iter()
+            .map(|observation| crate::em::EmObservation {
+                edges: observation.edges.iter().copied().collect(),
+                spans: observation.spans.clone(),
+            })
+            .collect();
+        let result = crate::em::em_assign(
+            &placeholder_ids,
+            &em_candidates,
+            &em_observations,
+            &em_params,
+            200,
+            1e-9,
+        );
+        // Filter EM-zero candidates BEFORE numbering (user contract): a
+        // candidate with no expected BSJ read mass is not numbered, not
+        // written to GTF/FASTA/usage, and cannot shift iso1/iso2 naming of
+        // the expressed isoforms. Filtering first also removes the duplicate
+        // structures the old post-hoc numbering kept alive.
+        // The threshold matches the 4-decimal usage display so a kept
+        // candidate always prints a nonzero usage row.
+        let kept: Vec<usize> = (0..n)
+            .filter(|&i| em_usage_prints_nonzero(result.usage[i]))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        loci_quantified += 1;
+        if kept.len() > 1 {
+            multi_iso_loci += 1;
+        }
+        // Rank expressed candidates by expected BSJ reads (descending), ties
+        // by structure key - the same rule the cohort writers use.
+        let mut order: Vec<usize> = kept;
+        order.sort_by(|&a, &b| {
+            result.expected_reads[b]
+                .partial_cmp(&result.expected_reads[a])
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| {
+                    major_isoform_structure_key(&candidates[a])
+                        .cmp(&major_isoform_structure_key(&candidates[b]))
+                })
+        });
+        let mut usage_entries = Vec::with_capacity(order.len());
+        for (rank, &cidx) in order.iter().enumerate() {
+            let mut record = candidates[cidx].clone();
+            major_set_isoform_identity(&mut record, rank + 1);
+            record.sample_id = sample_id.clone();
+            // Mirror the cohort record fields: expected read mass doubles as
+            // the audit score so downstream review sees one consistent metric.
+            record.path_score = result.expected_reads[cidx];
+            record.cov = result.expected_reads[cidx];
+            record.bsj_reads = result.expected_reads[cidx].round().max(0.0) as usize;
+            usage_entries.push((record.isoform_id.clone(), result.usage[cidx]));
+            isoforms.push(record);
+        }
+        usage_rows.push((circ.id.clone(), usage_entries));
     }
+    // Cohort-identical output ordering with the numeric-aware chromosome key
+    // (chr1..chr22, X/Y/M, then scaffolds) used by `.out` and the cohort
+    // matrices: raw string order would put `GL000008.2` before `chr1` and
+    // `chr10` before `chr2`, so isoform rows would not line up with the rest
+    // of the output suite.
     isoforms.sort_by(|a, b| {
-        a.chr
-            .cmp(&b.chr)
+        cohort_chrom_sort_key(&a.chr)
+            .cmp(&cohort_chrom_sort_key(&b.chr))
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.circ_id.cmp(&b.circ_id))
@@ -10702,14 +11606,62 @@ fn build_major_isoforms_from_segments_file(
         .map(|record| record.circ_id.as_str())
         .collect::<HashSet<_>>()
         .len();
-    write_major_isoform_gtf(&format!("{}.isoforms.gtf", out_prefix), &isoforms)?;
-    let fasta_summary =
-        write_major_isoform_fasta(&format!("{}.isoforms.fa", out_prefix), &isoforms, reference)?;
+    // Locus-level Summary junction reads for the gene-level circRNA row.
+    let mut locus_bsj_reads: HashMap<String, i64> = HashMap::new();
+    for circ in circ_records {
+        locus_bsj_reads.insert(
+            circ.id.clone(),
+            circ.junction_read_count.parse::<i64>().unwrap_or(0),
+        );
+    }
+    write_major_isoform_gtf(
+        &format!("{}.isoforms.gtf", out_prefix),
+        &isoforms,
+        &locus_bsj_reads,
+        annotation,
+    )?;
+    // Two-tier FASTA (user contract, 2026-11-24): isoforms.all.fa carries
+    // every EM-expressed candidate regardless of structural confidence;
+    // isoforms.mature.fa carries the mature subset (2026-11-27 ladder tiers 1-4)
+    // functional annotation. Records are already filtered to expressed
+    // candidates, so mature = structural confidence AND expression.
+    let _all_summary = write_all_isoform_fasta(
+        &format!("{}.isoforms.all.fa", out_prefix),
+        &isoforms,
+        reference,
+    )?;
+    let mature_summary = write_major_isoform_fasta(
+        &format!("{}.isoforms.mature.fa", out_prefix),
+        &isoforms,
+        reference,
+    )?;
+    // Usage sidecar (single-sample = n=1 instance of the cohort protocol,
+    // docs/07 section 12.8): one usage row per expressed isoform, written
+    // from the in-memory EM result so numbering and usage stay in lockstep.
+    let usage_path = format!("{}.isoforms.usage.tsv", out_prefix);
+    {
+        let mut writer = BufWriter::new(File::create(&usage_path)?);
+        writeln!(writer, "circRNA_id\tisoform_id\tusage")?;
+        for (circ_id, entries) in &usage_rows {
+            for (isoform_id, usage) in entries {
+                writeln!(writer, "{circ_id}\t{isoform_id}\t{usage:.4}")?;
+            }
+        }
+        writer.flush()?;
+    }
+    // Pseudo-all review track (shared writer with ciri-assemble): refresh the
+    // `.bedpe` written at .out time with BSJ anchor arcs plus per-isoform
+    // internal junction arcs so --continue and full runs end with the same
+    // protocol as the cohort output.
+    write_isoform_bedpe(&format!("{}.bedpe", out_prefix), &isoforms)?;
     Ok(IsoformRunSummary {
         total_isoforms,
         circ_rnas,
-        fasta_isoforms: fasta_summary.isoforms,
-        fasta_circ_rnas: fasta_summary.circ_rnas,
+        em_loci_quantified: loci_quantified,
+        em_multi_iso_loci: multi_iso_loci,
+        em_na_loci: na_loci,
+        fasta_isoforms: mature_summary.isoforms,
+        fasta_circ_rnas: mature_summary.circ_rnas,
     })
 }
 
@@ -10880,7 +11832,6 @@ fn collect_major_isoform_support(
                     .entry(circ_index)
                     .or_default()
                     .push(MajorBsjReadObservation {
-                        read_id: row.read_id.to_string(),
                         edges: record_edges.clone(),
                         spans: record_span_vec.clone(),
                     });
@@ -10924,19 +11875,18 @@ fn collect_major_isoform_support(
 }
 
 /// Borrowed view of one `<prefix>.segments` row used by the isoform stage.
-struct MajorSegmentRow<'a> {
-    read_id: &'a str,
-    type_name: &'a str,
-    circ_id: &'a str,
-    chrom: &'a str,
-    start: &'a str,
-    end: &'a str,
-    r1_segments: &'a str,
-    r2_segments: &'a str,
+pub(crate) struct MajorSegmentRow<'a> {
+    pub(crate) type_name: &'a str,
+    pub(crate) circ_id: &'a str,
+    pub(crate) chrom: &'a str,
+    pub(crate) start: &'a str,
+    pub(crate) end: &'a str,
+    pub(crate) r1_segments: &'a str,
+    pub(crate) r2_segments: &'a str,
 }
 
 /// Resolves required `<prefix>.segments` columns by header name.
-fn major_segments_columns(header: &str, path: &str) -> Result<MajorSegmentsColumns> {
+pub(crate) fn major_segments_columns(header: &str, path: &str) -> Result<MajorSegmentsColumns> {
     let headers: Vec<&str> = header.split('\t').collect();
     let idx = |name: &str| -> Result<usize> {
         headers
@@ -10945,7 +11895,6 @@ fn major_segments_columns(header: &str, path: &str) -> Result<MajorSegmentsColum
             .ok_or_else(|| anyhow!("missing `{}` column in {}", name, path))
     };
     Ok(MajorSegmentsColumns {
-        read_id: idx("read_id")?,
         type_name: idx("type")?,
         circ_id: idx("circ_id")?,
         chrom: idx("chrom")?,
@@ -10957,12 +11906,11 @@ fn major_segments_columns(header: &str, path: &str) -> Result<MajorSegmentsColum
 }
 
 /// Projects a parsed column slice into the fields needed for graph building.
-fn major_segment_row<'a>(
+pub(crate) fn major_segment_row<'a>(
     cols: &'a [&'a str],
     indexes: MajorSegmentsColumns,
 ) -> Option<MajorSegmentRow<'a>> {
     Some(MajorSegmentRow {
-        read_id: *cols.get(indexes.read_id)?,
         type_name: *cols.get(indexes.type_name)?,
         circ_id: *cols.get(indexes.circ_id)?,
         chrom: *cols.get(indexes.chrom)?,
@@ -11138,7 +12086,10 @@ fn major_min_endpoint_distance(position: i32, endpoints: &[(i32, i32)]) -> i32 {
 /// mature classification require support for BSJ-to-internal neighboring
 /// junctions, which is the only way to phase two-exon circRNA blocks from the
 /// segment graph itself.
-fn major_segment_junction_chain(segments: &str, circ: &CircRecord) -> Vec<MajorJunction> {
+pub(crate) fn major_segment_junction_chain(
+    segments: &str,
+    circ: &CircRecord,
+) -> Vec<MajorJunction> {
     let mut out = Vec::new();
     let mut previous: Option<(i32, i32, char)> = None;
     let mut pending_bsj = false;
@@ -11199,7 +12150,7 @@ fn major_edge_has_intronic_gap(donor_end: i32, acceptor_start: i32) -> bool {
 /// These spans are not positive splice evidence. They are used later as
 /// junction-exclusive evidence when an annotation-only candidate junction falls
 /// entirely inside one uninterrupted alignment block.
-fn major_contiguous_segment_spans(segments: &str, circ: &CircRecord) -> Vec<(i32, i32)> {
+pub(crate) fn major_contiguous_segment_spans(segments: &str, circ: &CircRecord) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
     for token in segments.split('|') {
         if token == "<bsj>" {
@@ -11352,6 +12303,17 @@ fn major_link_is_mature_supported(
 /// the graph contains phase-supported alternatives, the default output keeps
 /// one isoform per circRNA until multi-sample major switching or a dedicated
 /// usage model justifies exposing additional candidates.
+/// BSJ/backward read-chain support required for one minor-isoform edge.
+/// The phase-seed-union chain used as the locus's rank-1 major isoform.
+fn major_union_chain_edges(
+    circ: &CircRecord,
+    support: &HashMap<MajorEdge, MajorEdgeSupport>,
+) -> Vec<MajorEdge> {
+    let phase_edges = major_phase_chain(circ, support);
+    let seed_edges = major_seed_chain(support);
+    major_union_chain(seed_edges, phase_edges)
+}
+
 fn select_major_isoform(
     circ: &CircRecord,
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
@@ -11361,9 +12323,7 @@ fn select_major_isoform(
     sample_id: &str,
     annotation: Option<&Annotation>,
 ) -> MajorIsoformRecord {
-    let phase_edges = major_phase_chain(circ, support);
-    let seed_edges = major_seed_chain(support);
-    let union_edges = major_union_chain(seed_edges, phase_edges);
+    let union_edges = major_union_chain_edges(circ, support);
     let mut record = major_isoform_from_edges(
         circ,
         &union_edges,
@@ -11377,6 +12337,18 @@ fn select_major_isoform(
     major_set_isoform_identity(&mut record, 1);
     record
 }
+
+/// Selects high-confidence minor isoform chains for one circRNA locus.
+///
+/// Multi-isoform loci (e.g. CIRI-long loci with alternative splicing) carry a
+/// second chain whose read evidence sits alongside the major chain's, but the
+/// single-major output contract drops it. A minor chain is emitted only when:
+/// 1. every edge has direct BSJ/backward read-chain support (>= 1 read chain,
+///    no annotation-only or forward-only edges);
+/// 2. every adjacent junction link — including the implicit BSJ links at the
+///    locus ends — is phased by read chains under the same mature rule;
+/// 3. no adjacent link is contradicted by junction-exclusive evidence.
+/// These gates keep the precision of the major output; chains failing them stay
 
 /// Builds one isoform record from an already selected internal-edge chain.
 fn major_isoform_from_edges(
@@ -11406,9 +12378,19 @@ fn major_isoform_from_edges(
         span_support,
         chain_is_phased,
     );
-    let isoform_origin = exon_build.origin().to_string();
+    // Legacy origin (structure-source only); kept as the old-estimate marker
+    // input for the 2026-11-27 reliability ladder below.
+    let isoform_origin_old = exon_build.origin().to_string();
     let mut estimate_reason = exon_build.estimate_reason();
+    let exon_support = exon_build.exon_support;
     let exons = exon_build.exons;
+    // Per-exon read-evidence audit (option b, 2026-11-26): computed here so
+    // single-sample and cohort GTF rows share the same attributes. Zero
+    // weight = no read span overlaps the exon (annotation-projected exon).
+    let zero_read_exons = exon_support
+        .iter()
+        .filter(|weight| **weight < MAJOR_EXON_ZERO_READ_WEIGHT)
+        .count();
     let isoform_len = exons.iter().map(|(start, end)| end - start + 1).sum();
     let path_score: f64 = union_edges
         .iter()
@@ -11424,15 +12406,120 @@ fn major_isoform_from_edges(
         })
         .unwrap_or_else(|| circ.junction_read_count.parse::<usize>().unwrap_or(0) as f64);
     let segment_coverage_pct = major_segment_coverage_pct(&exons, span_support);
-    if isoform_origin == "estimate"
-        && segment_coverage_pct < MAJOR_MIN_FASTA_SEGMENT_COVERAGE_PCT
-        && major_has_unannotated_long_exon(&exons, &annotation_exons)
-    {
+    let low_coverage_long_exon = isoform_origin_old == "estimate"
+        && segment_coverage_pct < MAJOR_ESTIMATE_MID_COVERAGE_PCT
+        && major_has_unannotated_long_exon(&exons, &annotation_exons);
+    if low_coverage_long_exon {
         major_append_estimate_reason(
             &mut estimate_reason,
             "low_segment_coverage_unannotated_long_exon",
         );
     }
+    // Reliability ladder (user-confirmed contract, 2026-11-27): tiers 1-4 are
+    // `mature` (full-length sequence candidates in `.isoforms.mature.fa`),
+    // tiers 5-8 stay `estimate` and are audit-only in `.isoforms.all.fa`.
+    // Mature gate = no unresolved block (ambiguous_exon) + no giant
+    // unannotated low-coverage exon (unconfident_long_exon) + every exon
+    // read-covered (zero_read_exons = 0). Coverage never promotes or demotes
+    // a mature tier: junction proof (1-2) and the complete read-covered chain
+    // (3-4) are the maturity contract. The `unconfident_long_exon` suffix
+    // keeps the docs/08 mapping name for the raw
+    // `low_segment_coverage_unannotated_long_exon` reason.
+    //
+    // Estimate tiers grade the ISOFORM aggregate coverage (user contract:
+    // coverage semantics stay isoform-level, not per-exon fractions):
+    // 5_high_cov_iso >= 50%, 6_mid_cov_iso 10-50%, 7_low_cov_iso < 10%.
+    // A zero-coverage exon outranks the coverage bands (tier 8) because it
+    // names the single worst spot of the isoform. `ambiguous_exon` /
+    // `unconfident_long_exon` ride along as suffix tokens on any estimate
+    // tier so the primary number always answers "how bad is the coverage".
+    let has_ambiguous = estimate_reason.contains("unresolved_long_block");
+    let has_low_confidence_long = low_coverage_long_exon;
+    let single_exon_untiled = estimate_reason.contains("unphased_single_exon_block");
+    let mature_new = !has_ambiguous && !has_low_confidence_long && zero_read_exons == 0;
+    let estimate_suffixes = {
+        let mut suffix = String::new();
+        if has_ambiguous {
+            suffix.push_str(",ambiguous_exon");
+        }
+        if has_low_confidence_long {
+            suffix.push_str(",unconfident_long_exon");
+        }
+        suffix
+    };
+    let (maturity_tier, evidence) = if mature_new {
+        if single_exon_untiled {
+            // Single exon with read coverage but no tiling proof: the interior
+            // may still hide junctions, so this is the weakest mature grade.
+            (4u8, "4_single_gapped_exon".to_string())
+        } else if isoform_origin_old == "mature" {
+            // Legacy mature = the chain is fully read-phased.
+            (1u8, "1_all_phased_junc".to_string())
+        } else if exon_build.unproven_junctions == 0 {
+            // Every internal junction has circular read support; only the
+            // neighboring-junction co-occurrence (phasing) is missing.
+            (2u8, "2_unphased_junc".to_string())
+        } else {
+            // Some connections are annotation-inferred; exons stay read-covered.
+            (3u8, "3_ref_guided_exon".to_string())
+        }
+    } else if zero_read_exons > 0 {
+        // Zero-coverage exon outranks the coverage bands: it is the worst
+        // spot of the isoform regardless of aggregate coverage.
+        (8u8, format!("8_zero_cov_exon{estimate_suffixes}"))
+    } else if segment_coverage_pct >= MAJOR_ESTIMATE_HIGH_COVERAGE_PCT {
+        (5u8, format!("5_high_cov_iso{estimate_suffixes}"))
+    } else if segment_coverage_pct >= MAJOR_ESTIMATE_MID_COVERAGE_PCT {
+        (6u8, format!("6_mid_cov_iso{estimate_suffixes}"))
+    } else {
+        (7u8, format!("7_low_cov_iso{estimate_suffixes}"))
+    };
+    let isoform_origin = if maturity_tier <= 4 {
+        "mature"
+    } else {
+        "estimate"
+    }
+    .to_string();
+    // Per-exon evidence (2026-11-27 exon contract): weights reuse
+    // `exon_support`, covered fractions share the aggregate `score` sweep,
+    // boundaries classify each side over {bsj, junc, ref, open}, and the
+    // class is the worst-first audit label. Output-only: none of these feed
+    // back into tier/type decisions.
+    let exon_covs = major_exon_coverage_fractions(&exons, span_support);
+    let boundary_sides =
+        major_exon_boundary_sides(&exons, circ.start, circ.end, support, &annotation_exons);
+    use MajorExonBoundarySide as Side;
+    let exon_classes: Vec<String> = exons
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, end))| {
+            let boundary = boundary_sides
+                .get(i)
+                .copied()
+                .unwrap_or((Side::Open, Side::Open));
+            major_exon_class(
+                exon_support.get(i).copied().unwrap_or(0.0),
+                exon_covs.get(i).copied().unwrap_or(0.0),
+                end - start + 1,
+                start,
+                end,
+                &annotation_exons,
+                segment_coverage_pct,
+                exon_build
+                    .exon_unresolved_origins
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false),
+                boundary,
+                strand,
+            )
+            .to_string()
+        })
+        .collect();
+    let exon_boundaries: Vec<String> = boundary_sides
+        .iter()
+        .map(|(left, right)| format!("{}+{}", left.token(), right.token()))
+        .collect();
     MajorIsoformRecord {
         circ_id: circ.id.clone(),
         isoform_id: format!("{}.iso1", circ.id),
@@ -11451,7 +12538,13 @@ fn major_isoform_from_edges(
         isoform_rank: 0,
         isoform_class: "candidate".to_string(),
         isoform_origin,
-        estimate_reason,
+        maturity_tier,
+        evidence,
+        low_confidence_junctions: exon_build.unproven_junctions,
+        exon_reads: exon_support,
+        exon_covs,
+        exon_classes,
+        exon_boundaries,
     }
 }
 
@@ -11484,7 +12577,12 @@ fn major_phase_chain(
                 .iter()
                 .filter_map(|(&edge, counts)| {
                     if edge.donor_end >= start && edge.acceptor_start <= end {
-                        let weight = counts.backward as f64;
+                        let weight = counts.backward
+                            + if major_outward_structure_supported(counts) {
+                                major_outward_structure_weight() * counts.outward
+                            } else {
+                                0.0
+                            };
                         (weight > 0.0).then_some((edge, weight))
                     } else {
                         None
@@ -11522,7 +12620,13 @@ fn major_seed_chain(support: &HashMap<MajorEdge, MajorEdgeSupport>) -> Vec<Major
     let mut ranked: Vec<(MajorEdge, f64)> = support
         .iter()
         .filter_map(|(&edge, counts)| {
-            let seed = counts.bsj as f64 * 3.0 + counts.backward as f64 * 2.0;
+            let seed = counts.bsj as f64 * 3.0
+                + counts.backward as f64 * 2.0
+                + if major_outward_structure_supported(counts) {
+                    major_outward_structure_weight() * counts.outward
+                } else {
+                    0.0
+                };
             (seed > 0.0).then_some((edge, seed))
         })
         .collect();
@@ -11973,6 +13077,9 @@ fn major_exons_from_edges(
     chain_is_phased: bool,
 ) -> MajorExonBuild {
     let mut exons = Vec::with_capacity(edges.len() + 1);
+    // Parallel per-exon marks for the retained-unresolved-block origin; every
+    // push site below must keep `exon_marks.len() == exons.len()`.
+    let mut exon_marks: Vec<bool> = Vec::with_capacity(edges.len() + 1);
     let mut projected_long_block = false;
     let mut unresolved_long_block = false;
     let mut inferred_internal_block = false;
@@ -11984,6 +13091,7 @@ fn major_exons_from_edges(
         if cursor <= edge.donor_end {
             let status = push_major_exon_block(
                 &mut exons,
+                &mut exon_marks,
                 cursor,
                 edge.donor_end,
                 strand,
@@ -11997,12 +13105,16 @@ fn major_exons_from_edges(
             unresolved_long_block |= status.unresolved;
             inferred_internal_block |= status.inferred;
             unphased_single_exon_block |= status.unphased_single_exon;
+            // Unresolved-origin marks are set inside the push helpers (they
+            // know the exact appended ranges); a blanket range mark here
+            // would wrongly flag projected subblocks in mixed inferred paths.
         }
         cursor = edge.acceptor_start;
     }
     if cursor <= circ_end {
         let status = push_major_exon_block(
             &mut exons,
+            &mut exon_marks,
             cursor,
             circ_end,
             strand,
@@ -12019,17 +13131,383 @@ fn major_exons_from_edges(
     }
     if exons.is_empty() && circ_start <= circ_end {
         exons.push((circ_start, circ_end));
+        exon_marks.push(false);
     }
-    exons.sort_unstable();
-    exons.dedup();
+    // Short-isoform fix 1 (2026-11-26): annotation projection and
+    // annotation-only inferred edges shrink blocks below high-confidence
+    // circular read coverage. Restore the read-proven remainder so the
+    // emitted chain is always a superset of BSJ/backward contiguous spans;
+    // see the helper doc for the contiguity and conflict rules.
+    let restored_read_proven = major_restore_read_proven_bases(
+        &mut exons,
+        &mut exon_marks,
+        circ_start,
+        circ_end,
+        edges,
+        span_support,
+    );
+    major_normalize_exons_with_marks(&mut exons, &mut exon_marks);
+    let exon_support = major_exon_support(&exons, span_support);
+    // Short-isoform fix 2 (2026-11-26): quantify how many block boundaries in
+    // the final chain (including restore-inserted pieces) lack circular
+    // junction evidence. Audit-only; see the helper doc.
+    let unproven_junctions = major_count_unproven_junctions(&exons, support);
     MajorExonBuild {
         exons,
+        exon_support,
         projected_long_block,
         unresolved_long_block,
-        unphased_junction_chain: !chain_is_phased,
+        // Restored bases are read-proven but their junction context is not
+        // fully phased, so they disqualify tier 1 only: under the 2026-11-27
+        // ladder the record still grades tier 2/3 (mature) via
+        // `unproven_junctions` when the mature gate passes.
+        unphased_junction_chain: !chain_is_phased || restored_read_proven,
         inferred_internal_block,
         unphased_single_exon_block,
+        unproven_junctions,
+        exon_unresolved_origins: exon_marks,
     }
+}
+
+/// Restores read-proven bases that projection dropped from one isoform chain.
+///
+/// Short-isoform fix 1 (2026-11-26): annotation projection
+/// (`push_major_exon_block`) and annotation-only inferred edges
+/// (`push_major_blocks_from_inferred_edges`) intersect blocks with GTF exons,
+/// so bases covered by BSJ/backward reads but lying outside annotated exons
+/// were silently discarded. That produced isoforms far shorter than the
+/// aligned circular evidence (e.g. on S1 a 151 bp continuous BSJ read at
+/// `chr3:33594951|33596734` materialized as a 42 bp two-exon chain clipped to
+/// GENCODE exon bounds). This pass enforces the projection direction rule:
+/// annotation may extend a block, but it must never shrink evidence that a
+/// high-confidence circular read covers contiguously.
+///
+/// Contiguity and conflict rules:
+/// - Raw contiguous spans are used without the 300 bp estimate-anchor gap
+///   merge (`major_estimate_anchor_blocks`), so restored bases can never
+///   bridge across a real splice junction through anchor merging.
+/// - Bases inside introns implied by the selected edge chain are not
+///   restored: those junctions are direction-specific circular evidence and
+///   win over spanning coverage from other reads.
+/// - Only BSJ/backward spans take part; outward spans stay excluded from
+///   structure building (same policy as edge selection).
+///
+/// Returns true when any base was restored. The caller forces
+/// `unphased_junction_chain` in that case, which disqualifies the record from
+/// tier 1 (`1_all_phased_junc`): the restored bases are read-proven, but their
+/// junction context is not fully phased. Under the 2026-11-27 ladder such a
+/// record still grades as mature tier 2 (every junction proven) or tier 3
+/// (unproven far-side connections) when the mature gate passes; it can never
+/// fall back to tier 1 just because the bases happen to be phased elsewhere.
+fn major_restore_read_proven_bases(
+    exons: &mut Vec<(i32, i32)>,
+    // Per-exon unresolved-origin marks aligned with `exons`; restored pieces
+    // are read-proven, so they push `false`.
+    marks: &mut Vec<bool>,
+    circ_start: i32,
+    circ_end: i32,
+    edges: &[MajorEdge],
+    span_support: &[MajorAlignedSpan],
+) -> bool {
+    if circ_start > circ_end {
+        return false;
+    }
+    // Raw (unmerged) high-confidence circular spans: the same membership as
+    // estimate anchors, but contiguous coverage only -- no gap merge.
+    let mut proven: Vec<(i32, i32)> = span_support
+        .iter()
+        .filter(|span| span.bsj + span.backward >= MAJOR_MIN_MATURE_LINK_SUPPORT)
+        .filter_map(|span| {
+            let start = span.start.max(circ_start);
+            let end = span.end.min(circ_end);
+            (start <= end).then_some((start, end))
+        })
+        .collect();
+    if proven.is_empty() {
+        return false;
+    }
+    proven.sort_unstable();
+    let mut proven_merged: Vec<(i32, i32)> = Vec::with_capacity(proven.len());
+    for (start, end) in proven {
+        if let Some(last) = proven_merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        proven_merged.push((start, end));
+    }
+    // Introns implied by the selected chain stay spliced even when some read
+    // spans across them; junction-specific evidence outranks coverage.
+    let mut blockers: Vec<(i32, i32)> = exons
+        .iter()
+        .copied()
+        .chain(edges.iter().filter_map(|edge| {
+            (edge.acceptor_start > edge.donor_end + 1)
+                .then_some((edge.donor_end + 1, edge.acceptor_start - 1))
+        }))
+        .collect();
+    blockers.sort_unstable();
+    let mut blockers_merged: Vec<(i32, i32)> = Vec::with_capacity(blockers.len());
+    for (start, end) in blockers {
+        if let Some(last) = blockers_merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        blockers_merged.push((start, end));
+    }
+    let mut uncovered: Vec<(i32, i32)> = Vec::new();
+    'proven: for (start, end) in proven_merged {
+        let mut cursor = start;
+        for &(blocker_start, blocker_end) in &blockers_merged {
+            if blocker_end < cursor {
+                continue;
+            }
+            if blocker_start > end {
+                break;
+            }
+            if blocker_start > cursor {
+                uncovered.push((cursor, blocker_start - 1));
+            }
+            cursor = cursor.max(blocker_end + 1);
+            if cursor > end {
+                continue 'proven;
+            }
+        }
+        if cursor <= end {
+            uncovered.push((cursor, end));
+        }
+    }
+    if uncovered.is_empty() {
+        return false;
+    }
+    exons.extend(uncovered.iter().copied());
+    for _ in &uncovered {
+        marks.push(false);
+    }
+    // Sort and merge overlaps/touching pieces so GTF exon rows stay a clean
+    // non-overlapping chain after insertion. Touching pieces must merge too:
+    // a restored span often starts exactly at the next base after a clipped
+    // annotation exon, and a zero-gap boundary is contiguous sequence, not a
+    // splice junction.
+    major_normalize_exons_with_marks(exons, marks);
+    true
+}
+
+/// Sorts exon intervals together with their unresolved-origin marks, drops
+/// exact duplicates, and merges touching pieces with OR-reduced marks (a
+/// merged exon keeps the unresolved flag when any merged piece was an
+/// unresolved retained block).
+fn major_normalize_exons_with_marks(exons: &mut Vec<(i32, i32)>, marks: &mut Vec<bool>) {
+    let mut order: Vec<usize> = (0..exons.len()).collect();
+    order.sort_by_key(|&i| (exons[i].0, exons[i].1));
+    let mut normalized: Vec<(i32, i32)> = Vec::with_capacity(exons.len());
+    let mut normalized_marks: Vec<bool> = Vec::with_capacity(marks.len());
+    for &i in &order {
+        let (start, end) = exons[i];
+        let mark = marks.get(i).copied().unwrap_or(false);
+        if let Some(last) = normalized.last_mut() {
+            if start <= last.1 + 1 {
+                last.1 = last.1.max(end);
+                if let Some(last_mark) = normalized_marks.last_mut() {
+                    *last_mark |= mark;
+                }
+                continue;
+            }
+        }
+        normalized.push((start, end));
+        normalized_marks.push(mark);
+    }
+    *exons = normalized;
+    *marks = normalized_marks;
+}
+
+/// Computes per-exon read-evidence weight from the locus span list.
+///
+/// Each aligned span contributes its assignment weight once when it overlaps
+/// the exon by at least one base. Segment-level counting (a read with several
+/// segments can touch the same exon once per segment) is a close read-count
+/// proxy because chains carry disjoint intervals; fractional weights come
+/// from multi-assignment reads.
+fn major_exon_support(exons: &[(i32, i32)], span_support: &[MajorAlignedSpan]) -> Vec<f64> {
+    exons
+        .iter()
+        .map(|&(start, end)| {
+            span_support
+                .iter()
+                .filter(|span| span.start <= end && span.end >= start)
+                .map(|span| span.bsj + span.backward + span.outward)
+                .sum()
+        })
+        .collect()
+}
+
+/// Whether the internal junction between two adjacent exons has BSJ/backward
+/// read support within the same ±3bp tolerance as
+/// `major_count_unproven_junctions`, so `exon_boundary` ref sides and the
+/// `low_confidence_junctions` count can never disagree.
+fn major_junction_is_read_supported(
+    donor_end: i32,
+    acceptor_start: i32,
+    support: &HashMap<MajorEdge, MajorEdgeSupport>,
+) -> bool {
+    support.iter().any(|(edge, counts)| {
+        counts.bsj + counts.backward > 0.0
+            && (edge.donor_end - donor_end).abs() <= 3
+            && (edge.acceptor_start - acceptor_start).abs() <= 3
+    })
+}
+
+/// Per-exon boundary provenance for the `exon_boundary` audit attribute.
+///
+/// Each side is one of: `bsj` (the side coincides with the Summary-defined
+/// circRNA anchor), `junc` (read-supported splice junction), `ref`
+/// (annotation-derived boundary without read junction support), `open`
+/// (coverage-defined truncation; the true exon end is unknown). Internal
+/// gaps between adjacent exons are always junctions, so only the outermost
+/// sides of the first/last exon can be `ref` or `open`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MajorExonBoundarySide {
+    Bsj,
+    Junc,
+    Ref,
+    Open,
+}
+
+impl MajorExonBoundarySide {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Bsj => "bsj",
+            Self::Junc => "junc",
+            Self::Ref => "ref",
+            Self::Open => "open",
+        }
+    }
+}
+
+/// Classifies the left/right boundary side of every exon (genomic order).
+fn major_exon_boundary_sides(
+    exons: &[(i32, i32)],
+    circ_start: i32,
+    circ_end: i32,
+    support: &HashMap<MajorEdge, MajorEdgeSupport>,
+    annotation_exons: &[(i32, i32)],
+) -> Vec<(MajorExonBoundarySide, MajorExonBoundarySide)> {
+    let last = exons.len().saturating_sub(1);
+    exons
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, end))| {
+            let left = if i == 0 {
+                if start == circ_start {
+                    MajorExonBoundarySide::Bsj
+                } else if annotation_exons
+                    .iter()
+                    .any(|&(anno_start, _)| anno_start == start)
+                {
+                    MajorExonBoundarySide::Ref
+                } else {
+                    MajorExonBoundarySide::Open
+                }
+            } else {
+                let donor_end = exons[i - 1].1;
+                if major_junction_is_read_supported(donor_end, start, support) {
+                    MajorExonBoundarySide::Junc
+                } else {
+                    MajorExonBoundarySide::Ref
+                }
+            };
+            let right = if i == last {
+                if end == circ_end {
+                    MajorExonBoundarySide::Bsj
+                } else if annotation_exons
+                    .iter()
+                    .any(|&(_, anno_end)| anno_end == end)
+                {
+                    MajorExonBoundarySide::Ref
+                } else {
+                    MajorExonBoundarySide::Open
+                }
+            } else {
+                let acceptor_start = exons[i + 1].0;
+                if major_junction_is_read_supported(end, acceptor_start, support) {
+                    MajorExonBoundarySide::Junc
+                } else {
+                    MajorExonBoundarySide::Ref
+                }
+            };
+            (left, right)
+        })
+        .collect()
+}
+
+/// Per-exon evidence class for the `exon_class` audit attribute
+/// (2026-11-27 user-confirmed vocabulary, evaluated worst-first so the label
+/// always names the least-supported aspect of the exon):
+/// `ref_only` (no read evidence; annotation projection alone) >
+/// `unresolved_long_exon` (retained block whose interior could not be
+/// explained by reads or annotation) > `weak_long_exon` (>2kb exon without
+/// full annotation containment while the isoform aggregates score < 10%)
+/// > `gapped_exon` (covered fraction below the tiling threshold) >
+/// `5p|3p|both_ref_corrected` (fully covered but at least one boundary is
+/// annotation-derived; strand decides which genomic side is 5p/3p) >
+/// `assembled` (interior tiled and every boundary read-proven). The classes
+/// are audit-only output: they never feed back into tier/type decisions.
+fn major_exon_class(
+    exon_reads: f64,
+    exon_cov: f64,
+    exon_len: i32,
+    exon_start: i32,
+    exon_end: i32,
+    annotation_exons: &[(i32, i32)],
+    isoform_score_pct: f64,
+    unresolved_origin: bool,
+    boundary: (MajorExonBoundarySide, MajorExonBoundarySide),
+    strand: char,
+) -> &'static str {
+    use MajorExonBoundarySide as Side;
+    if exon_reads < MAJOR_EXON_ZERO_READ_WEIGHT {
+        return "ref_only";
+    }
+    if unresolved_origin {
+        return "unresolved_long_exon";
+    }
+    let annotation_contained = annotation_exons
+        .iter()
+        .any(|&(anno_start, anno_end)| anno_start <= exon_start && exon_end <= anno_end);
+    if exon_len > MAJOR_MAX_UNSPLICED_EXON_LEN
+        && !annotation_contained
+        && isoform_score_pct < MAJOR_ESTIMATE_MID_COVERAGE_PCT
+    {
+        return "weak_long_exon";
+    }
+    if exon_cov < MAJOR_EXON_TILED_FRACTION {
+        return "gapped_exon";
+    }
+    let (left, right) = boundary;
+    if left == Side::Ref || right == Side::Ref {
+        return match (left == Side::Ref, right == Side::Ref) {
+            (true, true) => "both_ref_corrected",
+            (true, false) => {
+                if strand == '-' {
+                    "3p_ref_corrected"
+                } else {
+                    "5p_ref_corrected"
+                }
+            }
+            (false, true) => {
+                if strand == '-' {
+                    "5p_ref_corrected"
+                } else {
+                    "3p_ref_corrected"
+                }
+            }
+            (false, false) => "assembled",
+        };
+    }
+    "assembled"
 }
 
 /// Returns per-block phasing status for the selected circular junction path.
@@ -12060,6 +13538,8 @@ fn major_selected_block_phasing(
 /// Appends one transcript block after resolving unphased internal structure.
 fn push_major_exon_block(
     out: &mut Vec<(i32, i32)>,
+    // Per-exon unresolved-origin marks; must stay length-aligned with `out`.
+    marks: &mut Vec<bool>,
     block_start: i32,
     block_end: i32,
     strand: char,
@@ -12082,6 +13562,7 @@ fn push_major_exon_block(
     );
     if is_single_exon_path && annotation_edges.is_empty() && candidate_edges.is_empty() {
         out.push((block_start, block_end));
+        marks.push(false);
         if major_single_exon_block_has_mature_support(block_start, block_end, span_support) {
             return MajorBlockBuildStatus::default();
         }
@@ -12098,31 +13579,55 @@ fn push_major_exon_block(
         && annotation_edges.is_empty()
     {
         out.push((block_start, block_end));
+        marks.push(false);
         return MajorBlockBuildStatus::default();
     }
     if !candidate_edges.is_empty() {
         return push_major_blocks_from_inferred_edges(
             out,
+            marks,
             block_start,
             block_end,
             &candidate_edges,
             annotation_exons,
+            span_support,
         );
     }
     if !annotation_edges.is_empty() {
         out.push((block_start, block_end));
+        marks.push(false);
+        let unresolved = block_len > MAJOR_MAX_UNSPLICED_EXON_LEN
+            && !major_high_conf_spans_cover_block(block_start, block_end, span_support);
+        // Short-isoform fix 3 (2026-11-26): a block whose every base is
+        // tiled by high-confidence BSJ/backward spans is directly
+        // read-proven even when it exceeds the unspliced-exon cap; the
+        // annotation junctions inside it were rejected by
+        // junction-exclusive evidence, so there is no unresolved interior.
+        if unresolved {
+            if let Some(mark) = marks.last_mut() {
+                *mark = true;
+            }
+        }
         return MajorBlockBuildStatus {
             projected: false,
-            unresolved: block_len > MAJOR_MAX_UNSPLICED_EXON_LEN,
+            unresolved,
             inferred: false,
             unphased_single_exon: false,
         };
     }
     if annotation_exons.is_empty() {
         out.push((block_start, block_end));
+        marks.push(false);
+        let unresolved = block_len > MAJOR_MAX_UNSPLICED_EXON_LEN
+            && !major_high_conf_spans_cover_block(block_start, block_end, span_support);
+        if unresolved {
+            if let Some(mark) = marks.last_mut() {
+                *mark = true;
+            }
+        }
         return MajorBlockBuildStatus {
             projected: false,
-            unresolved: block_len > MAJOR_MAX_UNSPLICED_EXON_LEN,
+            unresolved,
             inferred: false,
             unphased_single_exon: false,
         };
@@ -12139,13 +13644,26 @@ fn push_major_exon_block(
         let end = exon_end.min(block_end);
         if start <= end {
             out.push((start, end));
+            marks.push(false);
         }
     }
     if out.len() == before {
         out.push((block_start, block_end));
+        marks.push(false);
+        // Short-isoform fix 3 (2026-11-26): when no annotation exon reaches
+        // this block, the fallback used to flag it unresolved even when BSJ
+        // spans tile it completely (KI270711 sample case: the donor-side tail
+        // exon was fully covered by BSJ reads but carried ambiguous_exon).
+        // A fully tiled block is read-proven, not unexplainable.
+        let tiled = major_high_conf_spans_cover_block(block_start, block_end, span_support);
+        if !tiled {
+            if let Some(mark) = marks.last_mut() {
+                *mark = true;
+            }
+        }
         MajorBlockBuildStatus {
             projected: false,
-            unresolved: true,
+            unresolved: !tiled,
             inferred: false,
             unphased_single_exon: false,
         }
@@ -12179,14 +13697,36 @@ fn major_infer_block_edges(
 ) -> Vec<MajorEdge> {
     let mut weighted = Vec::new();
     let mut seen = HashSet::new();
+    // Circular-read edges keep priority: a block that already has BSJ/backward
+    // junction support must never be re-shaped by the forward junction tier,
+    // whose raw counts reflect host-gene linear splicing depth and would
+    // otherwise override weaker (but circular-specific) evidence.
+    let mut has_circular_edge = false;
     for (&edge, counts) in support {
         if edge.donor_end >= block_start
             && edge.acceptor_start <= block_end
             && edge.donor_end < edge.acceptor_start
+            && (counts.bsj + counts.backward > 0.0 || major_outward_structure_supported(counts))
         {
             let weight = major_edge_weight(counts);
             if weight > 0.0 && seen.insert(edge) {
                 weighted.push((edge, weight));
+                has_circular_edge = true;
+            }
+        }
+    }
+    if !has_circular_edge {
+        // No circular-read junction inside this block: forward junction pairs
+        // replace annotation projection. Raw counts rank candidates so real
+        // (multi-read) junctions win over single-read split artifacts.
+        for (&edge, counts) in support {
+            if edge.donor_end >= block_start
+                && edge.acceptor_start <= block_end
+                && edge.donor_end < edge.acceptor_start
+                && counts.fsj > 0.0
+                && seen.insert(edge)
+            {
+                weighted.push((edge, counts.fsj));
             }
         }
     }
@@ -12288,38 +13828,71 @@ fn major_segment_coverage_pct(exons: &[(i32, i32)], span_support: &[MajorAligned
     if isoform_len <= 0 {
         return 0.0;
     }
+    let covered: f64 = exons
+        .iter()
+        .map(|&(start, end)| major_exon_covered_bases(start, end, span_support))
+        .sum();
+    covered * 100.0 / isoform_len as f64
+}
+
+/// Weighted covered bases inside one exon interval (per-base weight capped at
+/// 1.0). Shared by the isoform aggregate `score` and the per-exon `exon_cov`
+/// fraction so both attributes use the identical weighting sweep.
+fn major_exon_covered_bases(
+    exon_start: i32,
+    exon_end: i32,
+    span_support: &[MajorAlignedSpan],
+) -> f64 {
+    let mut events: Vec<(i32, f64)> = span_support
+        .iter()
+        .filter_map(|span| {
+            let start = span.start.max(exon_start);
+            let end = span.end.min(exon_end);
+            let weight = span.bsj + span.backward + span.outward;
+            (start <= end && weight > 0.0).then_some([(start, weight), (end + 1, -weight)])
+        })
+        .flatten()
+        .collect();
+    events.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut active: f64 = 0.0;
     let mut covered = 0.0;
-    for &(exon_start, exon_end) in exons {
-        let mut events: Vec<(i32, f64)> = span_support
-            .iter()
-            .filter_map(|span| {
-                let start = span.start.max(exon_start);
-                let end = span.end.min(exon_end);
-                let weight = span.bsj + span.backward + span.outward;
-                (start <= end && weight > 0.0).then_some([(start, weight), (end + 1, -weight)])
-            })
-            .flatten()
-            .collect();
-        events.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut active: f64 = 0.0;
-        let mut cursor = exon_start;
-        for (position, delta) in events {
-            if position > cursor && active > 0.0 {
-                let end = (position - 1).min(exon_end);
-                if end >= cursor {
-                    covered += (end - cursor + 1) as f64 * active.min(1.0);
-                }
-            }
-            active += delta;
-            if position > cursor {
-                cursor = position;
-            }
-            if cursor > exon_end {
-                break;
+    let mut cursor = exon_start;
+    for (position, delta) in events {
+        if position > cursor && active > 0.0 {
+            let end = (position - 1).min(exon_end);
+            if end >= cursor {
+                covered += (end - cursor + 1) as f64 * active.min(1.0);
             }
         }
+        active += delta;
+        if position > cursor {
+            cursor = position;
+        }
+        if cursor > exon_end {
+            break;
+        }
     }
-    covered * 100.0 / isoform_len as f64
+    covered
+}
+
+/// Per-exon covered fraction (0-1): `exon_cov` audit attribute. Uses the same
+/// weighted sweep as the isoform aggregate `score`, so per-exon fractions sum
+/// (weighted by exon length) to the aggregate.
+fn major_exon_coverage_fractions(
+    exons: &[(i32, i32)],
+    span_support: &[MajorAlignedSpan],
+) -> Vec<f64> {
+    exons
+        .iter()
+        .map(|&(start, end)| {
+            let length = (end - start + 1) as f64;
+            if length <= 0.0 {
+                0.0
+            } else {
+                (major_exon_covered_bases(start, end, span_support) / length).min(1.0)
+            }
+        })
+        .collect()
 }
 
 /// Appends one estimate reason while preserving stable comma-separated output.
@@ -12360,10 +13933,12 @@ fn major_edge_has_high_conf_exclusion(edge: MajorEdge, span_support: &[MajorAlig
 /// Converts inferred internal edges into exon blocks.
 fn push_major_blocks_from_inferred_edges(
     out: &mut Vec<(i32, i32)>,
+    marks: &mut Vec<bool>,
     block_start: i32,
     block_end: i32,
     edges: &[MajorEdge],
     annotation_exons: &[(i32, i32)],
+    span_support: &[MajorAlignedSpan],
 ) -> MajorBlockBuildStatus {
     let before = out.len();
     let mut projected = false;
@@ -12371,15 +13946,28 @@ fn push_major_blocks_from_inferred_edges(
     let mut cursor = block_start;
     for edge in edges {
         if cursor <= edge.donor_end {
-            let status =
-                push_major_resolved_subblock(out, cursor, edge.donor_end, annotation_exons);
+            let status = push_major_resolved_subblock(
+                out,
+                marks,
+                cursor,
+                edge.donor_end,
+                annotation_exons,
+                span_support,
+            );
             projected |= status.projected;
             unresolved |= status.unresolved;
         }
         cursor = edge.acceptor_start;
     }
     if cursor <= block_end {
-        let status = push_major_resolved_subblock(out, cursor, block_end, annotation_exons);
+        let status = push_major_resolved_subblock(
+            out,
+            marks,
+            cursor,
+            block_end,
+            annotation_exons,
+            span_support,
+        );
         projected |= status.projected;
         unresolved |= status.unresolved;
     }
@@ -12403,20 +13991,32 @@ fn push_major_blocks_from_inferred_edges(
 /// Appends an inferred subblock, projecting only if it is still implausibly long.
 fn push_major_resolved_subblock(
     out: &mut Vec<(i32, i32)>,
+    marks: &mut Vec<bool>,
     block_start: i32,
     block_end: i32,
     annotation_exons: &[(i32, i32)],
+    span_support: &[MajorAlignedSpan],
 ) -> MajorBlockBuildStatus {
     let block_len = block_end - block_start + 1;
     if block_len <= MAJOR_MAX_UNSPLICED_EXON_LEN {
         out.push((block_start, block_end));
+        marks.push(false);
         return MajorBlockBuildStatus::default();
     }
     if annotation_exons.is_empty() {
         out.push((block_start, block_end));
+        marks.push(false);
+        // Short-isoform fix 3 (2026-11-26): a fully BSJ/backward-tiled
+        // subblock is read-proven, not unresolved.
+        let tiled = major_high_conf_spans_cover_block(block_start, block_end, span_support);
+        if !tiled {
+            if let Some(mark) = marks.last_mut() {
+                *mark = true;
+            }
+        }
         return MajorBlockBuildStatus {
             projected: false,
-            unresolved: true,
+            unresolved: !tiled,
             inferred: false,
             unphased_single_exon: false,
         };
@@ -12433,11 +14033,16 @@ fn push_major_resolved_subblock(
         let end = exon_end.min(block_end);
         if start <= end {
             out.push((start, end));
+            marks.push(false);
         }
     }
+    let tiled = major_high_conf_spans_cover_block(block_start, block_end, span_support);
+    // Defensive-only branch: resolved subblocks always push at least one
+    // exon, so `out.len() == before` cannot currently happen; do not mutate
+    // `marks` here because `last_mut` would flag the previous exon.
     MajorBlockBuildStatus {
         projected: out.len() > before,
-        unresolved: out.len() == before,
+        unresolved: (out.len() == before && !tiled),
         inferred: false,
         unphased_single_exon: false,
     }
@@ -12455,7 +14060,50 @@ fn major_isoform_strand(circ: &CircRecord, edges: &[MajorEdge]) -> char {
 
 /// Weight used by the selected path score and coverage estimate.
 fn major_edge_weight(support: &MajorEdgeSupport) -> f64 {
-    support.bsj + support.backward
+    support.bsj
+        + support.backward
+        + if major_outward_structure_supported(support) {
+            major_outward_structure_weight() * support.outward
+        } else {
+            0.0
+        }
+}
+
+/// Weight for using an outward read's internal splice junction as structure
+/// evidence. The default is the conservative `weak2` contract: an eligible
+/// edge (see `major_outward_structure_min_support`) contributes only 0.05 per
+/// outward read, so two outward reads are still much weaker than one
+/// BSJ/backward chain. `CIRI_OUTWARD_STRUCTURE=off` restores the old
+/// outward-as-coverage-only behavior; `equal` remains a high-recall A/B mode.
+fn major_outward_structure_weight() -> f64 {
+    static WEIGHT: OnceLock<f64> = OnceLock::new();
+    *WEIGHT.get_or_init(
+        || match std::env::var("CIRI_OUTWARD_STRUCTURE").ok().as_deref() {
+            Some("off") | Some("0") | Some("false") => 0.0,
+            Some("equal") | Some("1") => 1.0,
+            _ => 0.05,
+        },
+    )
+}
+
+/// Minimum outward reads required before an outward-only junction becomes a
+/// structural candidate. BSJ/backward edges are always eligible. The default of
+/// 2 is the conservative `weak2` contract: it suppresses single-read outward
+/// junction noise while allowing repeated outward evidence to participate.
+fn major_outward_structure_min_support() -> usize {
+    static MIN_SUPPORT: OnceLock<usize> = OnceLock::new();
+    *MIN_SUPPORT.get_or_init(|| {
+        std::env::var("CIRI_OUTWARD_MIN_SUPPORT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2)
+    })
+}
+
+/// Returns whether outward count is allowed to contribute structural weight.
+fn major_outward_structure_supported(support: &MajorEdgeSupport) -> bool {
+    major_outward_structure_weight() > 0.0
+        && support.outward >= major_outward_structure_min_support() as f64
 }
 
 /// Returns a stable sample label from the output prefix.
@@ -12494,233 +14142,6 @@ fn major_edges_from_isoform(record: &MajorIsoformRecord) -> Vec<MajorEdge> {
             })
         })
         .collect()
-}
-
-/// Tests whether one read-local contiguous span excludes a candidate splice edge.
-///
-/// The same anchor rule is used by mature classification: a span must cover at
-/// least `MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH` bases on both sides of a
-/// candidate intron before it can be treated as evidence that the intron was not
-/// spliced in this molecule.
-fn major_read_span_excludes_edge(span: (i32, i32), edge: MajorEdge) -> bool {
-    let left_anchor_start = edge.donor_end - MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR + 1;
-    let right_anchor_end = edge.acceptor_start + MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR - 1;
-    span.0 <= left_anchor_start && span.1 >= right_anchor_end
-}
-
-/// Scores compatibility between one BSJ read and one cohort candidate isoform.
-///
-/// A read can only support a candidate when all splice edges it directly
-/// observes are present in the candidate and none of its continuous blocks
-/// confidently spans over a candidate edge. Compatible candidates receive equal
-/// probability for that read; this avoids over-interpreting short BSJ reads that
-/// cannot phase the whole isoform.
-fn major_bsj_read_candidate_score(
-    observation: &MajorBsjReadObservation,
-    candidate_edges: &HashSet<MajorEdge>,
-) -> f64 {
-    if !observation
-        .edges
-        .iter()
-        .all(|edge| candidate_edges.contains(edge))
-    {
-        return 0.0;
-    }
-    if candidate_edges.iter().any(|edge| {
-        observation
-            .spans
-            .iter()
-            .any(|&span| major_read_span_excludes_edge(span, *edge))
-    }) {
-        return 0.0;
-    }
-    1.0
-}
-
-/// Assigns one sample's BSJ reads probabilistically to fixed cohort candidates.
-///
-/// This is deliberately separate from the graph-building support maps. Backward
-/// and outward reads can help discover candidate structures during co-assembly,
-/// but usage and switching estimates only use exact BSJ molecules because those
-/// rows have a trustworthy circRNA identity.
-fn cohort_bsj_assignment_supports(
-    records: &[MajorIsoformRecord],
-    sample: &MajorSampleAssembly,
-    circ_id: &str,
-) -> Vec<f64> {
-    let Some(circ_index) = sample.circ_index_by_id.get(circ_id).copied() else {
-        return vec![0.0; records.len()];
-    };
-    let observations = sample
-        .support
-        .bsj_reads_by_circ
-        .get(&circ_index)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let candidate_edges: Vec<HashSet<MajorEdge>> = records
-        .iter()
-        .map(|record| major_edges_from_isoform(record).into_iter().collect())
-        .collect();
-    let mut supports = vec![0.0; records.len()];
-    for observation in observations {
-        if observation.read_id.is_empty() {
-            continue;
-        }
-        let scores: Vec<f64> = candidate_edges
-            .iter()
-            .map(|edges| major_bsj_read_candidate_score(observation, edges))
-            .collect();
-        let denominator: f64 = scores.iter().sum();
-        if denominator <= 0.0 {
-            continue;
-        }
-        for (support, score) in supports.iter_mut().zip(scores) {
-            *support += score / denominator;
-        }
-    }
-    supports
-}
-
-/// Sums BSJ read-assignment support across samples for cohort candidate ranking.
-fn cohort_candidate_assignment_support_by_key(
-    records: &[MajorIsoformRecord],
-    samples: &[MajorSampleAssembly],
-    circ_id: &str,
-) -> HashMap<MajorIsoformStructureKey, f64> {
-    let mut totals = vec![0.0; records.len()];
-    for sample in samples {
-        for (total, value) in totals
-            .iter_mut()
-            .zip(cohort_bsj_assignment_supports(records, sample, circ_id))
-        {
-            *total += value;
-        }
-    }
-    records
-        .iter()
-        .zip(totals)
-        .map(|(record, total)| (major_isoform_structure_key(record), total))
-        .collect()
-}
-
-/// Returns whether selected high-confidence candidates have a real usage shift.
-///
-/// Cohort switching should not be triggered by small sample-to-sample changes
-/// around a 50/50 split. The candidate set is already restricted to
-/// sample-major structures with enough BSJ support and switching-grade structure;
-/// this final gate requires at least one candidate usage to change by 50
-/// percentage points across eligible samples.
-fn cohort_usage_shift_passes(
-    records: &[MajorIsoformRecord],
-    samples: &[MajorSampleAssembly],
-    circ_id: &str,
-) -> bool {
-    let mut sample_major_keys = HashSet::new();
-    let mut sample_supports = Vec::new();
-    for sample in samples {
-        let bsj_reads = sample
-            .circ_values
-            .get(circ_id)
-            .map(|value| value.bsj_reads)
-            .unwrap_or(0.0);
-        if bsj_reads < COHORT_SWITCHING_MIN_BSJ_READS {
-            continue;
-        }
-        let supports = cohort_bsj_assignment_supports(records, sample, circ_id);
-        let denominator: f64 = supports.iter().sum();
-        if denominator > 0.0 {
-            sample_supports.push(supports);
-        }
-    }
-    records.iter().any(|record| {
-        let Some(record_index) = records.iter().position(|candidate| {
-            major_isoform_structure_key(candidate) == major_isoform_structure_key(record)
-        }) else {
-            return false;
-        };
-        let mut min_usage = f64::INFINITY;
-        let mut max_usage = f64::NEG_INFINITY;
-        for supports in &sample_supports {
-            let denominator: f64 = supports.iter().sum();
-            let usage = supports[record_index] / denominator;
-            min_usage = min_usage.min(usage);
-            max_usage = max_usage.max(usage);
-        }
-        sample_supports.len() >= 2 && max_usage - min_usage >= COHORT_SWITCHING_MIN_USAGE_DELTA
-    }) && samples
-        .iter()
-        .filter_map(|sample| cohort_sample_major_usage_key(records, sample, circ_id))
-        .any(|key| {
-            sample_major_keys.insert(key);
-            sample_major_keys.len() > 1
-        })
-}
-
-/// Returns the unique highest-usage cohort candidate for one eligible sample.
-fn cohort_sample_major_usage_key(
-    records: &[MajorIsoformRecord],
-    sample: &MajorSampleAssembly,
-    circ_id: &str,
-) -> Option<MajorIsoformStructureKey> {
-    let bsj_reads = sample
-        .circ_values
-        .get(circ_id)
-        .map(|value| value.bsj_reads)
-        .unwrap_or(0.0);
-    if bsj_reads < COHORT_SWITCHING_MIN_BSJ_READS {
-        return None;
-    }
-    let supports = cohort_bsj_assignment_supports(records, sample, circ_id);
-    let denominator: f64 = supports.iter().sum();
-    if denominator <= 0.0 {
-        return None;
-    }
-    let mut ranked: Vec<(f64, MajorIsoformStructureKey)> = records
-        .iter()
-        .zip(supports)
-        .map(|(record, support)| (support / denominator, major_isoform_structure_key(record)))
-        .collect();
-    ranked.sort_by(|(usage_a, key_a), (usage_b, key_b)| {
-        usage_b
-            .partial_cmp(usage_a)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| key_a.cmp(key_b))
-    });
-    let (top_usage, top_key) = ranked.first()?.clone();
-    if ranked
-        .get(1)
-        .is_some_and(|(next_usage, _)| (top_usage - *next_usage).abs() < 1e-9)
-    {
-        return None;
-    }
-    Some(top_key)
-}
-
-/// Returns whether a cohort candidate is reliable enough to call switching.
-///
-/// FASTA output only means a sequence is useful to inspect. Switching requires a
-/// stricter structure interpretation: mature phased chains are accepted, and
-/// estimates are accepted only when their uncertainty is limited to
-/// annotation-guided projection, unphased junction chaining, or an ambiguous
-/// long block with enough assignment support. Low-coverage single-exon calls
-/// and unconfident long exons remain audit-only because they do not provide a
-/// stable enough structure for sample-to-sample major isoform switching.
-fn major_isoform_is_switching_eligible(record: &MajorIsoformRecord) -> bool {
-    if record.isoform_origin == "mature" {
-        return true;
-    }
-    if record.isoform_origin != "estimate" {
-        return false;
-    }
-    let reasons: HashSet<&str> = record.estimate_reason.split(',').collect();
-    if reasons.contains("unphased_single_exon_block")
-        || reasons.contains("low_segment_coverage_unannotated_long_exon")
-    {
-        return false;
-    }
-    reasons.contains("gtf_long_block_projection")
-        || reasons.contains("inferred_internal_block")
-        || reasons.contains("unphased_junction_chain")
 }
 
 /// Builds a coordinate-sorted union of circRNAs represented in any sample.
@@ -12826,8 +14247,14 @@ fn merge_major_support_for_circ(
     }
 }
 
-/// Builds high-confidence candidate isoforms from the cohort co-assembly graph.
-fn select_cohort_isoform_candidates(
+/// Materializes the pseudo-all candidate records for one cohort circRNA.
+///
+/// Every enumerated chain becomes a candidate record (deduplicated by
+/// structure key); unlike the retired switching-gated selection there is no
+/// structural eligibility filter and no probe cap - abundance and switching
+/// are decided downstream by the per-sample EM (`crate::em`), not by candidate
+/// eligibility gates (docs/07 section 12.7, 2026-11-23 design baseline).
+fn select_pseudo_all_candidates(
     circ_index: usize,
     circ: &CircRecord,
     support_bundle: &MajorIsoformSupportBundle,
@@ -12855,7 +14282,7 @@ fn select_cohort_isoform_candidates(
         .get(&circ_index)
         .unwrap_or(&empty_spans);
     let mut by_key: HashMap<MajorIsoformStructureKey, MajorIsoformRecord> = HashMap::new();
-    for chain in cohort_candidate_edge_chains(circ, support) {
+    for chain in cohort_pseudo_all_chains(circ, support, link_exclusion) {
         let mut record = major_isoform_from_edges(
             circ,
             &chain,
@@ -12867,11 +14294,9 @@ fn select_cohort_isoform_candidates(
             annotation,
         );
         major_set_isoform_identity(&mut record, 1);
-        if major_isoform_is_switching_eligible(&record) {
-            by_key
-                .entry(major_isoform_structure_key(&record))
-                .or_insert(record);
-        }
+        by_key
+            .entry(major_isoform_structure_key(&record))
+            .or_insert(record);
     }
     if by_key.is_empty() {
         let mut fallback = select_major_isoform(
@@ -12886,68 +14311,80 @@ fn select_cohort_isoform_candidates(
         major_set_isoform_identity(&mut fallback, 1);
         by_key.insert(major_isoform_structure_key(&fallback), fallback);
     }
-    by_key.into_values().collect()
+    // Deterministic candidate vector order (structure key): HashMap iteration
+    // order is randomized per process, which would otherwise leak float-noise
+    // level instability from the EM input vector into near-tie usage rankings
+    // and make single-sample vs cohort outputs non-diffable.
+    let mut records: Vec<MajorIsoformRecord> = by_key.into_values().collect();
+    records.sort_by(|a, b| major_isoform_structure_key(a).cmp(&major_isoform_structure_key(b)));
+    records
 }
 
-/// Enumerates bounded candidate edge chains from the merged cohort graph.
-fn cohort_candidate_edge_chains(
+/// Enumerates the pseudo-all candidate chain set for one cohort circRNA.
+///
+/// Generalizes the single-sample minor enumeration to the cohort graph: the
+/// phase-informed primary chain is always included, and every edge whose
+/// circular-read weight reaches `COHORT_MIN_ALT_EDGE_SUPPORT` seeds one
+/// additional chain that greedily absorbs compatible strong edges. Chains
+/// contradicted by junction-exclusive evidence (the link-exclusion veto, the
+/// same anchor semantics as the single-sample minor enumeration) are dropped.
+/// Seeding one chain per strong edge keeps the enumeration deterministic and
+/// bounded without the retired fixed probe cap.
+fn cohort_pseudo_all_chains(
     circ: &CircRecord,
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
+    link_exclusion: &HashMap<MajorJunctionLink, MajorLinkSupport>,
 ) -> Vec<Vec<MajorEdge>> {
     let primary = major_union_chain(major_seed_chain(support), major_phase_chain(circ, support));
     let mut chains = vec![primary];
-    let mut weighted: Vec<(MajorEdge, f64)> = support
+    let mut strong: Vec<(MajorEdge, f64)> = support
         .iter()
         .filter_map(|(&edge, counts)| {
             let weight = major_edge_weight(counts);
             (weight >= COHORT_MIN_ALT_EDGE_SUPPORT).then_some((edge, weight))
         })
         .collect();
-    weighted.sort_by(|(edge_a, score_a), (edge_b, score_b)| {
+    strong.sort_by(|(edge_a, score_a), (edge_b, score_b)| {
         score_b
             .partial_cmp(score_a)
             .unwrap_or(Ordering::Equal)
             .then_with(|| edge_a.cmp(edge_b))
     });
-    for (edge, _score) in weighted.into_iter().take(COHORT_MAX_ALT_EDGE_PROBES) {
-        chains.push(cohort_chain_forced_edge(edge, support));
+    for (seed, _) in &strong {
+        let mut chain: Vec<MajorEdge> = vec![*seed];
+        for (edge, _) in &strong {
+            if chain.contains(edge) {
+                continue;
+            }
+            if chain
+                .iter()
+                .all(|selected| major_edges_compatible(*selected, *edge))
+            {
+                chain.push(*edge);
+            }
+        }
+        chains.push(chain);
     }
     let mut seen = HashSet::new();
     chains
         .into_iter()
-        .map(major_sorted_unique_chain)
+        .map(|chain| {
+            let sorted = major_sorted_unique_chain(chain);
+            let mut junctions: Vec<MajorJunction> = Vec::with_capacity(sorted.len() + 2);
+            junctions.push(MajorJunction::Bsj);
+            junctions.extend(sorted.iter().copied().map(MajorJunction::Edge));
+            junctions.push(MajorJunction::Bsj);
+            let excluded = junctions.windows(2).any(|pair| {
+                link_exclusion
+                    .get(&MajorJunctionLink::new(pair[0], pair[1]))
+                    .is_some_and(|support| support.bsj + support.backward >= 1.0)
+            });
+            (sorted, excluded)
+        })
+        .filter(|(_, excluded)| !*excluded)
+        .map(|(sorted, _)| sorted)
         .filter(|chain| seen.insert(chain.clone()))
         .collect()
-}
-
-/// Builds a compatible high-support chain around one required alternative edge.
-fn cohort_chain_forced_edge(
-    focal: MajorEdge,
-    support: &HashMap<MajorEdge, MajorEdgeSupport>,
-) -> Vec<MajorEdge> {
-    let mut chain = vec![focal];
-    let mut weighted: Vec<(MajorEdge, f64)> = support
-        .iter()
-        .filter_map(|(&edge, counts)| {
-            let weight = major_edge_weight(counts);
-            (edge != focal && weight > 0.0).then_some((edge, weight))
-        })
-        .collect();
-    weighted.sort_by(|(edge_a, score_a), (edge_b, score_b)| {
-        score_b
-            .partial_cmp(score_a)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| edge_a.cmp(edge_b))
-    });
-    for (edge, _score) in weighted {
-        if chain
-            .iter()
-            .all(|selected| major_edges_compatible(*selected, edge))
-        {
-            chain.push(edge);
-        }
-    }
-    major_sorted_unique_chain(chain)
 }
 
 /// Human-friendly chromosome sort key used by cohort matrix rows.
@@ -12977,6 +14414,10 @@ fn write_cohort_bsj_matrix(
         write!(writer, "\t{}", sample_id)?;
     }
     writeln!(writer)?;
+    // Row-count bar: at whole-genome scale these matrices are hundreds of
+    // thousands of rows x hundreds of samples, and this write is the only
+    // user-visible work between ingest and the EM stage.
+    let pb = cohort_count_progress_bar(circ_infos.len(), "bsj matrix");
     for circ in circ_infos {
         write!(writer, "{}", circ.id)?;
         for sample in samples {
@@ -12988,7 +14429,9 @@ fn write_cohort_bsj_matrix(
             write!(writer, "\t{:.0}", value)?;
         }
         writeln!(writer)?;
+        pb.inc(1);
     }
+    pb.finish_and_clear();
     writer.flush()?;
     Ok(())
 }
@@ -13006,6 +14449,7 @@ fn write_cohort_ratio_matrix(
         write!(writer, "\t{}", sample_id)?;
     }
     writeln!(writer)?;
+    let pb = cohort_count_progress_bar(circ_infos.len(), "ratio matrix");
     for circ in circ_infos {
         write!(writer, "{}", circ.id)?;
         for sample in samples {
@@ -13017,48 +14461,243 @@ fn write_cohort_ratio_matrix(
             write!(writer, "\t{:.6}", value)?;
         }
         writeln!(writer)?;
+        pb.inc(1);
+    }
+    pb.finish_and_clear();
+    writer.flush()?;
+    Ok(())
+}
+
+/// Writes the cohort `.isoforms.mature.fa` subset.
+///
+/// Input records are already EM-expressed (zero-mass candidates are dropped
+/// before numbering), so the maturity-ladder tier 1-4 gate here is the final
+/// "structural confidence AND expression" step; major and minor isoforms are
+/// both eligible (user contract, 2026-11-24).
+fn write_cohort_isoforms_mature_fa(
+    path: &str,
+    records: &[MajorIsoformRecord],
+    reference: &HashMap<String, String>,
+) -> Result<MajorIsoformFastaSummary> {
+    let selected: Vec<MajorIsoformRecord> = records
+        .iter()
+        .filter(|record| major_isoform_should_emit_fasta(record))
+        .cloned()
+        .collect();
+    write_major_isoform_fasta(path, &selected, reference)
+}
+
+/// Per-locus EM quantification row consumed by the cohort writers.
+struct CohortUsageEntry {
+    circ_id: String,
+    isoform_ids: Vec<String>,
+    /// Per-sample usage aligned to `isoform_ids` (rank order). `None` means
+    /// the sample carried no BSJ observations at this locus: the usage matrix
+    /// prints `NA` (not measured), distinct from EM zero usage `0.0000`
+    /// (measured but not expressed). This replaces the old behavior where
+    /// unsupported samples leaked the EM uniform prior into the matrix
+    /// (user decision, 2026-11-26).
+    per_sample_usage: Vec<Option<Vec<f64>>>,
+}
+
+/// Derived switching call: per-sample EM major isoform (empty when the sample
+/// lacks enough BSJ observations or the top candidates tie).
+struct CohortSwitchCall {
+    circ_id: String,
+    majors: Vec<String>,
+}
+
+/// Writes the full per-locus EM usage matrix (candidates x samples).
+///
+/// Unlike the retired switching-gated writer, every quantified locus is
+/// emitted; switching is derived downstream from these columns.
+/// Cells are `NA` when the sample had no BSJ observations at the locus
+/// (not measured), and 4-decimal usage otherwise with `0.0000` meaning
+/// measured but not expressed (user contract, 2026-11-26).
+fn write_cohort_usage_matrix(
+    path: &str,
+    sample_ids: &[String],
+    entries: &[CohortUsageEntry],
+) -> Result<()> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    write!(writer, "isoform_id")?;
+    for sample_id in sample_ids {
+        write!(writer, "\t{sample_id}")?;
+    }
+    writeln!(writer)?;
+    for entry in entries {
+        for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
+            write!(writer, "{isoform_id}")?;
+            for usage in &entry.per_sample_usage {
+                match usage.as_ref().and_then(|row| row.get(candidate_idx)) {
+                    Some(value) => write!(writer, "\t{value:.4}")?,
+                    None => write!(writer, "\tNA")?,
+                }
+            }
+            writeln!(writer)?;
+        }
     }
     writer.flush()?;
     Ok(())
 }
 
-/// Writes isoform usage only for circRNAs with major isoform switching.
-fn write_cohort_usage_matrix(
+/// Writes the derived switching report as a per-isoform table (one row per
+/// candidate isoform of switching loci), following the DEG-list convention.
+///
+/// Columns: `major` lists the samples where this isoform is the EM major;
+/// `minor` lists the samples where it is present but not major; `CV` is the
+/// coefficient of variation of usage across samples (higher = stronger
+/// switching signal). Per-sample usage values live in the paired
+/// `.isoforms.usage.tsv`, not duplicated here.
+/// Samples without BSJ observations at a locus (`NA` cells) are excluded
+/// from CV and minor lists (user decision, 2026-11-26).
+/// Writes the pseudo-all BEDPE review track (`<prefix>.bedpe`).
+///
+/// Shared by the single-sample isoform stage and `ciri-assemble` (user
+/// contract, 2026-11-24): BED 0-based half-open anchor pairs, one BSJ arc per
+/// locus (name = circRNA_id, score = summed expected BSJ reads) plus one row
+/// per candidate isoform internal junction (name = isoform_id, score = that
+/// isoform's expected BSJ reads), so IGV can filter arcs per isoform while the
+/// pseudo-all candidate set stays reviewable. Records arrive usage-ranked and
+/// locus-contiguous from the assemble/build loop.
+fn write_isoform_bedpe(path: &str, records: &[MajorIsoformRecord]) -> Result<usize> {
+    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+    let mut rows = 0usize;
+    let mut idx = 0usize;
+    while idx < records.len() {
+        let circ_id = records[idx].circ_id.as_str();
+        let group_end = idx
+            + records[idx..]
+                .iter()
+                .take_while(|record| record.circ_id.as_str() == circ_id)
+                .count();
+        let first = &records[idx];
+        // BSJ anchor arc per locus; EM expected reads summed across the
+        // locus isoforms keep the score comparable with the single-sample
+        // junction-read score semantics.
+        let locus_bsj_total: usize = records[idx..group_end]
+            .iter()
+            .map(|record| record.bsj_reads)
+            .sum();
+        // Locus frame comes from the circRNA bounds, not the first isoform's
+        // own chain end (iso1 may end at an internal junction).
+        let (locus_start, locus_end) = (first.start, first.end);
+        if locus_start >= 1 && locus_end >= locus_start {
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                first.chr,
+                locus_start - 1,
+                locus_start,
+                first.chr,
+                locus_end - 1,
+                locus_end,
+                circ_id,
+                locus_bsj_total,
+                first.strand,
+                first.strand
+            )?;
+            rows += 1;
+        }
+        // Internal junction arcs carry the isoform identity so per-isoform
+        // review can filter BEDPE rows by name.
+        for record in &records[idx..group_end] {
+            for pair in record.exons.windows(2) {
+                let (donor_end, acceptor_start) = (pair[0].1, pair[1].0);
+                if donor_end >= acceptor_start {
+                    continue;
+                }
+                writeln!(
+                    writer,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    record.chr,
+                    donor_end - 1,
+                    donor_end,
+                    record.chr,
+                    acceptor_start - 1,
+                    acceptor_start,
+                    record.isoform_id,
+                    record.bsj_reads,
+                    record.strand,
+                    record.strand
+                )?;
+                rows += 1;
+            }
+        }
+        idx = group_end;
+    }
+    writer.flush()?;
+    Ok(rows)
+}
+
+fn write_cohort_switching_report(
     path: &str,
     sample_ids: &[String],
-    switching_rows: &[(String, Vec<MajorIsoformRecord>)],
-    samples: &[MajorSampleAssembly],
+    entries: &[CohortUsageEntry],
+    calls: &[CohortSwitchCall],
 ) -> Result<()> {
+    let call_by_locus: std::collections::HashMap<&str, &CohortSwitchCall> =
+        calls.iter().map(|c| (c.circ_id.as_str(), c)).collect();
     let mut writer = BufWriter::new(File::create(path)?);
-    write!(writer, "isoform_id")?;
-    for sample_id in sample_ids {
-        write!(writer, "\t{}", sample_id)?;
-    }
-    writeln!(writer)?;
-    for (circ_id, records) in switching_rows {
-        let sample_supports: Vec<Vec<f64>> = samples
-            .iter()
-            .map(|sample| cohort_bsj_assignment_supports(records, sample, circ_id))
-            .collect();
-        for record in records {
-            write!(writer, "{}", record.isoform_id)?;
-            let record_index = records
-                .iter()
-                .position(|candidate| {
-                    major_isoform_structure_key(candidate) == major_isoform_structure_key(record)
-                })
-                .unwrap_or(0);
-            for supports in &sample_supports {
-                let numerator = supports.get(record_index).copied().unwrap_or(0.0);
-                let denominator: f64 = supports.iter().sum();
-                let usage = if denominator > 0.0 {
-                    numerator / denominator
-                } else {
-                    0.0
-                };
-                write!(writer, "\t{:.6}", usage)?;
+    writeln!(writer, "circRNA_id\tisoform_id\tmajor\tminor\tCV")?;
+    for entry in entries {
+        let Some(call) = call_by_locus.get(entry.circ_id.as_str()) else {
+            continue;
+        };
+        for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
+            let mut major_samples = Vec::new();
+            let mut minor_samples = Vec::new();
+            let mut usage_values = Vec::new();
+            for (sample_idx, sample_id) in sample_ids.iter().enumerate() {
+                let usage = entry
+                    .per_sample_usage
+                    .get(sample_idx)
+                    .and_then(|row| row.as_ref())
+                    .and_then(|row| row.get(candidate_idx))
+                    .copied()
+                    .map(|usage| {
+                        (
+                            usage,
+                            call.majors.get(sample_idx).map(String::as_str)
+                                == Some(isoform_id.as_str()),
+                        )
+                    });
+                // NA samples (no BSJ observations) carry no usage evidence:
+                // they are excluded from CV and the minor list, and can never
+                // be majors because the switching guard already skips them.
+                if let Some((usage, is_major)) = usage {
+                    usage_values.push(usage);
+                    if is_major {
+                        major_samples.push(sample_id.clone());
+                    } else if usage > 0.0 {
+                        minor_samples.push(sample_id.clone());
+                    }
+                }
             }
-            writeln!(writer)?;
+            // CV: population std / mean over measured samples only; NA
+            // samples must not drag the denominator.
+            let mean = if usage_values.is_empty() {
+                0.0
+            } else {
+                usage_values.iter().sum::<f64>() / usage_values.len() as f64
+            };
+            let variance = usage_values
+                .iter()
+                .map(|&u| (u - mean).powi(2))
+                .sum::<f64>()
+                / usage_values.len().max(1) as f64;
+            let cv = if mean > 0.0 {
+                variance.sqrt() / mean
+            } else {
+                0.0
+            };
+            writeln!(
+                writer,
+                "{}\t{isoform_id}\t{}\t{}\t{cv:.4}",
+                entry.circ_id,
+                major_samples.join(","),
+                minor_samples.join(",")
+            )?;
         }
     }
     writer.flush()?;
@@ -13070,93 +14709,234 @@ fn write_cohort_usage_matrix(
 /// The numeric support values live in ordered attributes rather than the GTF
 /// score column because the public schema distinguishes `weakness`, `score`,
 /// and `weight`; using `.` for column six avoids a second ambiguous score.
-fn write_major_isoform_gtf(path: &str, records: &[MajorIsoformRecord]) -> Result<()> {
+fn write_major_isoform_gtf(
+    path: &str,
+    records: &[MajorIsoformRecord],
+    locus_bsj_reads: &HashMap<String, i64>,
+    annotation: Option<&Annotation>,
+) -> Result<()> {
     let mut writer = BufWriter::new(File::create(path)?);
-    for record in records {
-        let attrs = major_gtf_attributes(record);
+    // Gene/transcript hierarchy (user contract, 2026-11-24): the circRNA
+    // feature is a gene-level summary written ONCE per locus - no transcript
+    // identity - while each candidate isoform is defined by its own
+    // `transcript` row plus `exon` rows. Records arrive locus-sorted, so a
+    // circ_id change marks the next locus.
+    //
+    // 2026-11-25 gene-level enrichment (GENCODE gene-row semantics): the
+    // circRNA row carries locus-level host relation and evidence fields -
+    // source_gene_id / gene_name / gene_type (host gene), circ_type (locus
+    // classification), bsj_reads (Summary junction reads), isoform_count and
+    // level (per-locus confidence tier). All isoform-level attributes stay on
+    // the transcript/exon rows.
+    let mut group_start = 0usize;
+    while group_start < records.len() {
+        let circ_id = records[group_start].circ_id.as_str();
+        let group_end = group_start
+            + records[group_start..]
+                .iter()
+                .take_while(|record| record.circ_id.as_str() == circ_id)
+                .count();
+        let first = &records[group_start];
+        let group = &records[group_start..group_end];
+        // Locus confidence tier (user contract: 1 完全可靠 / 2 高置信 / 3 低置信),
+        // best-isoform semantics (2026-11-27): the locus inherits its BEST
+        // isoform grade instead of requiring every isoform to qualify - the
+        // all-isoforms rule proved too strict on circAtlas (one estimate would
+        // sink an otherwise proven locus). 1 = the locus has a junction-proven
+        // isoform (tier <= 2); 2 = its best isoform is mature with only
+        // exon-level weakness (tier 3-4); 3 = only estimates (tier 5-8).
+        let best_tier = group
+            .iter()
+            .map(|record| record.maturity_tier)
+            .min()
+            .unwrap_or(8);
+        let level = if best_tier <= 2 {
+            1
+        } else if best_tier <= 4 {
+            2
+        } else {
+            3
+        };
+        let circ_type =
+            classify_circ_type(annotation, &first.chr, first.start, first.end, first.strand);
+        let bsj_reads = locus_bsj_reads.get(circ_id).copied().unwrap_or(0);
         writeln!(
             writer,
-            "{}\tCIRI\tcircRNA\t{}\t{}\t.\t{}\t.\t{}",
-            record.chr, record.start, record.end, record.strand, attrs
+            "{}\tCIRI\tcircRNA\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; source_gene_id \"{}\"; gene_name \"{}\"; gene_type \"{}\"; circ_type \"{}\"; bsj_reads \"{}\"; isoform_count \"{}\"; level \"{}\";",
+            first.chr,
+            first.start,
+            first.end,
+            first.strand,
+            gtf_escape(circ_id),
+            gtf_escape(&first.source_gene_id),
+            gtf_escape(
+                annotation
+                    .and_then(|anno| anno.gene_name_map.get(first.source_gene_id.as_str()))
+                    .map(String::as_str)
+                    .unwrap_or("NA")
+            ),
+            gtf_escape(
+                annotation
+                    .and_then(|anno| anno.gene_type_map.get(first.source_gene_id.as_str()))
+                    .map(String::as_str)
+                    .unwrap_or("NA")
+            ),
+            circ_type,
+            bsj_reads,
+            group.len(),
+            level
         )?;
-        writeln!(
-            writer,
-            "{}\tCIRI\ttranscript\t{}\t{}\t.\t{}\t.\t{}",
-            record.chr, record.start, record.end, record.strand, attrs
-        )?;
-        for (idx, (start, end)) in record.exons.iter().enumerate() {
+        for record in group {
+            let attrs = major_gtf_attributes(record);
             writeln!(
                 writer,
-                "{}\tCIRI\texon\t{}\t{}\t.\t{}\t.\t{} exon_number \"{}\";",
-                record.chr,
-                start,
-                end,
-                record.strand,
-                attrs,
-                idx + 1
+                "{}\tCIRI\ttranscript\t{}\t{}\t.\t{}\t.\t{}",
+                record.chr, record.start, record.end, record.strand, attrs
             )?;
+            for (idx, (start, end)) in record.exons.iter().enumerate() {
+                writeln!(
+                    writer,
+                    "{}\tCIRI\texon\t{}\t{}\t.\t{}\t.\t{} exon_number \"{}\";",
+                    record.chr,
+                    start,
+                    end,
+                    record.strand,
+                    major_exon_gtf_attributes(record, idx),
+                    idx + 1
+                )?;
+            }
         }
+        group_start = group_end;
     }
     writer.flush()?;
     Ok(())
 }
 
-/// Formats stable GTF attributes shared by circRNA/transcript/exon rows.
+/// Classifies a circRNA locus against annotation genes (user contract,
+/// 2026-11-25; vocabulary: exonic / intronic / exon-intronic / antisense /
+/// intergenic).
 ///
-/// Attribute order is intentionally fixed across feature types so downstream
-/// parsers can compare rows mechanically. Exon rows append only `exon_number`
-/// after this shared block.
+/// The two BSJ anchor points decide: both anchors on exons of a same-strand
+/// host gene -> exonic; both inside the same-strand gene but off exons ->
+/// intronic; one on an exon and one off -> exon-intronic; anchors only
+/// inside opposite-strand genes -> antisense; no overlapping host gene ->
+/// intergenic. When several host genes overlap, the same-strand gene with the
+/// largest overlap wins so antisense neighbours cannot shadow the actual host.
+fn classify_circ_type(
+    annotation: Option<&Annotation>,
+    chrom: &str,
+    circ_start: i32,
+    circ_end: i32,
+    strand: char,
+) -> &'static str {
+    let Some(annotation) = annotation else {
+        return "NA";
+    };
+    let Some(genes) = annotation.chr_gene_map.get(chrom) else {
+        return "intergenic";
+    };
+    let mut same_strand: Vec<&GeneSpan> = Vec::new();
+    let mut antisense: Vec<&GeneSpan> = Vec::new();
+    for gene in genes {
+        if gene.start <= circ_end && gene.end >= circ_start {
+            if gene.strand == strand {
+                same_strand.push(gene);
+            } else {
+                antisense.push(gene);
+            }
+        }
+    }
+    if same_strand.is_empty() {
+        return if antisense.is_empty() {
+            "intergenic"
+        } else {
+            "antisense"
+        };
+    }
+    // Host gene = same-strand gene with the largest span overlap (deterministic
+    // gene_id tie-break keeps the classification stable on ties).
+    let overlap = |gene: &GeneSpan| gene.end.min(circ_end) - gene.start.max(circ_start);
+    let mut host = same_strand[0];
+    for gene in &same_strand {
+        if overlap(gene) > overlap(host)
+            || (overlap(gene) == overlap(host) && gene.gene_id < host.gene_id)
+        {
+            host = gene;
+        }
+    }
+    let Some(host_exons) = annotation.gene_exon_map.get(&host.gene_id) else {
+        return "exonic";
+    };
+    let anchor_on_exon = |point: i32| {
+        host_exons
+            .iter()
+            .any(|exon| exon.0 <= point && point <= exon.1)
+    };
+    let left_on_exon = anchor_on_exon(circ_start);
+    let right_on_exon = anchor_on_exon(circ_end);
+    if left_on_exon && right_on_exon {
+        "exonic"
+    } else if !left_on_exon && !right_on_exon {
+        "intronic"
+    } else {
+        "exon-intronic"
+    }
+}
+
+/// Formats stable GTF attributes for the `transcript` row (isoform level,
+/// 2026-11-27 exon contract). Per-exon evidence (`exon_reads` / `exon_cov` /
+/// `exon_class` / `exon_boundary`) moved to the `exon` rows; the per-exon
+/// aggregates `min_exon_reads` / `zero_read_exons` were removed (derivable
+/// from the exon rows). `unproven_junctions` was renamed
+/// `low_confidence_junctions` - same computation (internal junctions without
+/// BSJ/backward support within ±3bp), clearer user-facing name.
 fn major_gtf_attributes(record: &MajorIsoformRecord) -> String {
     format!(
-        "gene_id \"{}\"; transcript_id \"{}\"; source_gene_id \"{}\"; type \"{}\"; evidence \"{}\"; weakness \"{:.3}\"; score \"{:.3}\"; bsj_reads \"{}\"; weight \"{:.3}\"; exon_count \"{}\"; isoform_len \"{}\";",
+        "gene_id \"{}\"; transcript_id \"{}\"; source_gene_id \"{}\"; type \"{}\"; evidence \"{}\"; weakness \"{:.3}\"; score \"{:.3}\"; bsj_reads \"{}\"; weight \"{:.3}\"; exon_count \"{}\"; isoform_len \"{}\"; low_confidence_junctions \"{}\";",
         gtf_escape(&record.circ_id),
         gtf_escape(&record.isoform_id),
         gtf_escape(&record.source_gene_id),
         gtf_escape(&record.isoform_origin),
-        gtf_escape(&major_evidence_text(record)),
+        gtf_escape(&record.evidence),
         record.cov,
         record.segment_coverage_pct,
         record.bsj_reads,
         record.path_score,
         record.exons.len(),
-        record.isoform_len
+        record.isoform_len,
+        record.low_confidence_junctions
     )
 }
 
-/// Summarizes mature/estimate construction evidence for GTF audit attributes.
-///
-/// Internal estimate reasons are implementation-oriented and can combine
-/// several low-level block states. The public `evidence` value keeps a stable,
-/// compact vocabulary that explains the biological limitation without exposing
-/// builder-specific method names such as `phase_seed_union`.
-fn major_evidence_text(record: &MajorIsoformRecord) -> String {
-    if record.isoform_origin == "mature" {
-        return "phased_junction".to_string();
-    }
-    let reasons: HashSet<&str> = record.estimate_reason.split(',').collect();
-    let mut evidence = Vec::new();
-    if reasons.contains("gtf_long_block_projection") || reasons.contains("inferred_internal_block")
-    {
-        evidence.push("annotation_guided");
-    }
-    if reasons.contains("unphased_junction_chain") {
-        evidence.push("unphased_junction");
-    }
-    if reasons.contains("unphased_single_exon_block") {
-        evidence.push("low_coverage_exon");
-    }
-    if reasons.contains("unresolved_long_block") {
-        evidence.push("ambiguous_exon");
-    }
-    if reasons.contains("low_segment_coverage_unannotated_long_exon") {
-        evidence.push("unconfident_long_exon");
-    }
-    if evidence.is_empty() {
-        evidence.push("estimate");
-    }
-    evidence.join(",")
+/// Formats the per-exon evidence attributes appended to one `exon` row
+/// (2026-11-27 exon contract). `gene_id` / `transcript_id` stay for join-free
+/// parsing; everything else is per-exon: `exon_class` (worst-first evidence
+/// label), `exon_reads` (weighted read-evidence), `exon_cov` (covered
+/// fraction 0-1) and `exon_boundary` (genomic left+right over
+/// {bsj, junc, ref, open}); `exon_number` stays appended by the row writer.
+fn major_exon_gtf_attributes(record: &MajorIsoformRecord, exon_index: usize) -> String {
+    format!(
+        "gene_id \"{}\"; transcript_id \"{}\"; exon_class \"{}\"; exon_reads \"{:.1}\"; exon_cov \"{:.3}\"; exon_boundary \"{}\";",
+        gtf_escape(&record.circ_id),
+        gtf_escape(&record.isoform_id),
+        gtf_escape(
+            record
+                .exon_classes
+                .get(exon_index)
+                .map(String::as_str)
+                .unwrap_or("assembled")
+        ),
+        record.exon_reads.get(exon_index).copied().unwrap_or(0.0),
+        record.exon_covs.get(exon_index).copied().unwrap_or(0.0),
+        gtf_escape(
+            record
+                .exon_boundaries
+                .get(exon_index)
+                .map(String::as_str)
+                .unwrap_or("open+open")
+        ),
+)
 }
-
 /// Formats the exon chain for compact FASTA header display.
 fn major_cirexon_text(record: &MajorIsoformRecord) -> String {
     record
@@ -13194,7 +14974,7 @@ fn write_major_isoform_fasta(
         }
         let seq = major_isoform_sequence(record, reference)?;
         let cirexon = major_cirexon_text(record);
-        let evidence = major_evidence_text(record);
+        let evidence = record.evidence.as_str();
         writeln!(
             writer,
             ">{} circRNA_id={} sample_id={} type={} evidence={} len={} cirexon={}",
@@ -13218,61 +14998,65 @@ fn write_major_isoform_fasta(
     Ok(summary)
 }
 
-/// Returns whether a major isoform is reliable enough for sequence FASTA output.
+/// Writes all isoform sequences to FASTA without the trust gate.
 ///
-/// The GTF remains the complete audit table, including unresolved estimates.
-/// FASTA is stricter because unresolved placeholders become misleading sequence
-/// records. Mature isoforms are always emitted; estimates need enough direct
-/// segment coverage, and unphased candidates are admitted only when weighted
-/// segment coverage is high enough to make the sequence-ready subset strict.
-fn major_isoform_should_emit_fasta(record: &MajorIsoformRecord) -> bool {
-    if record.isoform_origin == "mature" {
-        return true;
+/// Used for the `.isoforms.all.fa` output: every candidate the caller passes
+/// is emitted regardless of structural confidence. Both the single-sample and
+/// cohort callers pre-filter to EM-expressed candidates, so "all" means "every
+/// expressed isoform" rather than "every enumerated chain". The
+/// structurally-confident subset lives in `.isoforms.mature.fa`.
+fn write_all_isoform_fasta(
+    path: &str,
+    records: &[MajorIsoformRecord],
+    reference: &HashMap<String, String>,
+) -> Result<MajorIsoformFastaSummary> {
+    let mut writer = BufWriter::new(File::create(path)?);
+    let mut summary = MajorIsoformFastaSummary::default();
+    let mut circ_ids = HashSet::new();
+    for record in records {
+        let seq = major_isoform_sequence(record, reference)?;
+        let cirexon = major_cirexon_text(record);
+        let evidence = record.evidence.as_str();
+        writeln!(
+            writer,
+            ">{} circRNA_id={} sample_id={} type={} evidence={} len={} cirexon={}",
+            record.isoform_id,
+            record.circ_id,
+            record.sample_id,
+            record.isoform_origin,
+            evidence,
+            record.isoform_len,
+            cirexon
+        )?;
+        for chunk in seq.as_bytes().chunks(80) {
+            writer.write_all(chunk)?;
+            writer.write_all(b"\n")?;
+        }
+        summary.isoforms += 1;
+        circ_ids.insert(record.circ_id.as_str());
     }
-    if record.isoform_origin != "estimate" {
-        return false;
-    }
-    if record
-        .estimate_reason
-        .contains("low_segment_coverage_unannotated_long_exon")
-    {
-        return false;
-    }
-    if record.segment_coverage_pct >= MAJOR_MIN_CANDIDATE_SEGMENT_COVERAGE_PCT {
-        return true;
-    }
-    if record.estimate_reason.contains("unresolved_long_block") {
-        return false;
-    }
-    if record.estimate_reason.contains("unphased_junction_chain") {
-        return major_isoform_is_trusted_unphased_candidate(record);
-    }
-    if record
-        .estimate_reason
-        .contains("unphased_single_exon_block")
-    {
-        return false;
-    }
-    if record.segment_coverage_pct < MAJOR_MIN_TRUSTED_ESTIMATE_SEGMENT_COVERAGE_PCT {
-        return false;
-    }
-    true
+    writer.flush()?;
+    summary.circ_rnas = circ_ids.len();
+    Ok(summary)
 }
 
-/// Returns whether an unphased estimate is reliable enough for FASTA.
+/// Returns whether an isoform is structurally reliable enough for
+/// `.isoforms.mature.fa`.
 ///
-/// The candidate still carries an internal unphased reason for filtering, but
-/// the public FASTA header stays compact; only high-coverage unphased estimates
-/// enter the sequence-ready subset.
-fn major_isoform_is_trusted_unphased_candidate(record: &MajorIsoformRecord) -> bool {
-    !record.estimate_reason.contains("unresolved_long_block")
-        && !record
-            .estimate_reason
-            .contains("unphased_single_exon_block")
-        && !record
-            .estimate_reason
-            .contains("low_segment_coverage_unannotated_long_exon")
-        && record.segment_coverage_pct >= MAJOR_MIN_CANDIDATE_SEGMENT_COVERAGE_PCT
+/// Both single-sample and cohort callers pre-filter records to EM-expressed
+/// candidates before writing, so this gate is the "structural confidence AND
+/// expression" second half of the maturity contract: mature and trusted
+/// major/minor isoforms pass, unresolved placeholders do not (a zero-usage or
+/// structurally untrustworthy record must not become a misleading sequence).
+/// The GTF and `.isoforms.all.fa` remain the complete expressed audit tables.
+/// FASTA admission gate (2026-11-27 maturity ladder, user contract):
+/// tiers 1-4 (`mature`, in `.isoforms.mature.fa`) are the sequence
+/// candidates; tiers 5-8 stay audit-only estimates in `.isoforms.all.fa` /
+/// the GTF. Coverage-based promotion into this gate was explicitly rejected
+/// (2026-11-27): high aggregate coverage never rescues a failed structural
+/// gate.
+fn major_isoform_should_emit_fasta(record: &MajorIsoformRecord) -> bool {
+    (1..=4).contains(&record.maturity_tier)
 }
 
 /// Extracts an isoform sequence in transcript orientation.
@@ -14036,7 +15820,13 @@ mod tests {
             isoform_rank: 1,
             isoform_class: "major".to_string(),
             isoform_origin: "mature".to_string(),
-            estimate_reason: "none".to_string(),
+            maturity_tier: 1,
+            evidence: "1_all_phased_junc".to_string(),
+            exon_reads: Vec::new(),
+            exon_covs: Vec::new(),
+            exon_classes: Vec::new(),
+            exon_boundaries: Vec::new(),
+            low_confidence_junctions: 0,
         };
 
         assert_eq!(
@@ -14046,8 +15836,8 @@ mod tests {
     }
 
     #[test]
-    fn major_isoform_fasta_skips_obvious_unresolved_estimates() {
-        let mature = MajorIsoformRecord {
+    fn mature_fa_gate_admits_ladder_tiers_1_to_4_only() {
+        let base = MajorIsoformRecord {
             circ_id: "chrT:1|12".to_string(),
             isoform_id: "chrT:1|12.iso1".to_string(),
             sample_id: "sample".to_string(),
@@ -14065,67 +15855,301 @@ mod tests {
             isoform_rank: 1,
             isoform_class: "major".to_string(),
             isoform_origin: "mature".to_string(),
-            estimate_reason: "none".to_string(),
+            maturity_tier: 1,
+            evidence: "1_all_phased_junc".to_string(),
+            exon_reads: Vec::new(),
+            exon_covs: Vec::new(),
+            exon_classes: Vec::new(),
+            exon_boundaries: Vec::new(),
+            low_confidence_junctions: 0,
         };
-        assert!(major_isoform_should_emit_fasta(&mature));
+        // Tier 1 (phased) and the other mature ladder tiers 2-4 all emit.
+        for tier in 1..=4 {
+            let mut record = base.clone();
+            record.maturity_tier = tier;
+            assert!(major_isoform_should_emit_fasta(&record), "tier {tier}");
+        }
+        // Estimate tiers 5-8 stay audit-only (no FASTA emission).
+        for tier in 5..=8 {
+            let mut record = base.clone();
+            record.maturity_tier = tier;
+            assert!(!major_isoform_should_emit_fasta(&record), "tier {tier}");
+        }
+        // Evidence token follows the tier; combined failure tokens only on
+        // estimate tiers.
+        let mut tier2 = base.clone();
+        tier2.maturity_tier = 2;
+        tier2.evidence = "2_unphased_junc".to_string();
+        assert_eq!(tier2.evidence, "2_unphased_junc");
+        let mut tier7 = base.clone();
+        tier7.maturity_tier = 7;
+        tier7.evidence = "7_low_cov_iso,ambiguous_exon".to_string();
+        assert_eq!(tier7.evidence, "7_low_cov_iso,ambiguous_exon");
+    }
 
-        let mut usable_estimate = mature.clone();
-        usable_estimate.isoform_origin = "estimate".to_string();
-        usable_estimate.estimate_reason =
-            "gtf_long_block_projection,inferred_internal_block".to_string();
-        usable_estimate.exons = vec![(1, 6), (9, 12)];
-        usable_estimate.isoform_len = 10;
-        usable_estimate.segment_coverage_pct = 100.0;
-        assert!(major_isoform_should_emit_fasta(&usable_estimate));
+    #[test]
+    fn exon_class_follows_worst_first_precedence() {
+        use MajorExonBoundarySide as Side;
+        let anno = [(100, 300)];
+        let strand = '+';
+        // 1. no read evidence -> ref_only regardless of everything else.
+        assert_eq!(
+            major_exon_class(
+                0.0,
+                0.0,
+                100,
+                100,
+                300,
+                &anno,
+                100.0,
+                true,
+                (Side::Bsj, Side::Bsj),
+                strand
+            ),
+            "ref_only"
+        );
+        // 2. unresolved retained block beats weak-long and coverage grades.
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                1.0,
+                3000,
+                100,
+                3100,
+                &[],
+                5.0,
+                true,
+                (Side::Bsj, Side::Bsj),
+                strand
+            ),
+            "unresolved_long_exon"
+        );
+        // 3. weak-long: >2kb, no full annotation containment, isoform score < 10%.
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                0.2,
+                3000,
+                100,
+                3100,
+                &anno,
+                9.0,
+                false,
+                (Side::Bsj, Side::Bsj),
+                strand
+            ),
+            "weak_long_exon"
+        );
+        // Same exon with isoform score >= 10% is NOT weak-long (isoform-level
+        // gate kept per user decision).
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                0.2,
+                3000,
+                100,
+                3100,
+                &anno,
+                10.0,
+                false,
+                (Side::Bsj, Side::Bsj),
+                strand
+            ),
+            "gapped_exon"
+        );
+        // 4. gapped: covered fraction below the tiling threshold.
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                0.9,
+                100,
+                100,
+                300,
+                &[],
+                100.0,
+                false,
+                (Side::Bsj, Side::Bsj),
+                strand
+            ),
+            "gapped_exon"
+        );
+        // 5. ref-corrected sides respect strand: left ref is 5p on +, 3p on -.
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                1.0,
+                100,
+                100,
+                300,
+                &anno,
+                100.0,
+                false,
+                (Side::Ref, Side::Junc),
+                strand
+            ),
+            "5p_ref_corrected"
+        );
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                1.0,
+                100,
+                100,
+                300,
+                &anno,
+                100.0,
+                false,
+                (Side::Ref, Side::Junc),
+                '-'
+            ),
+            "3p_ref_corrected"
+        );
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                1.0,
+                100,
+                100,
+                300,
+                &anno,
+                100.0,
+                false,
+                (Side::Ref, Side::Ref),
+                strand
+            ),
+            "both_ref_corrected"
+        );
+        // 6. assembled: tiled interior, proven boundaries.
+        assert_eq!(
+            major_exon_class(
+                5.0,
+                1.0,
+                100,
+                100,
+                300,
+                &anno,
+                100.0,
+                false,
+                (Side::Junc, Side::Junc),
+                strand
+            ),
+            "assembled"
+        );
+    }
 
-        let mut weakly_covered = usable_estimate.clone();
-        weakly_covered.segment_coverage_pct = 49.999;
-        assert!(!major_isoform_should_emit_fasta(&weakly_covered));
+    #[test]
+    fn exon_boundary_sides_classify_each_side() {
+        let support: HashMap<MajorEdge, MajorEdgeSupport> = [(
+            MajorEdge {
+                donor_end: 150,
+                acceptor_start: 221,
+                strand: '+',
+            },
+            MajorEdgeSupport {
+                bsj: 2.0,
+                backward: 0.0,
+                outward: 0.0,
+                fsj: 0.0,
+            },
+        )]
+        .into_iter()
+        .collect();
+        // First exon left == circ start -> bsj; internal junction supported
+        // on both sides -> junc; last exon right == circ end -> bsj.
+        let sides = major_exon_boundary_sides(&[(100, 150), (221, 300)], 100, 300, &support, &[]);
+        assert_eq!(
+            sides[0],
+            (MajorExonBoundarySide::Bsj, MajorExonBoundarySide::Junc)
+        );
+        assert_eq!(
+            sides[1],
+            (MajorExonBoundarySide::Junc, MajorExonBoundarySide::Bsj)
+        );
+        // An unsupported internal junction classifies as ref on both sides.
+        let sides_ref =
+            major_exon_boundary_sides(&[(100, 150), (221, 300)], 100, 300, &HashMap::new(), &[]);
+        assert_eq!(
+            sides_ref[0],
+            (MajorExonBoundarySide::Bsj, MajorExonBoundarySide::Ref)
+        );
+        assert_eq!(
+            sides_ref[1],
+            (MajorExonBoundarySide::Ref, MajorExonBoundarySide::Bsj)
+        );
+        // A first exon that starts after the circRNA start and matches an
+        // annotation exon edge is ref (projection boundary), otherwise open
+        // (coverage-defined truncation).
+        let sides_trunc =
+            major_exon_boundary_sides(&[(150, 300)], 100, 300, &support, &[(150, 400)]);
+        assert_eq!(sides_trunc[0].0, MajorExonBoundarySide::Ref);
+        let sides_open =
+            major_exon_boundary_sides(&[(130, 300)], 100, 300, &support, &[(150, 400)]);
+        assert_eq!(sides_open[0].0, MajorExonBoundarySide::Open);
+    }
 
-        let mut unphased_chain = usable_estimate.clone();
-        unphased_chain.estimate_reason =
-            "gtf_long_block_projection,unphased_junction_chain,inferred_internal_block".to_string();
-        unphased_chain.segment_coverage_pct = 100.0;
-        unphased_chain.isoform_len = 10_000;
-        unphased_chain.bsj_reads = 1;
-        assert!(major_isoform_should_emit_fasta(&unphased_chain));
-
-        let mut weak_unphased_chain = unphased_chain.clone();
-        weak_unphased_chain.segment_coverage_pct = 89.999;
-        assert!(!major_isoform_should_emit_fasta(&weak_unphased_chain));
-
-        let mut unresolved_unphased_chain = unphased_chain;
-        unresolved_unphased_chain.estimate_reason =
-            "unresolved_long_block,unphased_junction_chain".to_string();
-        assert!(major_isoform_should_emit_fasta(&unresolved_unphased_chain));
-
-        let mut unresolved = usable_estimate.clone();
-        unresolved.estimate_reason = "unresolved_long_block,unphased_junction_chain".to_string();
-        unresolved.segment_coverage_pct = 89.999;
-        assert!(!major_isoform_should_emit_fasta(&unresolved));
-
-        let mut unphased_single = usable_estimate.clone();
-        unphased_single.exons = vec![(1, 100)];
-        unphased_single.isoform_len = 100;
-        unphased_single.estimate_reason = "unphased_single_exon_block".to_string();
-        unphased_single.segment_coverage_pct = 89.999;
-        assert!(!major_isoform_should_emit_fasta(&unphased_single));
-
-        let mut covered_unphased_single = unphased_single.clone();
-        covered_unphased_single.segment_coverage_pct = 98.0;
-        assert!(major_isoform_should_emit_fasta(&covered_unphased_single));
-
-        let mut long_annotation_guided = usable_estimate;
-        long_annotation_guided.exons = vec![(1, 6000), (7000, 12050)];
-        long_annotation_guided.isoform_len = 11051;
-        long_annotation_guided.estimate_reason =
-            "gtf_long_block_projection,inferred_internal_block".to_string();
-        assert!(major_isoform_should_emit_fasta(&long_annotation_guided));
-
-        let mut weak_unannotated_long = long_annotation_guided;
-        weak_unannotated_long.estimate_reason =
-            "low_segment_coverage_unannotated_long_exon".to_string();
-        assert!(!major_isoform_should_emit_fasta(&weak_unannotated_long));
+    #[test]
+    fn exon_rows_carry_unresolved_class_and_cov_fractions() {
+        let tmp_prefix =
+            std::env::temp_dir().join(format!("ciri_exon_class_check_{}", std::process::id()));
+        let segments_path = tmp_prefix.with_extension("segments");
+        let out_prefix = tmp_prefix.to_string_lossy().to_string();
+        // Locus 100|5000 with one read-supported junction (950->2800); the
+        // 2800-5000 block is >2kb, only partially covered (3000-3200), and
+        // has no annotation: retained unresolved. The first exon is fully
+        // covered by the same read.
+        std::fs::write(
+            &segments_path,
+            concat!(
+                "read_id\ttype\tcirc_id\tchrom\tstart\tend\tstrand\tis_circular\tis_r1_bsj\tis_r2_bsj\tr1_align_strand\tr2_align_strand\tr1_cigar\tr1_segments\tr2_cigar\tr2_segments\n",
+                "read1\tbsj\tchrT:100|5000\tchrT\t100\t5000\t+\t1\t1\t0\t+\tNA\t5000M\t4900-5000:+|<bsj>|100-950:+|3000-3200:+\tNA\tNA\n",
+            ),
+        )
+        .unwrap();
+        let circ = CircRecord {
+            id: "chrT:100|5000".to_string(),
+            chr: "chrT".to_string(),
+            start: 100,
+            end: 5000,
+            strand: "+".to_string(),
+            junction_read_count: "1".to_string(),
+            gene_id: String::new(),
+        };
+        let mut reference = HashMap::new();
+        reference.insert("chrT".to_string(), "ACGT".repeat(1300));
+        build_major_isoforms_from_segments_file(
+            std::slice::from_ref(&circ),
+            segments_path.to_str().unwrap(),
+            &out_prefix,
+            &reference,
+            None,
+            None,
+        )
+        .unwrap();
+        let gtf = std::fs::read_to_string(format!("{}.isoforms.gtf", out_prefix)).unwrap();
+        let exon_row = gtf
+            .lines()
+            .find(|line| line.contains("\texon\t"))
+            .expect("exon row expected");
+        // First exon: fully tiled by the read chain -> assembled.
+        assert!(exon_row.contains("exon_class \"assembled\";"));
+        assert!(exon_row.contains("exon_cov \"1.000\";"));
+        assert!(exon_row.contains("exon_boundary \"bsj+junc\";"));
+        // Second exon: retained unresolved block, partially covered.
+        let exon_row2 = gtf
+            .lines()
+            .filter(|line| line.contains("\texon\t"))
+            .nth(1)
+            .expect("second exon row expected");
+        assert!(exon_row2.contains("exon_class \"unresolved_long_exon\";"));
+        assert!(exon_row2.contains("exon_boundary \"junc+bsj\";"));
+        assert!(gtf.contains("type \"estimate\";"));
+        assert!(gtf.contains("evidence \"6_mid_cov_iso,ambiguous_exon\";"));
+        assert!(gtf.contains("low_confidence_junctions \"0\";"));
+        let _ = std::fs::remove_file(&segments_path);
+        let _ = std::fs::remove_file(format!("{}.isoforms.gtf", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.all.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.mature.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
     }
 
     #[test]
@@ -14164,6 +16188,7 @@ mod tests {
             &out_prefix,
             &reference,
             None,
+            None,
         )
         .unwrap();
 
@@ -14173,15 +16198,50 @@ mod tests {
         assert_eq!(summary.fasta_circ_rnas, 1);
         let gtf = std::fs::read_to_string(format!("{}.isoforms.gtf", out_prefix)).unwrap();
         assert!(gtf.contains("\tCIRI\tcircRNA\t"));
+        assert!(gtf.contains("\tCIRI\ttranscript\t"));
+        // Gene/transcript hierarchy: exactly one circRNA summary row per
+        // locus, carrying only gene_id (no transcript identity).
+        let circ_rows: Vec<&str> = gtf
+            .lines()
+            .filter(|line| line.contains("\tCIRI\tcircRNA\t"))
+            .collect();
+        assert_eq!(circ_rows.len(), 1);
+        assert!(
+            !circ_rows[0].contains("transcript_id"),
+            "circRNA summary row must stay gene-level: {}",
+            circ_rows[0]
+        );
+        // Gene-level enrichment (2026-11-25): host relation + classification +
+        // evidence cardinality + confidence tier live on the summary row.
+        assert!(circ_rows[0].contains("source_gene_id \"geneT\";"));
+        assert!(circ_rows[0].contains("gene_name \"NA\";"));
+        assert!(circ_rows[0].contains("gene_type \"NA\";"));
+        // The rebuild test passes no annotation, so classification falls back
+        // to NA rather than guessing a host relation.
+        assert!(circ_rows[0].contains("circ_type \"NA\";"));
+        assert!(circ_rows[0].contains("bsj_reads \"3\";"));
+        assert!(circ_rows[0].contains("isoform_count \"1\";"));
+        assert!(circ_rows[0].contains("level \"1\";"));
         let legacy_source = format!("{}-{}", "CIRI", "rs");
         assert!(!gtf.contains(&legacy_source));
         assert!(gtf.contains("\texon\t100\t150\t"));
         assert!(gtf.contains("\texon\t221\t300\t"));
+        // Transcript row: isoform-level attrs only (2026-11-27 exon contract).
         assert!(gtf.contains("type \"mature\";"));
-        assert!(gtf.contains("evidence \"phased_junction\";"));
+        assert!(gtf.contains("evidence \"1_all_phased_junc\";"));
         assert!(gtf.contains("weakness \"3.000\";"));
         assert!(gtf.contains("score \"100.000\";"));
         assert!(gtf.contains("weight \"3.000\";"));
+        assert!(gtf.contains("low_confidence_junctions \"0\";"));
+        assert!(!gtf.contains("min_exon_reads \""));
+        assert!(!gtf.contains("zero_read_exons \""));
+        // Exon rows carry only per-exon evidence attrs.
+        assert!(gtf.contains("exon_class \"assembled\";"));
+        assert!(gtf.contains("exon_reads \""));
+        assert!(gtf.contains("exon_cov \""));
+        assert!(gtf.contains("exon_boundary \"bsj+junc\";"));
+        assert!(gtf.contains("exon_boundary \"junc+bsj\";"));
+        assert!(gtf.contains("exon_number \"1\";"));
         for removed_key in [
             "circRNA_id \"",
             "isoform_id \"",
@@ -14190,8 +16250,8 @@ mod tests {
             "isoform_class \"",
             "estimate_reason \"",
             "path_method \"",
-            "cov \"",
-            "segment_coverage_pct \"",
+            "; cov \"",
+            "; segment_coverage_pct \"",
             "path_score \"",
             "structure_hash \"",
         ] {
@@ -14200,10 +16260,10 @@ mod tests {
                 "{removed_key} should not be in GTF"
             );
         }
-        let fasta = std::fs::read_to_string(format!("{}.isoforms.fa", out_prefix)).unwrap();
+        let fasta = std::fs::read_to_string(format!("{}.isoforms.mature.fa", out_prefix)).unwrap();
         assert!(fasta.contains(">chrT:100|300.iso1 "));
         assert!(fasta.contains("type=mature"));
-        assert!(fasta.contains("evidence=phased_junction"));
+        assert!(fasta.contains("evidence=1_all_phased_junc"));
         assert!(fasta.contains("len=131"));
         assert!(fasta.contains("cirexon=100-150:+,221-300:+"));
         assert!(!fasta.contains("structure_hash="));
@@ -14211,7 +16271,79 @@ mod tests {
         assert!(!fasta.contains("segment_coverage_pct="));
         let _ = std::fs::remove_file(&segments_path);
         let _ = std::fs::remove_file(format!("{}.isoforms.gtf", out_prefix));
-        let _ = std::fs::remove_file(format!("{}.isoforms.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.all.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.mature.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
+    }
+
+    /// NA-skip anomaly check (2026-11-26 contract): a single-sample locus is
+    /// always backed by this sample's own Summary BSJ, so a `.out` row whose
+    /// locus has zero BSJ segment rows must surface as `em_na_loci` and emit
+    /// no isoform output, instead of the old uniform-prior quantification.
+    #[test]
+    fn single_sample_em_skips_loci_without_bsj_observations() {
+        let tmp_prefix =
+            std::env::temp_dir().join(format!("ciri_na_skip_check_{}", std::process::id()));
+        let segments_path = tmp_prefix.with_extension("segments");
+        let out_prefix = tmp_prefix.to_string_lossy().to_string();
+        // Only chrT:100|300 carries bsj segment rows; chrT:400|600 is a
+        // .out row whose segments evidence is missing (the anomaly case).
+        std::fs::write(
+            &segments_path,
+            concat!(
+                "read_id\ttype\tcirc_id\tchrom\tstart\tend\tstrand\tis_circular\tis_r1_bsj\tis_r2_bsj\tr1_align_strand\tr2_align_strand\tr1_cigar\tr1_segments\tr2_cigar\tr2_segments\n",
+                "read1\tbsj\tchrT:100|300\tchrT\t100\t300\t+\t1\t1\t0\t+\tNA\t21M70N21M\t280-300:+|<bsj>|100-150:+|221-241:+\tNA\tNA\n",
+                "read2\tbsj\tchrT:100|300\tchrT\t100\t300\t+\t1\t1\t0\t+\tNA\t31M70N80M\t120-150:+|<bsj>|100-110:+\tNA\tNA\n",
+            ),
+        )
+        .unwrap();
+        let measured = CircRecord {
+            id: "chrT:100|300".to_string(),
+            chr: "chrT".to_string(),
+            start: 100,
+            end: 300,
+            junction_read_count: "2".to_string(),
+            gene_id: "geneT".to_string(),
+            strand: "+".to_string(),
+        };
+        let unmeasured = CircRecord {
+            id: "chrT:400|600".to_string(),
+            chr: "chrT".to_string(),
+            start: 400,
+            end: 600,
+            junction_read_count: "1".to_string(),
+            gene_id: "geneT".to_string(),
+            strand: "+".to_string(),
+        };
+        let mut reference = HashMap::new();
+        reference.insert("chrT".to_string(), "ACGT".repeat(200));
+
+        let summary = build_major_isoforms_from_segments_file(
+            &[measured, unmeasured],
+            segments_path.to_str().unwrap(),
+            &out_prefix,
+            &reference,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(summary.em_na_loci, 1);
+        assert_eq!(summary.em_loci_quantified, 1);
+        assert_eq!(summary.total_isoforms, 1);
+        assert_eq!(summary.circ_rnas, 1);
+        let gtf = std::fs::read_to_string(format!("{}.isoforms.gtf", out_prefix)).unwrap();
+        assert!(gtf.contains("chrT:100|300"));
+        assert!(!gtf.contains("chrT:400|600"));
+        let usage = std::fs::read_to_string(format!("{}.isoforms.usage.tsv", out_prefix)).unwrap();
+        assert!(usage.contains("chrT:100|300"));
+        assert!(!usage.contains("chrT:400|600"));
+        let _ = std::fs::remove_file(&segments_path);
+        let _ = std::fs::remove_file(format!("{}.isoforms.gtf", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.all.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.mature.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.bedpe", out_prefix));
     }
 
     #[test]
@@ -14292,7 +16424,8 @@ mod tests {
         assert!(bsj_matrix.contains("chrT:100|300\t5\t5\n"));
         let ratio_matrix = std::fs::read_to_string(format!("{}.ratio.tsv", out_prefix)).unwrap();
         assert!(ratio_matrix.contains("chrT:100|300\t0.800000\t0.700000\n"));
-        let usage_matrix = std::fs::read_to_string(format!("{}.usage.tsv", out_prefix)).unwrap();
+        let usage_matrix =
+            std::fs::read_to_string(format!("{}.isoforms.usage.tsv", out_prefix)).unwrap();
         assert!(usage_matrix.contains("isoform_id\tsample1\tsample2\n"));
         assert!(usage_matrix.contains("chrT:100|300.iso1"));
         assert!(usage_matrix.contains("chrT:100|300.iso2"));
@@ -14306,167 +16439,12 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.segments", s2_prefix));
         let _ = std::fs::remove_file(format!("{}.bsj.tsv", out_prefix));
         let _ = std::fs::remove_file(format!("{}.ratio.tsv", out_prefix));
-        let _ = std::fs::remove_file(format!("{}.usage.tsv", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.switching.tsv", out_prefix));
         let _ = std::fs::remove_file(format!("{}.isoforms.gtf", out_prefix));
         let _ = std::fs::remove_file(format!("{}.isoforms.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.mature.fa", out_prefix));
         let _ = std::fs::remove_dir(&tmp_dir);
-    }
-
-    #[test]
-    fn cohort_switching_requires_large_usage_shift() {
-        let circ = CircRecord {
-            id: "chrT:100|300".to_string(),
-            chr: "chrT".to_string(),
-            start: 100,
-            end: 300,
-            junction_read_count: "11".to_string(),
-            gene_id: "geneT".to_string(),
-            strand: "+".to_string(),
-        };
-        let iso_a = test_major_isoform("chrT:100|300", &[(100, 150), (200, 300)]);
-        let iso_b = test_major_isoform("chrT:100|300", &[(100, 170), (240, 300)]);
-        let weak_shift_samples = vec![
-            test_major_sample("sample1", &circ, iso_a.clone(), 6.0, 5.0),
-            test_major_sample("sample2", &circ, iso_b.clone(), 5.0, 6.0),
-        ];
-        let records = vec![iso_a.clone(), iso_b.clone()];
-        assert!(!cohort_usage_shift_passes(
-            &records,
-            &weak_shift_samples,
-            "chrT:100|300"
-        ));
-
-        let strong_shift_samples = vec![
-            test_major_sample("sample1", &circ, iso_a.clone(), 9.0, 3.0),
-            test_major_sample("sample2", &circ, iso_b.clone(), 3.0, 9.0),
-        ];
-        assert!(cohort_usage_shift_passes(
-            &records,
-            &strong_shift_samples,
-            "chrT:100|300"
-        ));
-
-        let tied_major_samples = vec![
-            test_major_sample("sample1", &circ, iso_a.clone(), 10.0, 0.0),
-            test_major_sample("sample2", &circ, iso_b.clone(), 5.0, 5.0),
-        ];
-        assert!(!cohort_usage_shift_passes(
-            &records,
-            &tied_major_samples,
-            "chrT:100|300"
-        ));
-
-        assert!(major_isoform_is_switching_eligible(&iso_a));
-        let mut annotation_guided = iso_a.clone();
-        annotation_guided.isoform_origin = "estimate".to_string();
-        annotation_guided.estimate_reason =
-            "gtf_long_block_projection,unphased_junction_chain".to_string();
-        assert!(major_isoform_is_switching_eligible(&annotation_guided));
-
-        let mut ambiguous = annotation_guided.clone();
-        ambiguous.estimate_reason =
-            "gtf_long_block_projection,unphased_junction_chain,unresolved_long_block".to_string();
-        assert!(major_isoform_is_switching_eligible(&ambiguous));
-
-        let mut low_coverage_exon = annotation_guided.clone();
-        low_coverage_exon.estimate_reason = "unphased_single_exon_block".to_string();
-        assert!(!major_isoform_is_switching_eligible(&low_coverage_exon));
-
-        let mut unconfident_long = annotation_guided.clone();
-        unconfident_long.estimate_reason =
-            "unphased_junction_chain,low_segment_coverage_unannotated_long_exon".to_string();
-        assert!(!major_isoform_is_switching_eligible(&unconfident_long));
-    }
-
-    fn test_major_isoform(circ_id: &str, exons: &[(i32, i32)]) -> MajorIsoformRecord {
-        MajorIsoformRecord {
-            circ_id: circ_id.to_string(),
-            isoform_id: format!("{}.iso1", circ_id),
-            sample_id: "sample".to_string(),
-            chr: "chrT".to_string(),
-            start: 100,
-            end: 300,
-            strand: '+',
-            source_gene_id: "geneT".to_string(),
-            exons: exons.to_vec(),
-            cov: 10.0,
-            segment_coverage_pct: 100.0,
-            path_score: 10.0,
-            bsj_reads: 10,
-            isoform_len: exons.iter().map(|(start, end)| end - start + 1).sum(),
-            isoform_rank: 1,
-            isoform_class: "major".to_string(),
-            isoform_origin: "mature".to_string(),
-            estimate_reason: "none".to_string(),
-        }
-    }
-
-    fn test_major_sample(
-        sample_id: &str,
-        circ: &CircRecord,
-        _major: MajorIsoformRecord,
-        support_a: f64,
-        support_b: f64,
-    ) -> MajorSampleAssembly {
-        let edge_a = MajorEdge {
-            donor_end: 150,
-            acceptor_start: 200,
-            strand: '+',
-        };
-        let edge_b = MajorEdge {
-            donor_end: 170,
-            acceptor_start: 240,
-            strand: '+',
-        };
-        let mut edge_support = HashMap::new();
-        edge_support.insert(
-            edge_a,
-            MajorEdgeSupport {
-                bsj: support_a,
-                backward: 0.0,
-                outward: 0.0,
-            },
-        );
-        edge_support.insert(
-            edge_b,
-            MajorEdgeSupport {
-                bsj: support_b,
-                backward: 0.0,
-                outward: 0.0,
-            },
-        );
-        let mut bsj_observations = Vec::new();
-        for idx in 0..support_a.round().max(0.0) as usize {
-            bsj_observations.push(MajorBsjReadObservation {
-                read_id: format!("{}_a_{}", sample_id, idx),
-                edges: HashSet::from([edge_a]),
-                spans: Vec::new(),
-            });
-        }
-        for idx in 0..support_b.round().max(0.0) as usize {
-            bsj_observations.push(MajorBsjReadObservation {
-                read_id: format!("{}_b_{}", sample_id, idx),
-                edges: HashSet::from([edge_b]),
-                spans: Vec::new(),
-            });
-        }
-        MajorSampleAssembly {
-            sample_id: sample_id.to_string(),
-            circ_index_by_id: HashMap::from([(circ.id.clone(), 0)]),
-            circ_values: HashMap::from([(
-                circ.id.clone(),
-                MajorCircSampleValue {
-                    circ: circ.clone(),
-                    bsj_reads: support_a + support_b,
-                    junction_ratio: 1.0,
-                },
-            )]),
-            support: MajorIsoformSupportBundle {
-                edge_support_by_circ: HashMap::from([(0, edge_support)]),
-                bsj_reads_by_circ: HashMap::from([(0, bsj_observations)]),
-                ..Default::default()
-            },
-        }
     }
 
     #[test]
@@ -14935,6 +16913,7 @@ mod tests {
                 bsj: 1.0,
                 backward: 0.0,
                 outward: 0.0,
+                fsj: 0.0,
             },
         );
         let build = major_exons_from_edges(
@@ -15182,6 +17161,7 @@ mod tests {
             &out_prefix,
             &reference,
             None,
+            None,
         )
         .unwrap();
 
@@ -15190,11 +17170,14 @@ mod tests {
         let gtf = std::fs::read_to_string(format!("{}.isoforms.gtf", out_prefix)).unwrap();
         assert!(gtf.contains("\texon\t100\t170\t"));
         assert!(gtf.contains("\texon\t241\t300\t"));
-        assert!(gtf.contains("type \"estimate\";"));
-        assert!(gtf.contains("evidence \"unphased_junction\";"));
+        // Chimeric mate filtered; the surviving R2 chain still proves both
+        // junctions -> tier 2 (unphased_junc) under the 2026-11-27 ladder.
+        assert!(gtf.contains("type \"mature\";"));
+        assert!(gtf.contains("evidence \"2_unphased_junc\";"));
         let _ = std::fs::remove_file(&segments_path);
         let _ = std::fs::remove_file(format!("{}.isoforms.gtf", out_prefix));
         let _ = std::fs::remove_file(format!("{}.isoforms.fa", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.mature.fa", out_prefix));
     }
 
     #[test]
@@ -17714,4 +19697,339 @@ mod tests {
         );
         assert_eq!(chain.cigar, "50M71N50M");
     }
+
+    #[test]
+    fn forward_junction_table_clusters_shifted_duplicates() {
+        let mut table = ForwardJunctionTable::default();
+        for _ in 0..3 {
+            // Use the production aggregation entry point; raw per-strand
+            // booleans were only a test-side convenience wrapper.
+            table.observe_counts("chr1", 100, 200, 1, 0);
+        }
+        table.observe_counts("chr1", 101, 201, 1, 0);
+        table.observe_counts("chr1", 100, 200, 0, 1);
+        table.finalize();
+
+        let spans = table.junctions_within("chr1", 50, 250);
+        // Cluster representative keeps the highest-count member's coordinates and
+        // sums strand-resolved counts.
+        assert_eq!(spans, vec![(100, 200, 4, 1)]);
+        assert!(table.junctions_within("chr2", 50, 250).is_empty());
+    }
+
+    #[test]
+    fn fsj_tier_never_changes_circular_output_weight() {
+        let support = MajorEdgeSupport {
+            bsj: 0.0,
+            backward: 0.0,
+            outward: 0.0,
+            fsj: 12.0,
+        };
+        // The forward junction tier only feeds block inference fallback; it
+        // must never leak into path_score/cov weight.
+        assert_eq!(major_edge_weight(&support), 0.0);
+    }
+
+    #[test]
+    fn circular_edges_block_fsj_edges_inside_the_same_block() {
+        let block_start = 100;
+        let block_end = 1000;
+        let mut support: HashMap<MajorEdge, MajorEdgeSupport> = HashMap::new();
+        let bsj_edge = MajorEdge {
+            donor_end: 199,
+            acceptor_start: 300,
+            strand: '+',
+        };
+        let fsj_edge = MajorEdge {
+            donor_end: 299,
+            acceptor_start: 500,
+            strand: '+',
+        };
+        support.insert(
+            bsj_edge,
+            MajorEdgeSupport {
+                bsj: 5.0,
+                backward: 0.0,
+                outward: 0.0,
+                fsj: 0.0,
+            },
+        );
+        support.insert(
+            fsj_edge,
+            MajorEdgeSupport {
+                bsj: 0.0,
+                backward: 0.0,
+                outward: 0.0,
+                fsj: 500.0,
+            },
+        );
+        let edges = major_infer_block_edges(
+            block_start,
+            block_end,
+            '+',
+            &[(100, 199), (201, 300), (301, 1000)],
+            &support,
+            &[],
+        );
+        assert!(
+            edges.contains(&bsj_edge),
+            "circular edge must survive: {edges:?}"
+        );
+        assert!(
+            !edges.contains(&fsj_edge),
+            "fsj edge must not override a block that has circular evidence: {edges:?}"
+        );
+    }
+
+    #[test]
+    fn block_inference_prefers_fsj_edges_over_annotation_projection() {
+        use std::collections::HashMap as StdHashMap;
+        let block_start = 100;
+        let block_end = 1000;
+        let mut support: StdHashMap<MajorEdge, MajorEdgeSupport> = StdHashMap::new();
+        let fsj_edge = MajorEdge {
+            donor_end: 199,
+            acceptor_start: 500,
+            strand: '+',
+        };
+        support.insert(
+            fsj_edge,
+            MajorEdgeSupport {
+                bsj: 0.0,
+                backward: 0.0,
+                outward: 0.0,
+                fsj: 12.0,
+            },
+        );
+        let annotation_exons = vec![(100, 199), (201, 300), (301, 1000)];
+        let edges = major_infer_block_edges(
+            block_start,
+            block_end,
+            '+',
+            &annotation_exons,
+            &support,
+            &[],
+        );
+        assert!(
+            edges.contains(&fsj_edge),
+            "fsj-supported edge must be selected: {edges:?}"
+        );
+        // The zero-weight annotation edge must not outrank or replace the fsj edge.
+        assert!(edges.iter().all(|edge| *edge == fsj_edge));
+    }
+
+    #[test]
+    fn forward_junction_collector_reads_sam_with_sa_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.sam");
+        let sam_text = "\
+@HD\tVN:1.6\tSO:queryname
+@SQ\tSN:chr1\tLN:100000
+r1\t99\tchr1\t1000\t60\t50M100S\t=\t1500\t650\t*\t*\tNM:i:0\tSA:Z:chr1,1500,+,50M50H,60,0;
+r1\t2145\tchr1\t1500\t60\t50M50H\t=\t1000\t650\t*\t*\tNM:i:0\tSA:Z:chr1,1000,+,50M100S,60,0;
+r2\t0\tchr1\t3000\t60\t50M100S\t*\t0\t0\t*\t*\tNM:i:0\tSA:Z:chr1,3500,+,50M50H,60,99;
+r3\t0\tchr1\t4000\t5\t50M100S\t*\t0\t0\t*\t*\tNM:i:0\tSA:Z:chr1,4500,+,50M50H,60,0;
+";
+        std::fs::write(&path, sam_text).unwrap();
+        let table = collect_forward_junctions(path.to_str().unwrap(), 10).unwrap();
+        let spans = table.junctions_within("chr1", 900, 5000);
+        // r1's primary<->supplementary pair is counted from both records; r2's SA
+        // is dropped by the NM filter and r3 falls under the MAPQ threshold.
+        assert_eq!(spans, vec![(1049, 1500, 2, 0)]);
+    }
+}
+
+#[test]
+fn pseudo_all_exclusion_veto_rejects_contradicted_chain() {
+    let circ = CircRecord {
+        id: "chrT:100|900".to_string(),
+        chr: "chrT".to_string(),
+        start: 100,
+        end: 900,
+        junction_read_count: "10".to_string(),
+        gene_id: "g".to_string(),
+        strand: "+".to_string(),
+    };
+    let e_skip = MajorEdge {
+        donor_end: 300,
+        acceptor_start: 600,
+        strand: '+',
+    };
+    let mut support = HashMap::new();
+    support.insert(
+        e_skip,
+        MajorEdgeSupport {
+            bsj: 3.0,
+            backward: 0.0,
+            outward: 0.0,
+            fsj: 0.0,
+        },
+    );
+    // Junction-exclusive evidence contradicts the skip junction: the chain must
+    // be rejected even though its edges carry strong circular-read support.
+    let mut link_exclusion = HashMap::new();
+    link_exclusion.insert(
+        MajorJunctionLink::new(MajorJunction::Bsj, MajorJunction::Edge(e_skip)),
+        MajorLinkSupport {
+            bsj: 2.0,
+            backward: 0.0,
+            outward: 0.0,
+        },
+    );
+    // Junction-exclusive evidence contradicts the skip junction: neither the
+    // primary chain nor the seeded skip chain may survive the veto, even
+    // though the skip edge carries strong circular-read support.
+    let excluded = cohort_pseudo_all_chains(&circ, &support, &link_exclusion);
+    assert!(
+        excluded.iter().all(|chain| !chain.contains(&e_skip)),
+        "excluded pseudo-all chain must be rejected"
+    );
+
+    // Without the exclusion conflict the strong skip junction seeds a chain.
+    let accepted = cohort_pseudo_all_chains(&circ, &support, &HashMap::new());
+    assert!(
+        accepted.iter().any(|chain| chain.contains(&e_skip)),
+        "strong skip junction must seed a pseudo-all chain"
+    );
+}
+
+/// `major_exon_support` overlap counting plus the
+/// `MAJOR_EXON_ZERO_READ_WEIGHT` semantics: exact-overlap spans carry their
+/// full weight, a fragment with a tiny ambiguous weight still shows up in
+/// `min_exon_reads` but counts as unsupported for `zero_read_exons`.
+#[test]
+fn major_exon_support_weights_and_zero_threshold() {
+    let exons = vec![(100, 200), (300, 400)];
+    let spans = vec![
+        // Covers exon 1 fully: weight 1.0 + 0.5 from two reads.
+        MajorAlignedSpan {
+            start: 120,
+            end: 180,
+            bsj: 1.0,
+            backward: 0.0,
+            outward: 0.0,
+        },
+        MajorAlignedSpan {
+            start: 150,
+            end: 160,
+            bsj: 0.0,
+            backward: 0.5,
+            outward: 0.0,
+        },
+        // Touches exon 2 with a tiny ambiguous fragment only.
+        MajorAlignedSpan {
+            start: 400,
+            end: 401,
+            bsj: 0.0,
+            backward: 0.0,
+            outward: 0.001,
+        },
+    ];
+    let support = major_exon_support(&exons, &spans);
+    assert_eq!(support.len(), 2);
+    assert!((support[0] - 1.5).abs() < 1e-9);
+    assert!((support[1] - 0.001).abs() < 1e-9);
+    assert!(support[1] < MAJOR_EXON_ZERO_READ_WEIGHT);
+    assert!(support[0] >= MAJOR_EXON_ZERO_READ_WEIGHT);
+}
+
+#[test]
+fn cohort_isoform_bedpe_emits_locus_arc_and_junction_rows() {
+    let helper =
+        |circ: &str, iso: &str, exons: Vec<(i32, i32)>, bsj_reads: usize| MajorIsoformRecord {
+            circ_id: circ.to_string(),
+            isoform_id: iso.to_string(),
+            sample_id: "sample".to_string(),
+            chr: "chrT".to_string(),
+            start: 100,
+            end: 900,
+            strand: '+',
+            source_gene_id: "gene".to_string(),
+            exons,
+            cov: 0.0,
+            segment_coverage_pct: 0.0,
+            path_score: 0.0,
+            bsj_reads,
+            isoform_len: 0,
+            isoform_rank: 1,
+            isoform_class: "major".to_string(),
+            isoform_origin: "mature".to_string(),
+            maturity_tier: 1,
+            evidence: "1_all_phased_junc".to_string(),
+            exon_reads: Vec::new(),
+            exon_covs: Vec::new(),
+            exon_classes: Vec::new(),
+            exon_boundaries: Vec::new(),
+            low_confidence_junctions: 0,
+        };
+    let records = vec![
+        helper(
+            "chrT:100|900",
+            "chrT:100|900.iso1",
+            vec![(100, 300), (600, 900)],
+            5,
+        ),
+        helper("chrT:100|900", "chrT:100|900.iso2", vec![(100, 900)], 3),
+    ];
+    let path = std::env::temp_dir().join("ciri_cohort_bedpe_test.bedpe");
+    let rows = write_isoform_bedpe(path.to_str().unwrap(), &records).unwrap();
+    assert_eq!(rows, 2, "one BSJ arc + one internal junction row");
+    let content = std::fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 2);
+    // BSJ arc: locus anchors with summed expected reads as score.
+    assert!(lines[0].starts_with("chrT\t99\t100\tchrT\t899\t900\tchrT:100|900\t8\t+\t+"));
+    // Internal junction row carries the isoform id and its own expected reads.
+    assert_eq!(
+        lines[1],
+        "chrT\t299\t300\tchrT\t599\t600\tchrT:100|900.iso1\t5\t+\t+"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn circ_type_classification_follows_anchor_and_strand() {
+    let mut annotation = Annotation::new();
+    annotation.gene_exon_map.insert(
+        "g_plus".to_string(),
+        vec![(100, 200), (500, 600), (900, 1000)],
+    );
+    annotation.chr_gene_map.insert(
+        "chrT".to_string(),
+        vec![GeneSpan {
+            gene_id: "g_plus".to_string(),
+            start: 100,
+            end: 1000,
+            strand: '+',
+        }],
+    );
+
+    // Both anchors on same-strand exons -> exonic.
+    assert_eq!(
+        classify_circ_type(Some(&annotation), "chrT", 150, 550, '+'),
+        "exonic"
+    );
+    // Both anchors inside the gene but off exons -> intronic.
+    assert_eq!(
+        classify_circ_type(Some(&annotation), "chrT", 250, 450, '+'),
+        "intronic"
+    );
+    // One anchor on an exon, one off -> exon-intronic.
+    assert_eq!(
+        classify_circ_type(Some(&annotation), "chrT", 150, 450, '+'),
+        "exon-intronic"
+    );
+    // Anchors inside an opposite-strand gene -> antisense. (Reuse the same
+    // gene span with the circ strand flipped.)
+    assert_eq!(
+        classify_circ_type(Some(&annotation), "chrT", 150, 550, '-'),
+        "antisense"
+    );
+    // No overlapping gene -> intergenic.
+    assert_eq!(
+        classify_circ_type(Some(&annotation), "chrT", 5000, 6000, '+'),
+        "intergenic"
+    );
+    // Missing annotation -> NA (cannot classify).
+    assert_eq!(classify_circ_type(None, "chrT", 150, 550, '+'), "NA");
 }

@@ -281,6 +281,14 @@ pub struct SmithWaterman {
     pub aligned_len: i32,
     seq1: String,
     seq2: String,
+    /// Flat DP score buffer reused across calls to avoid per-call heap
+    /// allocation. Row-major layout: `score_buf[row * (cols + 1) + col]`.
+    score_buf: Vec<i32>,
+    /// Flat DP alignment-length buffer parallel to `score_buf`. Tracks the
+    /// number of alignment steps (matches + mismatches + gaps) from the DP
+    /// origin to each cell. Required by `summary.rs` callers that read
+    /// `aligned_len` for circRNA merge decisions.
+    trace_len_buf: Vec<i32>,
 }
 
 impl SmithWaterman {
@@ -294,6 +302,8 @@ impl SmithWaterman {
             aligned_len: 0,
             seq1: String::new(),
             seq2: String::new(),
+            score_buf: Vec::new(),
+            trace_len_buf: Vec::new(),
         }
     }
 
@@ -302,16 +312,24 @@ impl SmithWaterman {
     /// Uppercasing here mirrors Java behavior and keeps later scoring branches
     /// case-insensitive without adding checks inside the DP loop.
     pub fn set_seq(&mut self, s1: &str, s2: &str) {
-        self.seq1 = s1.to_uppercase();
-        self.seq2 = s2.to_uppercase();
+        // Reuse existing String capacity instead of `to_uppercase()` which
+        // creates a new String per call (2 heap allocs × 70M+ calls avoided).
+        self.seq1.clear();
+        self.seq1.push_str(s1);
+        self.seq1.make_ascii_uppercase();
+        self.seq2.clear();
+        self.seq2.push_str(s2);
+        self.seq2.make_ascii_uppercase();
     }
 
-    /// Performs local alignment and traceback to calculate the optimal score and
-    /// aligned length.
+    /// Performs local alignment to calculate the optimal score.
     ///
-    /// The implementation favors parity and traceability over algorithmic novelty:
-    /// it uses an explicit DP table and recomputes the final score from traceback,
-    /// matching Java's `getAlignmentScore` behavior.
+    /// The DP fill uses the same scoring and branch logic as Java's SW
+    /// implementation. Both `score` (DP maximum cell) and `aligned_len`
+    /// (accumulated traceback steps at the max cell) are computed in a single
+    /// DP pass without a separate traceback phase, eliminating per-call heap
+    /// allocation of the full 2D DP table, predecessor matrix, and two
+    /// traceback alignment string vectors (~285 KB per 100×100 call × 70M+).
     pub fn align(&mut self) {
         let sw_started = scan1_profile_enabled().then(Instant::now);
         // Java parity (`smith` package): table rows = seq2, cols = seq1.
@@ -327,94 +345,72 @@ impl SmithWaterman {
             return;
         }
 
+        // Flat 1D buffer: no heap allocation if capacity is already sufficient.
+        let stride = cols + 1;
+        let table_size = (rows + 1) * stride;
+        self.score_buf.clear();
+        self.score_buf.resize(table_size, 0i32);
+        self.trace_len_buf.clear();
+        self.trace_len_buf.resize(table_size, 0i32);
+
         let s1 = self.seq1.as_bytes();
         let s2 = self.seq2.as_bytes();
-        let mut score_table = vec![vec![0i32; cols + 1]; rows + 1];
-        let mut prev: Vec<Vec<Option<(usize, usize)>>> = vec![vec![None; cols + 1]; rows + 1];
-        let mut high_row = 0usize;
-        let mut high_col = 0usize;
+        let mut max_score = 0i32;
+        let mut max_trace_len = 0i32;
 
         for row in 1..=rows {
+            let row_off = row * stride;
+            let prev_row_off = row_off - stride;
+            // Hoist the row base out of the inner loop.
+            let c2 = s2[row - 1];
             for col in 1..=cols {
-                let row_space_score = score_table[row - 1][col] + self.gap_penalty;
-                let col_space_score = score_table[row][col - 1] + self.gap_penalty;
-                let mut match_or_mismatch_score = score_table[row - 1][col - 1];
-                if s2[row - 1] == s1[col - 1] {
-                    match_or_mismatch_score += self.match_score;
+                let up = self.score_buf[prev_row_off + col] + self.gap_penalty;
+                let left = self.score_buf[row_off + col - 1] + self.gap_penalty;
+                let diag_base = self.score_buf[prev_row_off + col - 1];
+                let diag_len = self.trace_len_buf[prev_row_off + col - 1];
+                let diag = if c2 == s1[col - 1] {
+                    diag_base + self.match_score
                 } else {
-                    match_or_mismatch_score += self.mismatch_penalty;
-                }
+                    diag_base + self.mismatch_penalty
+                };
 
                 let mut cell_score = 0i32;
-                let mut cell_prev: Option<(usize, usize)> = None;
-                if row_space_score >= col_space_score {
-                    if match_or_mismatch_score >= row_space_score {
-                        if match_or_mismatch_score > 0 {
-                            cell_score = match_or_mismatch_score;
-                            cell_prev = Some((row - 1, col - 1));
+                let mut cell_len = 0i32;
+                // Same branch ordering as Java for tie-breaking parity.
+                if up >= left {
+                    if diag >= up {
+                        if diag > 0 {
+                            cell_score = diag;
+                            cell_len = diag_len + 1;
                         }
-                    } else if row_space_score > 0 {
-                        cell_score = row_space_score;
-                        cell_prev = Some((row - 1, col));
+                    } else if up > 0 {
+                        cell_score = up;
+                        cell_len = self.trace_len_buf[prev_row_off + col] + 1;
                     }
-                } else if match_or_mismatch_score >= col_space_score {
-                    if match_or_mismatch_score > 0 {
-                        cell_score = match_or_mismatch_score;
-                        cell_prev = Some((row - 1, col - 1));
+                } else if diag >= left {
+                    if diag > 0 {
+                        cell_score = diag;
+                        cell_len = diag_len + 1;
                     }
-                } else if col_space_score > 0 {
-                    cell_score = col_space_score;
-                    cell_prev = Some((row, col - 1));
+                } else if left > 0 {
+                    cell_score = left;
+                    cell_len = self.trace_len_buf[row_off + col - 1] + 1;
                 }
 
-                score_table[row][col] = cell_score;
-                prev[row][col] = cell_prev;
-                if cell_score > score_table[high_row][high_col] {
-                    high_row = row;
-                    high_col = col;
+                self.score_buf[row_off + col] = cell_score;
+                self.trace_len_buf[row_off + col] = cell_len;
+                if cell_score > max_score {
+                    max_score = cell_score;
+                    max_trace_len = cell_len;
                 }
             }
         }
 
-        // Java traceback stops at score == 0.
-        let mut row = high_row;
-        let mut col = high_col;
-        let mut align1: Vec<u8> = Vec::new();
-        let mut align2: Vec<u8> = Vec::new();
-        while score_table[row][col] != 0 {
-            let (pr, pc) = match prev[row][col] {
-                Some(p) => p,
-                None => break,
-            };
-            if row - pr == 1 {
-                align2.push(s2[row - 1]);
-            } else {
-                align2.push(b'-');
-            }
-            if col - pc == 1 {
-                align1.push(s1[col - 1]);
-            } else {
-                align1.push(b'-');
-            }
-            row = pr;
-            col = pc;
-        }
-        self.aligned_len = align2.len() as i32;
-
-        // Java getAlignmentScore recomputes score from traceback alignments.
-        let mut total = 0i32;
-        for i in 0..align1.len() {
-            let c1 = align1[i];
-            let c2 = align2[i];
-            if c1 == b'-' || c2 == b'-' {
-                total += self.gap_penalty;
-            } else if c1 == c2 {
-                total += self.match_score;
-            } else {
-                total += self.mismatch_penalty;
-            }
-        }
-        self.score = total;
+        self.score = max_score;
+        // aligned_len equals the number of steps in the optimal local
+        // alignment at the DP maximum cell, which is what Java's traceback
+        // measures. Summary callers read this for circRNA merge decisions.
+        self.aligned_len = max_trace_len;
         if let Some(sw_started) = sw_started {
             HG_PROFILE.sw_calls.fetch_add(1, Ordering::Relaxed);
             add_ns(&HG_PROFILE.sw_ns, sw_started);
@@ -903,55 +899,108 @@ impl IsBSJHg2 {
         }
 
         let mut remaining = out.len();
-        let keep_last_bases_mask = (1u64 << ((window_size as u32 - 1) * 3)) - 1;
-        let mut rolling_code = Self::encode_window(&haystack[..window_size]);
         let last_start = haystack.len() - window_size;
 
-        for start in 0..=last_start {
-            if start != 0 {
-                rolling_code = ((rolling_code & keep_last_bases_mask) << 3)
-                    | Self::encode_window_base(haystack[start + window_size - 1]);
-            }
+        if keep_last {
+            // Backward scan: first match found from the end equals the last
+            // match in forward order (Java `lastIndexOf`). This enables early
+            // exit once all query codes have been matched, which is common
+            // because query windows near the BSJ match near the end of
+            // circ_range_seq. Previously this scanned the entire sequence
+            // unconditionally (~4,000-54,000 positions per call).
+            let shift = (window_size as u32 - 1) * 3;
+            let mut rolling_code =
+                Self::encode_window(&haystack[last_start..last_start + window_size]);
 
-            if use_hash_fast_path {
-                let mut slot = (rolling_code as usize).wrapping_mul(0x9E37_79B1usize) & (128 - 1);
-                let mut mask = 0u64;
-                loop {
-                    let key = hash_keys[slot];
-                    if key == EMPTY_CODE {
-                        break;
-                    }
-                    if key == rolling_code {
-                        mask = hash_masks[slot];
-                        break;
-                    }
-                    slot = (slot + 1) & (128 - 1);
+            for start in (0..=last_start).rev() {
+                if start != last_start {
+                    // Backward rolling: remove rightmost base, prepend leftmost.
+                    let left_base = Self::encode_window_base(haystack[start]);
+                    rolling_code = (rolling_code >> 3) | (left_base << shift);
                 }
-                while mask != 0 {
-                    let idx = mask.trailing_zeros() as usize;
-                    if keep_last {
-                        out[idx] = start as i32;
-                    } else if out[idx] == -1 {
-                        out[idx] = start as i32;
-                        remaining -= 1;
+
+                if use_hash_fast_path {
+                    let mut slot =
+                        (rolling_code as usize).wrapping_mul(0x9E37_79B1usize) & (128 - 1);
+                    let mut mask = 0u64;
+                    loop {
+                        let key = hash_keys[slot];
+                        if key == EMPTY_CODE {
+                            break;
+                        }
+                        if key == rolling_code {
+                            mask = hash_masks[slot];
+                            break;
+                        }
+                        slot = (slot + 1) & (128 - 1);
                     }
-                    mask &= mask - 1;
-                }
-            } else {
-                for (idx, &query_code) in query_codes.iter().enumerate() {
-                    if query_code == rolling_code {
-                        if keep_last {
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        if out[idx] == -1 {
                             out[idx] = start as i32;
-                        } else if out[idx] == -1 {
+                            remaining -= 1;
+                        }
+                        mask &= mask - 1;
+                    }
+                } else {
+                    for (idx, &query_code) in query_codes.iter().enumerate() {
+                        if query_code == rolling_code && out[idx] == -1 {
                             out[idx] = start as i32;
                             remaining -= 1;
                         }
                     }
                 }
-            }
 
-            if !keep_last && remaining == 0 {
-                break;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        } else {
+            // Forward scan for first match (Java `indexOf` semantics).
+            let keep_last_bases_mask = (1u64 << ((window_size as u32 - 1) * 3)) - 1;
+            let mut rolling_code = Self::encode_window(&haystack[..window_size]);
+
+            for start in 0..=last_start {
+                if start != 0 {
+                    rolling_code = ((rolling_code & keep_last_bases_mask) << 3)
+                        | Self::encode_window_base(haystack[start + window_size - 1]);
+                }
+
+                if use_hash_fast_path {
+                    let mut slot =
+                        (rolling_code as usize).wrapping_mul(0x9E37_79B1usize) & (128 - 1);
+                    let mut mask = 0u64;
+                    loop {
+                        let key = hash_keys[slot];
+                        if key == EMPTY_CODE {
+                            break;
+                        }
+                        if key == rolling_code {
+                            mask = hash_masks[slot];
+                            break;
+                        }
+                        slot = (slot + 1) & (128 - 1);
+                    }
+                    while mask != 0 {
+                        let idx = mask.trailing_zeros() as usize;
+                        if out[idx] == -1 {
+                            out[idx] = start as i32;
+                            remaining -= 1;
+                        }
+                        mask &= mask - 1;
+                    }
+                } else {
+                    for (idx, &query_code) in query_codes.iter().enumerate() {
+                        if query_code == rolling_code && out[idx] == -1 {
+                            out[idx] = start as i32;
+                            remaining -= 1;
+                        }
+                    }
+                }
+
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -1444,6 +1493,32 @@ impl IsBSJHg2 {
     /// structures did not deliver reliable speedups, so the current design favors
     /// auditability over abstraction.
     pub fn is_bsj_hg2(&mut self, circ_line_arr: &[String], chr_taga: &str) -> String {
+        self.is_bsj_hg2_impl(circ_line_arr, chr_taga, false)
+    }
+
+    /// Java `IsBSJStarHg2` variant used by STAR-mode Scan2.
+    ///
+    /// The vendor source diff between `IsBSJHg2` and `IsBSJStarHg2` is exactly
+    /// one rule: when the mate is fully contained inside the candidate span with
+    /// no soft clip (`str2_ok == "2"`), the STAR validator accepts immediately
+    /// and skips the IIC3 mate-sequence check. Everything before that point is
+    /// byte-for-byte identical, so both modes share one implementation body and
+    /// only the final tail branches on this flag.
+    pub fn is_bsj_star_hg2(&mut self, circ_line_arr: &[String], chr_taga: &str) -> String {
+        self.is_bsj_hg2_impl(circ_line_arr, chr_taga, true)
+    }
+
+    /// Shared `IsBSJHg2` / `IsBSJStarHg2` body.
+    ///
+    /// Keeping one body is what guarantees the two validators cannot drift in
+    /// the seed, motif, or Smith-Waterman logic; the only Java-observed
+    /// difference is the STAR-mode mate short-circuit in the tail.
+    fn is_bsj_hg2_impl(
+        &mut self,
+        circ_line_arr: &[String],
+        chr_taga: &str,
+        star_mode: bool,
+    ) -> String {
         let hg2_started = scan2_profile_enabled().then(Instant::now);
         if hg2_started.is_some() {
             HG2_PROFILE.hg2_calls.fetch_add(1, Ordering::Relaxed);
@@ -1721,6 +1796,17 @@ impl IsBSJHg2 {
                 trace_scan2_hg2("circ2_fail", circ_line_arr, "");
                 return finish_scan2_hg2("0".to_string(), hg2_started);
             }
+        }
+        // Java `IsBSJStarHg2` accepts a fully contained unclipped mate without
+        // running the IIC3 mate-sequence competition check. This is the single
+        // behavioral difference between the BWA and STAR validators.
+        if star_mode && circ_line_arr[8] == "2" {
+            trace_scan2_hg2(
+                "final_star_mate_contained",
+                circ_line_arr,
+                &format!("judge_tag={}", judge_tag),
+            );
+            return finish_scan2_hg2(format!("1{}", judge_tag), hg2_started);
         }
         if circ_line_arr[6].len() > 5 {
             let circ3_started = scan2_profile_enabled().then(Instant::now);

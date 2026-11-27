@@ -175,11 +175,16 @@ pub fn alignment_short_cs(
     let Some(ops) = parse_cigar_ops_basic(cigar) else {
         return "*".to_string();
     };
-    let mut out = String::new();
+    // Pre-allocate output: the cs string is typically ~1.5x the read length
+    // (matches become `:N`, each mismatch becomes `*xy`). This avoids multiple
+    // String growth reallocations for long reads.
+    let mut out = String::with_capacity(seq.len() * 2);
     let mut matches = 0usize;
     let mut read_idx = 0usize;
     let mut ref_pos = pos;
-    let seq = seq.to_ascii_lowercase();
+    // Compare bytes case-insensitively without allocating a lowercase copy of
+    // the full read sequence (previously ~10 KB allocation per alignment call).
+    let seq_bytes = seq.as_bytes();
     for (len, op) in ops {
         if len < 0 {
             return "*".to_string();
@@ -192,31 +197,35 @@ pub fn alignment_short_cs(
                 let Some(reference_part) = chr_seq.get(start..end) else {
                     return "*".to_string();
                 };
-                let Some(query_part) = seq.get(read_idx..read_idx + len) else {
+                let Some(query_part) = seq_bytes.get(read_idx..read_idx + len) else {
                     return "*".to_string();
                 };
-                for (ref_base, query_base) in reference_part.chars().zip(query_part.chars()) {
-                    let ref_base = ref_base.to_ascii_lowercase();
-                    let query_base = query_base.to_ascii_lowercase();
-                    if ref_base.eq_ignore_ascii_case(&query_base) {
+                let ref_bytes = reference_part.as_bytes();
+                for (&ref_byte, &query_byte) in ref_bytes.iter().zip(query_part.iter()) {
+                    let rl = ref_byte.to_ascii_lowercase();
+                    let ql = query_byte.to_ascii_lowercase();
+                    if rl == ql {
                         matches += 1;
                     } else {
                         flush_short_cs_match(&mut out, &mut matches);
                         out.push('*');
-                        out.push(ref_base);
-                        out.push(query_base);
+                        out.push(rl as char);
+                        out.push(ql as char);
                     }
                 }
                 read_idx += len;
                 ref_pos += len as i32;
             }
             'I' => {
-                let Some(query_part) = seq.get(read_idx..read_idx + len) else {
+                let Some(query_part) = seq_bytes.get(read_idx..read_idx + len) else {
                     return "*".to_string();
                 };
                 flush_short_cs_match(&mut out, &mut matches);
                 out.push('+');
-                out.push_str(query_part);
+                // Push lowercase insertion bases without allocating a String.
+                for &b in query_part {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
                 read_idx += len;
             }
             'D' => {
@@ -227,7 +236,9 @@ pub fn alignment_short_cs(
                 };
                 flush_short_cs_match(&mut out, &mut matches);
                 out.push('-');
-                out.push_str(&reference_part.to_ascii_lowercase());
+                for &b in reference_part.as_bytes() {
+                    out.push(b.to_ascii_lowercase() as char);
+                }
                 ref_pos += len as i32;
             }
             'N' => {
@@ -690,13 +701,36 @@ pub fn part_path(final_path: &str, part_idx: usize) -> String {
 
 /// Chooses a safe BAM shard count for BGZF-parallel Scan1/Scan2 processing.
 ///
-/// This intentionally falls back to fewer shards for tiny BAMs. The goal is not
-/// throughput on tiny fixtures, but avoiding shard starts that are too dense to
-/// reliably find a distinct next BGZF member.
+/// Policy (user-approved 2026-11-23):
+/// - Small BAMs (`len <= threads x 64 MiB`): one shard per thread, so all
+///   workers stay busy on modest inputs.
+/// - Large BAMs: fixed 64 MiB shards. Shard sizing benchmark (2026-11-22,
+///   19 GiB BAM with circ reads clustered in the file head): 16/32/64 MiB
+///   shards all finished in 727-731s (dense-region imbalance is amortized by
+///   rayon work-stealing and the absolute time difference is negligible),
+///   while 4 MiB shards cost +7% in part-file merge fragmentation.
+/// - Floor: shard count never exceeds `len / 4 MiB` (no fragment shards).
+/// - Cap: 8192 shards bounds merge overhead on extreme sizes.
+///
+/// `CIRI_SHARD_BYTES` overrides the sizing with fixed per-shard bytes
+/// (tuning/testing knob).
 pub fn bam_shard_count(file_len: usize, requested_threads: usize) -> usize {
-    let requested = requested_threads.max(1);
-    let by_size = (file_len / MIN_BAM_SHARD_BYTES).max(1);
-    requested.min(by_size.max(1))
+    // Tuning/test override: fixed per-shard bytes wins over the thread-derived
+    // count (e.g. CIRI_SHARD_BYTES=16777216 forces 16 MiB shards; set to
+    // file_len/16 to reproduce a 16-shard baseline for shard-sizing runs).
+    if let Ok(bytes) = std::env::var("CIRI_SHARD_BYTES") {
+        if let Ok(bytes) = bytes.parse::<usize>() {
+            if bytes > 0 {
+                return file_len.div_ceil(bytes).max(1).min(8192);
+            }
+        }
+    }
+    let threads = requested_threads.max(1);
+    let by_threads = threads;
+    let by_64m = file_len.div_ceil(64 * 1024 * 1024);
+    let shards = by_threads.max(by_64m);
+    let by_floor = (file_len / MIN_BAM_SHARD_BYTES).max(1);
+    shards.min(by_floor).max(1).min(8192)
 }
 
 #[cfg(test)]
@@ -720,9 +754,15 @@ mod tests {
     #[test]
     fn test_bam_shard_count() {
         assert_eq!(bam_shard_count(32 * 1024, 16), 1);
+        // Small BAMs: one shard per thread (floor keeps shards >= 4 MiB).
         assert_eq!(bam_shard_count(4 * 1024 * 1024, 16), 1);
         assert_eq!(bam_shard_count(8 * 1024 * 1024, 16), 2);
         assert_eq!(bam_shard_count(128 * 1024 * 1024, 4), 4);
+        assert_eq!(bam_shard_count(518 * 1024 * 1024, 16), 16);
+        // Large BAMs: fixed 64 MiB shards.
+        // 19 GiB / 64 MiB = 304 shards.
+        assert_eq!(bam_shard_count(19 * 1024 * 1024 * 1024, 16), 304);
+        assert_eq!(bam_shard_count(8 * 1024 * 1024 * 1024, 4), 128);
     }
 
     #[test]

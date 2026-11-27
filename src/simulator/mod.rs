@@ -8,8 +8,10 @@
 //! for CIRI-AS-style internal-structure/full-length isoform validation rather
 //! than for reproducing the historical Perl simulator files.
 
+mod shuffle;
+
 use crate::fasta::FastaReader;
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -18,15 +20,22 @@ use std::fs::{create_dir_all, remove_file, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 /// Probability used by the initial simulator model to add a second isoform.
 const SECOND_ISOFORM_PROBABILITY: f64 = 0.5;
 /// Major isoform usage assigned to the first sample in simulated switching events.
-const SWITCHING_HIGH_USAGE: f64 = 0.85;
-/// Minor isoform usage assigned to the first sample in simulated switching events.
-const SWITCHING_LOW_USAGE: f64 = 0.15;
-/// Stable major usage used for non-switching multi-sample circRNAs.
-const NON_SWITCHING_MAJOR_USAGE: f64 = 0.90;
+/// Dominant-isoform usage range drawn per switching locus and sample.
+///
+/// Randomized (instead of the historical fixed 0.85/0.15) so EM validation and
+/// switching-detection benchmarks cover diverse usage patterns and shift
+/// magnitudes; draws are seeded, so fixtures stay reproducible.
+const SWITCHING_DOMINANT_MIN: f64 = 0.55;
+const SWITCHING_DOMINANT_MAX: f64 = 0.95;
+/// Major-isoform usage range for non-switching multi-isoform loci; the major
+/// identity stays the same across samples, providing the no-switch controls.
+const NON_SWITCHING_MAJOR_MIN: f64 = 0.65;
+const NON_SWITCHING_MAJOR_MAX: f64 = 0.95;
 
 /// CircRNAs at or below this length use an insert distribution centered near
 /// the circle length so small circles can generate full-length-supporting read
@@ -45,6 +54,34 @@ const SHORT_CIRC_FULL_LENGTH_BIAS_FRACTION: f64 = 0.70;
 /// proxy: both outward-facing block boundaries must shift by at least the same
 /// 19 bp anchor used by BSJ-style terminal evidence.
 const OUTWARD_TRUTH_MIN_PAIR_OFFSET: usize = 19;
+
+/// Read pairs between two stderr progress lines in the streaming read stages.
+///
+/// Whole-genome benchmark fixtures reach tens of millions of pairs; without
+/// periodic output a multi-hour stage looks like a hung terminal.
+const READ_PROGRESS_INTERVAL: usize = 1_000_000;
+
+/// Cap on buckets for the deterministic output shuffle.
+///
+/// Every bucket keeps 3 staging files open until finalize, so the bucket
+/// count is fd-bound (96 x 3 = 288 fds at the cap). Small fixtures use the
+/// 8-bucket floor; the actual count is chosen from planned circular pairs in
+/// run() so parallel test runs never exhaust the process fd limit.
+const SHUFFLE_BUCKETS: usize = 96;
+
+/// Independent RNG salt for the shuffle/bucket stream.
+///
+/// Deriving the shuffle stream from a salted seed keeps the content sampling
+/// stream byte-identical: same seed produces the same reads, only their
+/// output order is shuffled.
+const SHUFFLE_RNG_SALT: u64 = 0x5EED_1F35_9E37_79B9;
+
+/// Write-buffer bytes for FASTQ and truth TSV streaming.
+///
+/// 10^8-pair fixtures push ~20 GB through these writers; the default 8 KiB
+/// `BufWriter` turns that into syscall-bound throughput, while 1 MiB keeps
+/// memory bounded at a few MB per sample.
+const STREAM_WRITE_BUFFER_BYTES: usize = 1 << 20;
 
 /// Command-line options for the standalone simulator.
 ///
@@ -124,13 +161,113 @@ pub struct SimulateArgs {
     pub error_rate: f64,
 
     /// Per-unique-exon probability of marking an exon coordinate circRNA-exclusive.
+    ///
+    /// Ignored when `--circ-anno` is set; that mode derives exon truth flags
+    /// from actual overlap with the linear annotation instead of randomness.
     #[arg(long = "exon-exclusive-rate", default_value_t = 0.25)]
     pub exon_exclusive_rate: f64,
+
+    /// Optional circRNA isoform GTF that replaces annotation-based circ sampling.
+    ///
+    /// Each `transcript`/`exon` pair defines one circular isoform grouped under
+    /// a `gene_id` circ locus. When set, `--circ-count` and
+    /// `--exon-exclusive-rate` are ignored, loci are reconciled against `--anno`
+    /// genes by (chrom, strand, exon-coordinate overlap) — never by identifier —
+    /// and `<prefix>.annotation.gtf` is the pruned `--anno` without random
+    /// exclusive-exon deletion.
+    #[arg(long = "ciri-long")]
+    pub ciri_long: Option<String>,
+
+    /// Simulate circ loci that match no `--anno` gene as circ-only loci.
+    ///
+    /// Without this flag, unmatched loci fail the run with an explicit list so
+    /// benchmark inputs cannot silently lose loci after a wrong `--anno` choice.
+    #[arg(long = "allow-novel-loci", default_value_t = false)]
+    pub allow_novel_loci: bool,
+
+    /// Expand N randomly selected loci with synthetic alternative isoforms.
+    ///
+    /// `--circ-anno` mode only. Each selected locus gains 1..`--max-extra-isoforms`
+    /// extra chains built by exon skipping from its longest input chain, with the
+    /// exact per-locus count and skip positions chosen by `--seed`. Synthetic
+    /// chains share the BSJ boundaries, so truth multi-isoform loci all keep one
+    /// BSJ per locus — the target scenario for multi-isoform assembly benchmarks.
+    #[arg(long = "multi-isoform-ratio", default_value_t = 0.0)]
+    pub multi_isoform_ratio: f64,
+
+    /// Upper bound on synthetic extra chains added per selected locus.
+    #[arg(long = "max-isoforms", default_value_t = 4)]
+    pub max_isoforms: usize,
+
+    /// Lower bound of the dominant-isoform usage drawn per multi-isoform
+    /// locus in single-sample mode (the dominant transcript absorbs this
+    /// fraction of the locus's read pairs; remaining isoforms split the rest
+    /// equally). 0 disables the usage profile and keeps the legacy
+    /// round-robin/uniform isoform selection.
+    #[arg(long = "major-usage-min", default_value_t = 0.0)]
+    pub major_usage_min: f64,
+
+    /// Upper bound of the dominant-isoform usage drawn per multi-isoform
+    /// locus in single-sample mode. Must be >= `--major-usage-min` and <= 1.
+    #[arg(long = "major-usage-max", default_value_t = 0.0)]
+    pub major_usage_max: f64,
+
+    /// Target BSJ read-pair fraction of total pairs.
+    ///
+    /// When set with `--total-size`, the simulator auto-computes the
+    /// per-locus coverage scaling factor so the BSJ read pairs land at this
+    /// fraction of total pairs. This replaces `--circ-scale`, which
+    /// required manually tuning the multiplier.
+    #[arg(long = "bsj-fraction")]
+    pub bsj_fraction: Option<f64>,
+
+    /// Target total sequencing output in Gbp per output sample.
+    ///
+    /// When > 0, the simulator converts the budget into a per-sample read
+    /// pair target (`gbp * 1e9 / (2 * read_len)`), keeps the planned
+    /// circular read pairs fixed, and solves the linear transcript coverage
+    /// that fills the remaining budget exactly; `--linear-coverage` is
+    /// ignored in this mode. The solved coverage bypasses the Gaussian
+    /// noise because the total is a contract: sampling variance would
+    /// silently break the requested sequencing budget. 0 disables the auto
+    /// fill and restores manual `--linear-coverage` control.
+    #[arg(long = "total-size")]
+    pub total_size: Option<String>,
 
     /// Deterministic seed controlling annotation sampling, isoforms and reads.
     #[arg(long = "seed", default_value_t = 5)]
     pub seed: u64,
+
+    /// Disable deterministic output shuffling.
+    ///
+    /// By default FASTQ and truth rows are shuffled (96-bucket deterministic
+    /// reorder) so BSJ reads do not cluster at the file head. This flag
+    /// restores the pre-shuffle streaming order (circ reads first, linear
+    /// reads after) for debugging.
+    #[arg(long = "no-shuffle", default_value_t = false)]
+    pub no_shuffle: bool,
 }
+
+impl SimulateArgs {
+    /// Parses `--total-size` into Gbp as f64. Accepts "24G", "12", etc.
+    pub fn total_size_gbp(&self) -> f64 {
+        match &self.total_size {
+            Some(s) => {
+                let s = s.trim().to_uppercase();
+                if let Some(num) = s.strip_suffix('G') {
+                    num.parse::<f64>().unwrap_or(0.0)
+                } else if let Some(num) = s.strip_suffix('T') {
+                    num.parse::<f64>().map(|t| t * 1000.0).unwrap_or(0.0)
+                } else {
+                    s.parse::<f64>().unwrap_or(0.0)
+                }
+            }
+            None => 0.0,
+        }
+    }
+}
+
+/// User-facing summary returned by one simulator run.
 
 /// User-facing summary returned by one simulator run.
 ///
@@ -160,22 +297,31 @@ pub struct SimulationSummary {
 
 impl std::fmt::Display for SimulationSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The BSJ pair fraction is the acceptance metric for expression-scaled
+        // benchmark fixtures: realistic BSJ contribution must stay in the
+        // 1-5% band of total pairs (previous-session design decision).
+        let bsj_pair_fraction_pct = if self.total_read_pairs > 0 {
+            self.bsj_read_pairs as f64 / self.total_read_pairs as f64 * 100.0
+        } else {
+            0.0
+        };
         if self.sample_count <= 1 {
             write!(
                 f,
-                "Simulated {} circRNAs, {} circular isoforms\nTotal {} read pairs, {} circRNA read pairs, {} linear read pairs\nBSJ feature: {} reads / {} read pairs",
+                "Simulated {} circRNAs, {} circular isoforms\nTotal {} read pairs, {} circRNA read pairs, {} linear read pairs\nBSJ feature: {} reads / {} read pairs ({:.2}% of read pairs)",
                 self.circ_count,
                 self.isoform_count,
                 self.total_read_pairs,
                 self.circ_read_pairs,
                 self.linear_read_pairs,
                 self.bsj_reads,
-                self.bsj_read_pairs
+                self.bsj_read_pairs,
+                bsj_pair_fraction_pct
             )
         } else {
             write!(
                 f,
-                "Simulated {} samples, {} circRNAs, {} circular isoforms\nTotal {} read pairs, {} circRNA read pairs, {} linear read pairs\nBSJ feature: {} reads / {} read pairs",
+                "Simulated {} samples, {} circRNAs, {} circular isoforms\nTotal {} read pairs, {} circRNA read pairs, {} linear read pairs\nBSJ feature: {} reads / {} read pairs ({:.2}% of read pairs)",
                 self.sample_count,
                 self.circ_count,
                 self.isoform_count,
@@ -183,7 +329,8 @@ impl std::fmt::Display for SimulationSummary {
                 self.circ_read_pairs,
                 self.linear_read_pairs,
                 self.bsj_reads,
-                self.bsj_read_pairs
+                self.bsj_read_pairs,
+                bsj_pair_fraction_pct
             )
         }
     }
@@ -275,6 +422,46 @@ struct SimIsoform {
     seq: String,
     read_pair_count: usize,
     bsj_read_pair_count: usize,
+}
+
+/// One circular locus parsed from a `--circ-anno` GTF before gene reconciliation.
+///
+/// `gene_id` preserves the external circ locus identity (the collapse.info
+/// converter uses the CIRI-long `circ_id`). Host-gene resolution is done later
+/// by exon-coordinate overlap against `--anno` because cross-source GTFs cannot
+/// be joined by identifier.
+#[derive(Clone, Debug)]
+struct CircAnnoLocus {
+    gene_id: String,
+    chrom: String,
+    strand: char,
+    isoforms: Vec<CircAnnoIsoform>,
+}
+
+/// One circular isoform transcript from a `--circ-anno` GTF.
+///
+/// `exons` stays genomic ascending and non-overlapping; strand orientation is
+/// applied only when the transcript-oriented sequence and source map are built,
+/// matching the default sampling mode's chain representation.
+#[derive(Clone, Debug)]
+struct CircAnnoIsoform {
+    transcript_id: String,
+    exons: Vec<(usize, usize)>,
+}
+
+/// Parser accumulator type: `(gene_id, transcript_id)` -> chrom/strand/exon coords.
+type CircIsoformExonMap = BTreeMap<(String, String), (String, char, Vec<(usize, usize)>)>;
+
+/// Merged exon intervals of one annotated gene for overlap scoring.
+///
+/// `span_start/span_end` let the reconciliation loop skip whole genes without
+/// touching their interval lists, which keeps large GTFs tractable.
+#[derive(Clone, Debug)]
+struct GeneIntervals {
+    gene_id: String,
+    intervals: Vec<(usize, usize)>,
+    span_start: usize,
+    span_end: usize,
 }
 
 /// Per-sample isoform usage for one circRNA.
@@ -459,9 +646,14 @@ fn read_annotation_model(
     }
 
     let mut exclusive_exons = BTreeSet::new();
-    for exon in &unique_exons {
-        if rng.gen_f64() <= exon_exclusive_rate {
-            exclusive_exons.insert(exon.clone());
+    // Rate 0 is used by `--circ-anno` mode; skipping the draw loop keeps that
+    // mode free of pointless RNG consumption and avoids the pathological
+    // gen_f64()==0.0 case marking an exon exclusive.
+    if exon_exclusive_rate > 0.0 {
+        for exon in &unique_exons {
+            if rng.gen_f64() <= exon_exclusive_rate {
+                exclusive_exons.insert(exon.clone());
+            }
         }
     }
 
@@ -556,6 +748,196 @@ fn write_linear_annotation(model: &AnnotationModel, prefix: &str) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Parses a circRNA isoform GTF into loci and enforces the simulation contract.
+///
+/// The GTF contract mirrors `<prefix>.isoforms.gtf`: `exon` rows define each
+/// circular isoform under a `gene_id` locus group with a unique
+/// `transcript_id`; `transcript` rows are optional, but when present their
+/// `start/end` must equal the exon-chain extremes (the BSJ boundaries).
+/// Validation is deliberately strict because simulator truth inherits every
+/// coordinate from this file: exons must sit inside the reference, chains must
+/// merge into non-overlapping genomic ascending intervals, and one locus must
+/// keep a single chrom/strand. Isoforms shorter than `--read-len` are dropped
+/// deterministically (with a run summary) instead of failing the whole run.
+///
+/// Returns the surviving loci plus the per-locus `bsj_reads` expression map
+/// keyed by `gene_id`. The map is the CIRI-long expression evidence used for
+/// per-locus depth weighting; loci missing from it fall back to uniform
+/// `--circ-coverage` in `build_circs_from_annotation`.
+fn read_circ_annotation_model(
+    circ_gtf: &str,
+    reference: &HashMap<String, String>,
+    chrom_filter: Option<&str>,
+    read_len: usize,
+) -> Result<(Vec<CircAnnoLocus>, HashMap<String, u64>)> {
+    let file = File::open(circ_gtf).with_context(|| format!("cannot open circ GTF: {circ_gtf}"))?;
+    let reader = BufReader::new(file);
+    // (gene_id, transcript_id) -> (chrom, strand, raw exon coords)
+    let mut isoform_exons: CircIsoformExonMap = BTreeMap::new();
+    // transcript_id -> (gene_id, start, end); optional extremes validation only.
+    let mut transcript_rows: BTreeMap<String, (String, usize, usize)> = BTreeMap::new();
+    // Locus first-appearance order keeps output reproducible against the input file.
+    let mut locus_order: Vec<String> = Vec::new();
+    let mut locus_index: HashMap<String, usize> = HashMap::new();
+    let mut locus_bsj_reads_map: HashMap<String, u64> = HashMap::new();
+
+    for line_result in reader.lines() {
+        let line = line_result?;
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 9 {
+            continue;
+        }
+        if let Some(chrom) = chrom_filter {
+            if fields[0] != chrom {
+                continue;
+            }
+        }
+        let feature = fields[2];
+        if feature != "exon" && feature != "transcript" {
+            continue;
+        }
+        let chrom = fields[0].to_string();
+        let start: usize = fields[3]
+            .parse()
+            .with_context(|| format!("parse circ GTF start coordinate: {line}"))?;
+        let end: usize = fields[4]
+            .parse()
+            .with_context(|| format!("parse circ GTF end coordinate: {line}"))?;
+        let strand = fields[6].chars().next().unwrap_or('+');
+        let gene_id = attr_value(fields[8], "gene_id")
+            .ok_or_else(|| anyhow!("circ GTF line missing gene_id: {line}"))?;
+        let transcript_id = attr_value(fields[8], "transcript_id")
+            .ok_or_else(|| anyhow!("circ GTF line missing transcript_id: {line}"))?;
+        // Extract BSJ read count from --ciri-long GTF attributes (score column
+        // or explicit bsj_reads attribute) for expression-weighted coverage.
+        let bsj_reads = attr_value(fields[8], "bsj_reads")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| fields[5].parse::<u64>().ok())
+            .unwrap_or(0);
+        if feature == "transcript" {
+            transcript_rows.insert(transcript_id, (gene_id, start, end));
+            continue;
+        }
+        if !locus_index.contains_key(&gene_id) {
+            locus_index.insert(gene_id.clone(), locus_order.len());
+            locus_order.push(gene_id.clone());
+            locus_bsj_reads_map.insert(gene_id.clone(), bsj_reads);
+        }
+        let entry = isoform_exons
+            .entry((gene_id.clone(), transcript_id.clone()))
+            .or_insert_with(|| (chrom.clone(), strand, Vec::new()));
+        if entry.0 != chrom || entry.1 != strand {
+            bail!(
+                "circ GTF isoform {transcript_id} mixes chrom/strand: {}:{} vs {}:{}",
+                entry.0,
+                entry.1,
+                chrom,
+                strand
+            );
+        }
+        entry.2.push((start, end));
+    }
+
+    let mut loci: Vec<Option<CircAnnoLocus>> = locus_order
+        .iter()
+        .map(|gene_id| {
+            Some(CircAnnoLocus {
+                gene_id: gene_id.clone(),
+                chrom: String::new(),
+                strand: '+',
+                isoforms: Vec::new(),
+            })
+        })
+        .collect();
+    let mut seen_transcripts: HashSet<String> = HashSet::new();
+    let mut skipped_short_isoforms = 0usize;
+    let mut dropped_loci = 0usize;
+    for ((gene_id, transcript_id), (chrom, strand, mut exons)) in isoform_exons {
+        if !seen_transcripts.insert(transcript_id.clone()) {
+            bail!("duplicate transcript_id in circ GTF: {transcript_id}");
+        }
+        let locus_idx = locus_index[&gene_id];
+        let locus = loci[locus_idx].as_mut().expect("registered locus");
+        if locus.chrom.is_empty() {
+            locus.chrom = chrom.clone();
+            locus.strand = strand;
+        } else if locus.chrom != chrom || locus.strand != strand {
+            bail!(
+                "circ GTF locus {gene_id} mixes chrom/strand: {}:{} vs {}:{}",
+                locus.chrom,
+                locus.strand,
+                chrom,
+                strand
+            );
+        }
+        exons.sort_unstable_by_key(|&(start, end)| (start, end));
+        for window in exons.windows(2) {
+            if window[1].0 <= window[0].1 {
+                bail!(
+                    "circ GTF isoform {transcript_id} has overlapping exons: {}:{}-{} vs {}-{}",
+                    chrom,
+                    window[0].0,
+                    window[0].1,
+                    window[1].0,
+                    window[1].1
+                );
+            }
+        }
+        let chr_len = reference.get(&chrom).ok_or_else(|| {
+            anyhow!(
+                "circ GTF isoform {transcript_id} references chromosome {chrom} missing from the reference FASTA"
+            )
+        })?.len();
+        for &(exon_start, exon_end) in &exons {
+            if exon_start == 0 || exon_end > chr_len {
+                bail!(
+                    "circ GTF isoform {transcript_id} has exon {chrom}:{exon_start}-{exon_end} outside reference bounds 1-{chr_len}"
+                );
+            }
+        }
+        // Transcript rows are optional, but when the writer emitted one its
+        // span must equal the chain extremes so BSJ truth stays unambiguous.
+        if let Some((row_gene, row_start, row_end)) = transcript_rows.get(&transcript_id) {
+            let chain_start = exons.first().expect("nonempty after overlap check").0;
+            let chain_end = exons.last().expect("nonempty after overlap check").1;
+            if *row_gene != gene_id || *row_start != chain_start || *row_end != chain_end {
+                bail!(
+                    "circ GTF transcript row {transcript_id} span {row_start}-{row_end} does not match exon-chain extremes {chain_start}-{chain_end}"
+                );
+            }
+        }
+        let isoform_len: usize = exons.iter().map(|(start, end)| end - start + 1).sum();
+        if isoform_len < read_len {
+            skipped_short_isoforms += 1;
+            continue;
+        }
+        locus.isoforms.push(CircAnnoIsoform {
+            transcript_id,
+            exons,
+        });
+    }
+    let mut built = Vec::with_capacity(loci.len());
+    for locus in loci.into_iter().flatten() {
+        if locus.isoforms.is_empty() {
+            dropped_loci += 1;
+            continue;
+        }
+        built.push(locus);
+    }
+    if skipped_short_isoforms > 0 || dropped_loci > 0 {
+        eprintln!(
+            "Loaded {} circ loci from {circ_gtf} ({} isoforms shorter than --read-len dropped, {} loci dropped)",
+            built.len(),
+            skipped_short_isoforms,
+            dropped_loci
+        );
+    }
+    Ok((built, locus_bsj_reads_map))
 }
 
 /// Returns reverse-complemented DNA, mapping non-ACGT bases to `N`.
@@ -923,18 +1305,12 @@ fn mutate_read(seq: &str, error_rate: f64, rng: &mut Lcg64) -> String {
 }
 
 /// Writes one FASTQ record with stable metadata in the header.
-fn write_fastq(
-    writer: &mut BufWriter<File>,
-    read_id: &str,
-    seq: &str,
-    qual: &str,
-    metadata: &str,
-) -> Result<()> {
-    writeln!(writer, "@{read_id} {metadata}")?;
-    writeln!(writer, "{seq}")?;
-    writeln!(writer, "+")?;
-    writeln!(writer, "{qual}")?;
-    Ok(())
+/// Builds one 4-line FASTQ record as a single string.
+///
+/// Split out of `write_fastq` so the shuffled sink can stage records as
+/// self-contained units; the output format is byte-identical.
+fn fastq_record(read_id: &str, seq: &str, qual: &str, metadata: &str) -> String {
+    format!("@{read_id} {metadata}\n{seq}\n+\n{qual}\n")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1146,6 +1522,490 @@ fn build_circs(
     Ok(circs)
 }
 
+/// Builds a per-(chrom, strand) gene interval index from annotation transcripts.
+///
+/// Only the full source transcript chains are indexed (not the
+/// exclusivity-filtered linear chains) because reconciliation must describe the
+/// complete annotated gene structure, matching the default mode where circ
+/// sampling also reads the full transcript set.
+fn build_gene_interval_index(
+    transcripts: &[Transcript],
+) -> HashMap<(String, char), Vec<GeneIntervals>> {
+    let mut by_gene: BTreeMap<(String, char, String), Vec<(usize, usize)>> = BTreeMap::new();
+    for tx in transcripts {
+        by_gene
+            .entry((tx.chrom.clone(), tx.strand, tx.gene_id.clone()))
+            .or_default()
+            .extend(tx.exons.iter().map(|exon| (exon.start, exon.end)));
+    }
+    let mut index: HashMap<(String, char), Vec<GeneIntervals>> = HashMap::new();
+    for ((chrom, strand, gene_id), mut intervals) in by_gene {
+        intervals.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        let span_start = merged.first().expect("gene has exons").0;
+        let span_end = merged.last().expect("gene has exons").1;
+        index
+            .entry((chrom, strand))
+            .or_default()
+            .push(GeneIntervals {
+                gene_id,
+                intervals: merged,
+                span_start,
+                span_end,
+            });
+    }
+    index
+}
+
+/// Merges every annotated exon into per-chrom interval lists.
+///
+/// These lists back the circ-only (`*`) truth flag: an external circ exon is
+/// circ-exclusive exactly when it overlaps no annotated exon record at all.
+///
+/// The overlap test is deliberately strand-agnostic even though gene
+/// reconciliation is strand-aware: the documented `*` meaning is "absent from
+/// `<prefix>.annotation.gtf`", and unstranded PE libraries cannot tell which
+/// strand produced a covering read, so an antisense circ exon overlapped by a
+/// sense transcript still receives linear background coverage.
+fn merged_annotation_exons(transcripts: &[Transcript]) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut by_key: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    for tx in transcripts {
+        by_key
+            .entry(tx.chrom.clone())
+            .or_default()
+            .extend(tx.exons.iter().map(|exon| (exon.start, exon.end)));
+    }
+    let mut merged: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    for (key, mut intervals) in by_key {
+        intervals.sort_unstable();
+        let mut flat: Vec<(usize, usize)> = Vec::with_capacity(intervals.len());
+        for (start, end) in intervals {
+            if let Some(last) = flat.last_mut() {
+                if start <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            flat.push((start, end));
+        }
+        merged.insert(key, flat);
+    }
+    merged
+}
+
+/// Returns whether a closed interval overlaps merged sorted intervals.
+///
+/// Missing interval lists (annotation has no exons for that chrom/strand) mean
+/// every external exon is circ-only, which is the honest truth interpretation.
+fn interval_overlaps_merged(
+    merged: Option<&Vec<(usize, usize)>>,
+    start: usize,
+    end: usize,
+) -> bool {
+    let Some(intervals) = merged else {
+        return false;
+    };
+    let idx = intervals.partition_point(|&(_, interval_end)| interval_end < start);
+    idx < intervals.len() && intervals[idx].0 <= end
+}
+
+/// Sums overlap bases between two merged sorted interval lists.
+fn merged_overlap_bases(a: &[(usize, usize)], b: &[(usize, usize)]) -> usize {
+    let mut total = 0usize;
+    let mut j = 0usize;
+    for &(a_start, a_end) in a {
+        while j < b.len() && b[j].1 < a_start {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 <= a_end {
+            total += (a_end.min(b[k].1) + 1).saturating_sub(a_start.max(b[k].0));
+            k += 1;
+        }
+    }
+    total
+}
+
+/// Resolves one external circ locus to the best-overlap annotated gene.
+///
+/// Matching requires the same chrom and strand and strictly positive exon
+/// overlap; ties resolve to the lexicographically smallest gene id so results
+/// stay deterministic when overlapping genes share the locus.
+fn match_circ_locus_gene(
+    locus: &CircAnnoLocus,
+    gene_index: &HashMap<(String, char), Vec<GeneIntervals>>,
+) -> Option<(String, usize)> {
+    let genes = gene_index.get(&(locus.chrom.clone(), locus.strand))?;
+    let circ_intervals: Vec<(usize, usize)> = locus
+        .isoforms
+        .iter()
+        .flat_map(|iso| iso.exons.iter().copied())
+        .collect();
+    let mut circ_merged: Vec<(usize, usize)> = Vec::with_capacity(circ_intervals.len());
+    for (start, end) in circ_intervals {
+        if let Some(last) = circ_merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        circ_merged.push((start, end));
+    }
+    let locus_start = circ_merged.first().expect("validated nonempty").0;
+    let locus_end = circ_merged.last().expect("validated nonempty").1;
+    let mut best: Option<(String, usize)> = None;
+    for gene in genes {
+        if gene.span_end < locus_start || gene.span_start > locus_end {
+            continue;
+        }
+        let overlap = merged_overlap_bases(&circ_merged, &gene.intervals);
+        if overlap == 0 {
+            continue;
+        }
+        let better = match &best {
+            None => true,
+            Some((_, best_overlap)) => {
+                overlap > *best_overlap
+                    || (overlap == *best_overlap && gene.gene_id < best.as_ref().unwrap().0)
+            }
+        };
+        if better {
+            best = Some((gene.gene_id.clone(), overlap));
+        }
+    }
+    best
+}
+
+/// Builds simulated circRNAs from external loci reconciled against `--anno`.
+///
+/// Exon overlap decides circ-only (`*`) truth flags and host-gene identity,
+/// per-locus coverage/read-pair counts reuse the default sampling formulas
+/// (depth sized by the longest isoform), and read generation itself is shared
+/// with the default mode because `SimIsoform.seq` plus the exon source map is
+/// the established abstraction boundary. Unmatched loci either fail the run or
+/// become circ-only loci depending on `--allow-unmatched-circ`.
+/// Expands one locus with synthetic exon-skipping isoform variants.
+///
+/// Variants are built from the longest input chain by dropping 1..=2 internal
+/// exons (never the first/last exon, so BSJ boundaries are preserved and every
+/// variant keeps the same BSJ as the base structure). Deterministic under
+/// `--seed`; variants must be chain-distinct and at least `min_len` bp.
+fn expand_locus_isoforms(
+    locus: &mut CircAnnoLocus,
+    max_extra: usize,
+    min_len: usize,
+    rng: &mut Lcg64,
+) {
+    let Some((_base_idx, base_exons)) = locus
+        .isoforms
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, iso)| iso.exons.iter().map(|e| e.1 - e.0 + 1).sum::<usize>())
+        .map(|(idx, iso)| (idx, iso.exons.clone()))
+    else {
+        return;
+    };
+    if base_exons.len() < 3 {
+        return;
+    }
+    let skippable: Vec<usize> = (1..base_exons.len() - 1).collect();
+    let mut existing: std::collections::HashSet<Vec<(usize, usize)>> =
+        locus.isoforms.iter().map(|iso| iso.exons.clone()).collect();
+    let mut added = 0usize;
+    let mut attempts = 0usize;
+    let max_skips = skippable.len().min(2);
+    while added < max_extra && attempts < max_extra * 8 {
+        attempts += 1;
+        let skip_count = 1 + rng.gen_range(max_skips);
+        let mut order = skippable.clone();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.gen_range(i + 1));
+        }
+        let skip: std::collections::HashSet<usize> =
+            order.iter().take(skip_count).copied().collect();
+        let variant: Vec<(usize, usize)> = base_exons
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, exon)| (!skip.contains(&idx)).then_some(*exon))
+            .collect();
+        let total: usize = variant.iter().map(|(s, e)| e - s + 1).sum();
+        if total < min_len || existing.contains(&variant) {
+            continue;
+        }
+        existing.insert(variant.clone());
+        locus.isoforms.push(CircAnnoIsoform {
+            transcript_id: format!("{}.syn{}", locus.gene_id, added + 1),
+            exons: variant,
+        });
+        added += 1;
+    }
+}
+
+fn build_circs_from_annotation(
+    mut loci: Vec<CircAnnoLocus>,
+    bsj_by_locus: &HashMap<String, u64>,
+    annotation: &AnnotationModel,
+    reference: &HashMap<String, String>,
+    args: &SimulateArgs,
+    rng: &mut Lcg64,
+) -> Result<Vec<SimCirc>> {
+    let gene_index = build_gene_interval_index(&annotation.transcripts);
+    let annotation_exons = merged_annotation_exons(&annotation.transcripts);
+
+    let matches: Vec<Option<(String, usize)>> = loci
+        .iter()
+        .map(|locus| match_circ_locus_gene(locus, &gene_index))
+        .collect();
+    let unmatched: Vec<&str> = loci
+        .iter()
+        .zip(&matches)
+        .filter_map(|(locus, matched)| matched.is_none().then_some(locus.gene_id.as_str()))
+        .collect();
+    if !unmatched.is_empty() && !args.allow_novel_loci {
+        let preview: Vec<&str> = unmatched.iter().copied().take(20).collect();
+        bail!(
+            "{} circ loci could not be matched to --anno genes by (chrom, strand, exon overlap); first: {:?}. Pass --allow-unmatched-circ to simulate them as circ-only loci",
+            unmatched.len(),
+            preview
+        );
+    }
+    let matched_count = loci.len() - unmatched.len();
+    eprintln!(
+        "Reconciled {} circ loci against --anno: {} matched genes, {} circ-only",
+        loci.len(),
+        matched_count,
+        unmatched.len()
+    );
+
+    // Multi-isoform expansion: synthetically enrich selected loci with exon
+    // skipping variants so multi-isoform assembly benchmarks are not capped by
+    // the input catalog's own multi-isoform rate. `--multi-isoform-ratio`
+    // specifies the fraction of loci to expand.
+    let loci_multi_count = if args.multi_isoform_ratio > 0.0 {
+        ((loci.len() as f64) * args.multi_isoform_ratio).ceil() as usize
+    } else {
+        0
+    };
+    if loci_multi_count > 0 && args.max_isoforms.saturating_sub(1) > 0 {
+        let n_select = loci_multi_count.min(loci.len());
+        let mut order: Vec<usize> = (0..loci.len()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rng.gen_range(i + 1));
+        }
+        let selected: std::collections::HashSet<usize> = order.into_iter().take(n_select).collect();
+        for (idx, locus) in loci.iter_mut().enumerate() {
+            if selected.contains(&idx) {
+                expand_locus_isoforms(
+                    locus,
+                    args.max_isoforms.saturating_sub(1),
+                    args.read_len,
+                    rng,
+                );
+            }
+        }
+        let expanded = loci.iter().filter(|l| l.isoforms.len() >= 2).count();
+        eprintln!(
+            "Multi-isoform expansion: {} loci selected, {} loci now carry >=2 isoforms",
+            n_select, expanded
+        );
+    }
+
+    // Per-locus expression weighting: depth comes from the CIRI-long
+    // `bsj_reads` attribute (real observed junction reads), falling back to
+    // uniform `--circ-coverage` for loci without the attribute. This replaces
+    // the retired `--bsj-collapse-info` two-file path with the single-GTF
+    // contract documented in README's CIRI-long section.
+    let raw_depths: Vec<f64> = loci
+        .iter()
+        .map(|locus| {
+            let reads = bsj_by_locus
+                .get(locus.gene_id.as_str())
+                .copied()
+                .unwrap_or(args.circ_coverage as u64) as f64;
+            reads.max(1.0)
+        })
+        .collect();
+    // `--bsj-fraction` calibration: solve one global depth multiplier so the
+    // planned BSJ read pairs land at the requested fraction of the fixed
+    // `--total-size` pair budget. Expected BSJ pairs scale linearly with depth
+    // (pair counts are linear and the per-pair boundary-crossing probability
+    // depends only on isoform length), so a single closed-form solve is exact
+    // up to pair-count rounding. `bsj_pair_probability` integrates the
+    // simulator's real insert model on the longest-isoform length, the same
+    // locus convention as `circular_pair_count`, so planning stays consistent
+    // with the pair budget.
+    let global_depth_scale = match args.bsj_fraction {
+        Some(fraction) => {
+            let total_target_pairs =
+                ((args.total_size_gbp() * 1e9) / (2.0 * args.read_len as f64)).floor();
+            let mut unit_bsj_pairs = 0.0f64;
+            for (locus, &raw) in loci.iter().zip(&raw_depths) {
+                let longest = locus_longest_isoform_len(locus);
+                unit_bsj_pairs += circular_pair_count(longest, raw, args.read_len) as f64
+                    * bsj_pair_probability(longest, args.read_len, args);
+            }
+            if unit_bsj_pairs <= 0.0 {
+                bail!(
+                    "--bsj-fraction calibration planned 0 BSJ read pairs; check that the --ciri-long GTF carries usable loci"
+                );
+            }
+            let scale = fraction * total_target_pairs / unit_bsj_pairs;
+            eprintln!(
+                "BSJ fraction calibration: depth scale {:.6} targets {:.2}% of {} total pairs",
+                scale,
+                fraction * 100.0,
+                total_target_pairs as u64
+            );
+            scale
+        }
+        None => 1.0,
+    };
+
+    let mut circs = Vec::with_capacity(loci.len());
+    for (locus_idx, (locus, matched_gene)) in loci.into_iter().zip(matches.into_iter()).enumerate()
+    {
+        let exon_intervals = annotation_exons.get(&locus.chrom);
+        let mut isoforms = Vec::with_capacity(locus.isoforms.len());
+        let mut longest_isoform_len = 0usize;
+        for iso in &locus.isoforms {
+            let exon_chain: Vec<Exon> = iso
+                .exons
+                .iter()
+                .map(|&(start, end)| Exon {
+                    start,
+                    end,
+                    // Circ-only exons keep the default-mode `*` semantics:
+                    // absent from the linear annotation written for `ciri`.
+                    exclusive: !interval_overlaps_merged(exon_intervals, start, end),
+                })
+                .collect();
+            // Bounds were validated at parse time, so slicing cannot fail here.
+            let seq = isoform_sequence(reference, &locus.chrom, locus.strand, &exon_chain)?;
+            longest_isoform_len = longest_isoform_len.max(seq.len());
+            isoforms.push(SimIsoform {
+                isoform_id: iso.transcript_id.clone(),
+                exon_chain,
+                seq,
+                read_pair_count: 0,
+                bsj_read_pair_count: 0,
+            });
+        }
+        let sampled_circ_coverage = raw_depths[locus_idx] * global_depth_scale;
+        // Depth follows the longest isoform so multi-isoform loci keep the same
+        // circRNA-level coverage meaning as the default window-based model.
+        let read_pair_count =
+            circular_pair_count(longest_isoform_len, sampled_circ_coverage, args.read_len);
+        let start = isoforms
+            .iter()
+            .map(|iso| {
+                iso.exon_chain
+                    .iter()
+                    .map(|exon| exon.start)
+                    .min()
+                    .expect("validated")
+            })
+            .min()
+            .expect("locus keeps at least one isoform");
+        let end = isoforms
+            .iter()
+            .map(|iso| {
+                iso.exon_chain
+                    .iter()
+                    .map(|exon| exon.end)
+                    .max()
+                    .expect("validated")
+            })
+            .max()
+            .expect("locus keeps at least one isoform");
+        circs.push(SimCirc {
+            circ_id: locus.gene_id.clone(),
+            chrom: locus.chrom.clone(),
+            start,
+            end,
+            strand: locus.strand,
+            gene_id: matched_gene
+                .map(|(gene_id, _)| gene_id)
+                .unwrap_or_else(|| locus.gene_id.clone()),
+            transcript_id: locus.gene_id.clone(),
+            isoforms,
+            sampled_circ_coverage,
+            read_pair_count,
+            bsj_read_pair_count: 0,
+            bsj_read_count: 0,
+        });
+    }
+    // The plan line is printed before any FASTQ output so calibration runs
+    // can read the exact pair budget from stderr without generating reads.
+    // The planned BSJ estimate uses the same longest-isoform/mean-insert
+    // approximation as the `--bsj-fraction` solve, so the two stderr lines
+    // stay directly comparable.
+    let planned_circ_pairs: usize = circs.iter().map(|circ| circ.read_pair_count).sum();
+    let planned_bsj_pairs: f64 = circs
+        .iter()
+        .map(|circ| {
+            let longest = circ
+                .isoforms
+                .iter()
+                .map(|iso| iso.seq.len())
+                .max()
+                .unwrap_or(0);
+            circ.read_pair_count as f64 * bsj_pair_probability(longest, args.read_len, args)
+        })
+        .sum();
+    eprintln!(
+        "Planned {} circular read pairs across {} loci; planned BSJ pairs ~{}",
+        planned_circ_pairs,
+        circs.len(),
+        planned_bsj_pairs as u64
+    );
+    Ok(circs)
+}
+
+/// Returns the longest isoform sequence length for one circ locus.
+///
+/// Planning (pair counts and the `--bsj-fraction` solve) follows the longest
+/// isoform so multi-isoform loci keep the same circRNA-level coverage meaning
+/// as the default window-based model.
+fn locus_longest_isoform_len(locus: &CircAnnoLocus) -> usize {
+    locus
+        .isoforms
+        .iter()
+        .map(|iso| {
+            iso.exons
+                .iter()
+                .map(|exon| exon.1 - exon.0 + 1)
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Estimates the per-pair BSJ probability for one circular isoform length.
+///
+/// Thin wrapper over the shared EM capture model (`crate::em`) so the
+/// simulator's `--bsj-fraction` calibration and the isoform EM quantification
+/// integrate the same insert distribution and can never drift apart.
+fn bsj_pair_probability(iso_len: usize, read_len: usize, args: &SimulateArgs) -> f64 {
+    let params = crate::em::InsertModelParams::from_simulator(
+        read_len,
+        args.insert_len,
+        args.insert_sd,
+        args.insert_len_minor,
+        args.insert_sd_minor,
+        args.minor_insert_fraction,
+    );
+    crate::em::bsj_pair_probability(iso_len, &params)
+}
+
 /// Chooses an isoform while keeping low-depth truth tables inspectable.
 ///
 /// Single-sample simulation preserves the original uniform behavior. Multi-sample
@@ -1197,12 +2057,12 @@ fn write_circular_reads(
     usage_profile: Option<&SampleUsageProfile>,
     args: &SimulateArgs,
     rng: &mut Lcg64,
-    r1_writer: &mut BufWriter<File>,
-    r2_writer: &mut BufWriter<File>,
-    read_truth: &mut BufWriter<File>,
+    shuffle_rng: &mut Lcg64,
+    sink: &mut shuffle::PairShuffleSink,
     next_read_index: &mut usize,
 ) -> Result<()> {
     let qual = "I".repeat(args.read_len);
+    let started = Instant::now();
     for (circ_idx, circ) in circs.iter_mut().enumerate() {
         let circ_usage = usage_profile.and_then(|profile| profile.by_circ.get(circ_idx));
         for pair_idx in 0..circ.read_pair_count {
@@ -1249,23 +2109,10 @@ fn write_circular_reads(
                 "read_kind=circ circ_id={} isoform_id={} insert_len={}",
                 circ.circ_id, iso.isoform_id, insert_len
             );
-            write_fastq(
-                r1_writer,
-                &format!("{read_id}/1"),
-                &r1_seq,
-                &qual,
-                &metadata,
-            )?;
-            write_fastq(
-                r2_writer,
-                &format!("{read_id}/2"),
-                &r2_seq,
-                &qual,
-                &metadata,
-            )?;
-            writeln!(
-                read_truth,
-                "{read_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{truth_type}",
+            let r1_record = fastq_record(&format!("{read_id}/1"), &r1_seq, &qual, &metadata);
+            let r2_record = fastq_record(&format!("{read_id}/2"), &r2_seq, &qual, &metadata);
+            let truth_record = format!(
+                "{read_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{truth_type}\n",
                 circ.circ_id,
                 circ.chrom,
                 circ.start,
@@ -1278,7 +2125,8 @@ fn write_circular_reads(
                 usize::from(r1_segments.is_bsj),
                 r2_segments.text,
                 usize::from(r2_segments.is_bsj)
-            )?;
+            );
+            sink.push(&r1_record, &r2_record, &truth_record, shuffle_rng)?;
             iso.read_pair_count += 1;
             if is_bsj {
                 iso.bsj_read_pair_count += 1;
@@ -1287,6 +2135,13 @@ fn write_circular_reads(
                     usize::from(r1_segments.is_bsj) + usize::from(r2_segments.is_bsj);
             }
             *next_read_index += 1;
+            if (*next_read_index - 1) % READ_PROGRESS_INTERVAL == 0 {
+                eprintln!(
+                    "[simulator] circular reads: {} pairs ({:.1}s)",
+                    *next_read_index - 1,
+                    started.elapsed().as_secs_f64()
+                );
+            }
         }
     }
     Ok(())
@@ -1299,9 +2154,8 @@ fn write_linear_reads(
     args: &SimulateArgs,
     sampled_linear_coverage: f64,
     rng: &mut Lcg64,
-    r1_writer: &mut BufWriter<File>,
-    r2_writer: &mut BufWriter<File>,
-    read_truth: &mut BufWriter<File>,
+    shuffle_rng: &mut Lcg64,
+    sink: &mut shuffle::PairShuffleSink,
     next_read_index: &mut usize,
 ) -> Result<()> {
     let target_pairs = linear_pair_target(transcripts, args, sampled_linear_coverage);
@@ -1316,23 +2170,39 @@ fn write_linear_reads(
         bail!("no usable transcripts for linear read simulation");
     }
     let qual = "I".repeat(args.read_len);
+    let started = Instant::now();
+    // Streaming linear reads re-pick a transcript per attempt. Without these
+    // caches every attempt rebuilds the transcript sequence and segment map,
+    // which dominates 10^8-pair fixtures. Memory stays bounded: sequences sum
+    // to the annotation's exon bases and maps to its exon records.
+    let tx_sequences: Vec<String> = usable
+        .iter()
+        .map(|tx| isoform_sequence(reference, &tx.chrom, tx.strand, &tx.exons))
+        .collect::<Result<Vec<_>>>()?;
+    let tx_source_maps: Vec<Vec<SourceBase>> = usable
+        .iter()
+        .map(|tx| source_map_for_exons(&tx.exons, tx.strand))
+        .collect();
     let mut emitted = 0usize;
     let mut attempts = 0usize;
     while emitted < target_pairs && attempts < target_pairs * 30 {
         attempts += 1;
-        let tx = usable[rng.gen_range(usable.len())];
-        let tx_seq = isoform_sequence(reference, &tx.chrom, tx.strand, &tx.exons)?;
-        let source_map = source_map_for_exons(&tx.exons, tx.strand);
+        // Transcript selection must stay the first rng draw of the attempt so
+        // cached sequences do not change any sampling result.
+        let tx_idx = rng.gen_range(usable.len());
+        let tx = usable[tx_idx];
+        let tx_seq = &tx_sequences[tx_idx];
+        let source_map = &tx_source_maps[tx_idx];
         let insert_len = sample_insert_len(args, rng);
         if tx_seq.len() <= insert_len || insert_len < args.read_len {
             continue;
         }
         let start = rng.gen_range(tx_seq.len() - insert_len + 1);
         let r2_start = start + insert_len - args.read_len;
-        let Some(r1_template) = linear_slice(&tx_seq, start, args.read_len) else {
+        let Some(r1_template) = linear_slice(tx_seq, start, args.read_len) else {
             continue;
         };
-        let Some(r2_template) = linear_slice(&tx_seq, r2_start, args.read_len) else {
+        let Some(r2_template) = linear_slice(tx_seq, r2_start, args.read_len) else {
             continue;
         };
         let r1_seq = mutate_read(r1_template, args.error_rate, rng);
@@ -1344,27 +2214,21 @@ fn write_linear_reads(
             "read_kind=linear gene_id={} transcript_id={} insert_len={}",
             tx.gene_id, tx.transcript_id, insert_len
         );
-        write_fastq(
-            r1_writer,
-            &format!("{read_id}/1"),
-            &r1_seq,
-            &qual,
-            &metadata,
-        )?;
-        write_fastq(
-            r2_writer,
-            &format!("{read_id}/2"),
-            &r2_seq,
-            &qual,
-            &metadata,
-        )?;
-        writeln!(
-            read_truth,
-            "{read_id}\tNA\t{}\tNA\tNA\t{}\tNA\t0\t0\t{}\t0\t{}\t0\tforward",
+        let r1_record = fastq_record(&format!("{read_id}/1"), &r1_seq, &qual, &metadata);
+        let r2_record = fastq_record(&format!("{read_id}/2"), &r2_seq, &qual, &metadata);
+        let truth_record = format!(
+            "{read_id}\tNA\t{}\tNA\tNA\t{}\tNA\t0\t0\t{}\t0\t{}\t0\tforward\n",
             tx.chrom, tx.strand, r1_segments.text, r2_segments.text
-        )?;
+        );
+        sink.push(&r1_record, &r2_record, &truth_record, shuffle_rng)?;
         *next_read_index += 1;
         emitted += 1;
+        if emitted % READ_PROGRESS_INTERVAL == 0 {
+            eprintln!(
+                "[simulator] linear reads: {emitted} pairs ({:.1}s)",
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
     if emitted < target_pairs {
         bail!(
@@ -1439,11 +2303,26 @@ fn write_isoform_truth(circs: &[SimCirc], prefix: &str) -> Result<()> {
 ///
 /// Two-sample mode keeps all structures fixed and flips the major isoform for
 /// the first `switching_event` two-isoform circRNAs. The switching set is based
-/// on stable circRNA order so reruns with the same seed remain reproducible.
+/// Builds per-sample isoform usage profiles with randomized, seed-reproducible
+/// usage patterns.
+///
+/// Switching loci draw a dominant isoform per sample without replacement, so
+/// every requested switching event is a guaranteed major flip between samples,
+/// and the dominant fraction is drawn per sample from
+/// `[SWITCHING_DOMINANT_MIN, SWITCHING_DOMINANT_MAX]`; the remaining mass is
+/// split randomly across the other isoforms. Non-switching multi-isoform loci
+/// keep one major across samples with a randomized dominant fraction
+/// (`[NON_SWITCHING_MAJOR_MIN, NON_SWITCHING_MAJOR_MAX]`), acting as the
+/// no-switch control group. Single-isoform loci always carry weight 1.
+#[allow(clippy::too_many_arguments)]
 fn build_sample_usage_profiles(
     circs: &[SimCirc],
     prefixes: &[String],
     switching_event: usize,
+    rng: &mut Lcg64,
+    // Overrides the built-in non-switching major weight range; None keeps the
+    // constants so the two-sample switching fixtures stay byte-compatible.
+    major_range: Option<(f64, f64)>,
 ) -> Vec<SampleUsageProfile> {
     let switching_ids: BTreeSet<String> = circs
         .iter()
@@ -1452,18 +2331,59 @@ fn build_sample_usage_profiles(
         .map(|circ| circ.circ_id.clone())
         .collect();
 
+    // Draw all samples' weight vectors per locus together so cross-sample
+    // dominance flips stay coordinated.
+    let weights_per_circ: Vec<Vec<Vec<f64>>> = circs
+        .iter()
+        .map(|circ| {
+            let n = circ.isoforms.len();
+            if n <= 1 {
+                return vec![vec![1.0]; prefixes.len()];
+            }
+            if switching_ids.contains(&circ.circ_id) {
+                let mut dominants: Vec<usize> = (0..n).collect();
+                for i in (1..dominants.len()).rev() {
+                    dominants.swap(i, rng.gen_range(i + 1));
+                }
+                (0..prefixes.len())
+                    .map(|sample_idx| {
+                        let dominant = dominants[sample_idx % dominants.len()];
+                        let w = SWITCHING_DOMINANT_MIN
+                            + rng.gen_f64() * (SWITCHING_DOMINANT_MAX - SWITCHING_DOMINANT_MIN);
+                        let mut weights = vec![0.0; n];
+                        weights[dominant] = w;
+                        let mut rest: Vec<f64> = (0..n - 1).map(|_| rng.gen_f64()).collect();
+                        let rest_total: f64 = rest.iter().sum();
+                        for weight in weights.iter_mut() {
+                            if *weight == 0.0 {
+                                *weight = (1.0 - w) * rest[0] / rest_total;
+                                rest.remove(0);
+                            }
+                        }
+                        weights
+                    })
+                    .collect()
+            } else {
+                let (major_min, major_max) =
+                    major_range.unwrap_or((NON_SWITCHING_MAJOR_MIN, NON_SWITCHING_MAJOR_MAX));
+                let w = major_min + rng.gen_f64() * (major_max - major_min);
+                let minor = (1.0 - w) / (n - 1) as f64;
+                let mut weights = vec![minor; n];
+                weights[0] = w;
+                vec![weights; prefixes.len()]
+            }
+        })
+        .collect();
+
     prefixes
         .iter()
         .enumerate()
         .map(|(sample_idx, prefix)| {
             let by_circ = circs
                 .iter()
-                .map(|circ| SampleCircUsage {
-                    weights: sample_usage_weights(
-                        circ,
-                        switching_ids.contains(&circ.circ_id),
-                        sample_idx,
-                    ),
+                .enumerate()
+                .map(|(circ_idx, _circ)| SampleCircUsage {
+                    weights: weights_per_circ[circ_idx][sample_idx].clone(),
                 })
                 .collect();
             SampleUsageProfile {
@@ -1472,30 +2392,6 @@ fn build_sample_usage_profiles(
             }
         })
         .collect()
-}
-
-/// Returns per-isoform usage weights for one circRNA in one sample.
-fn sample_usage_weights(circ: &SimCirc, switching: bool, sample_idx: usize) -> Vec<f64> {
-    if circ.isoforms.len() <= 1 {
-        return vec![1.0];
-    }
-    let mut weights = vec![0.0; circ.isoforms.len()];
-    if switching {
-        let (first, second) = if sample_idx == 0 {
-            (SWITCHING_HIGH_USAGE, SWITCHING_LOW_USAGE)
-        } else {
-            (SWITCHING_LOW_USAGE, SWITCHING_HIGH_USAGE)
-        };
-        weights[0] = first;
-        weights[1] = second;
-        return weights;
-    }
-    weights[0] = NON_SWITCHING_MAJOR_USAGE;
-    let minor = (1.0 - NON_SWITCHING_MAJOR_USAGE) / (circ.isoforms.len() - 1) as f64;
-    for weight in weights.iter_mut().skip(1) {
-        *weight = minor;
-    }
-    weights
 }
 
 /// Writes one usage truth table per simulated sample.
@@ -1579,6 +2475,20 @@ fn validate_args(args: &SimulateArgs) -> Result<()> {
     if args.circ_coverage < 0.0 || args.linear_coverage < 0.0 {
         bail!("coverage values must be >= 0");
     }
+    if args.total_size_gbp() < 0.0 {
+        bail!("--total-size must be >= 0");
+    }
+    if let Some(fraction) = args.bsj_fraction {
+        if !(0.0 < fraction && fraction <= 1.0) {
+            bail!("--bsj-fraction must be in (0, 1], got {fraction}");
+        }
+        if args.ciri_long.is_none() {
+            bail!("--bsj-fraction requires --ciri-long mode: per-locus expression weighting is only defined for CIRI-long catalogs");
+        }
+        if args.total_size_gbp() <= 0.0 {
+            bail!("--bsj-fraction requires --total-size so the total pair budget is fixed");
+        }
+    }
     if args.scale < 0.0 {
         bail!("--scale must be >= 0");
     }
@@ -1610,12 +2520,16 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
     let mut rng = Lcg64::new(args.seed);
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
-    let annotation = read_annotation_model(
-        &args.gtf,
-        args.chrom.as_deref(),
-        args.exon_exclusive_rate,
-        &mut rng,
-    )?;
+    // `--circ-anno` mode keeps the full linear annotation intact: no random
+    // exclusive-exon deletion, so `.annotation.gtf` is the pruned `--anno` and
+    // shared circ/linear exon coverage stays realistic.
+    let exclusive_rate = if args.ciri_long.is_some() {
+        0.0
+    } else {
+        args.exon_exclusive_rate
+    };
+    let annotation =
+        read_annotation_model(&args.gtf, args.chrom.as_deref(), exclusive_rate, &mut rng)?;
     if annotation.transcripts.is_empty() {
         bail!("no exon-bearing transcripts found for the requested filter");
     }
@@ -1623,19 +2537,104 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
         bail!("no usable linear transcripts remain after circRNA-exclusive exon filtering");
     }
 
-    let circs = build_circs(
-        &annotation.transcripts,
-        &fasta.chr_tcga_map,
-        &args,
-        &mut rng,
-    )?;
-    if circs.is_empty() {
-        bail!("no circRNAs could be built; try lowering --read-len or --circ-count");
-    }
+    let circs = if let Some(circ_gtf) = &args.ciri_long {
+        let (loci, locus_bsj_reads) = read_circ_annotation_model(
+            circ_gtf,
+            &fasta.chr_tcga_map,
+            args.chrom.as_deref(),
+            args.read_len,
+        )?;
+        if loci.is_empty() {
+            bail!("no usable circ loci found in circ GTF: {circ_gtf}");
+        }
+        let built = build_circs_from_annotation(
+            loci,
+            &locus_bsj_reads,
+            &annotation,
+            &fasta.chr_tcga_map,
+            &args,
+            &mut rng,
+        )?;
+        if built.is_empty() {
+            bail!("no usable circ loci remain after validation in circ GTF: {circ_gtf}");
+        }
+        built
+    } else {
+        let circs = build_circs(
+            &annotation.transcripts,
+            &fasta.chr_tcga_map,
+            &args,
+            &mut rng,
+        )?;
+        if circs.is_empty() {
+            bail!("no circRNAs could be built; try lowering --read-len or --circ-count");
+        }
+        circs
+    };
+    // Single-sample isoform imbalance (user request, 2026-11-25): reuse the
+    // switching-profile machinery with switching_event=0 so every multi-isoform
+    // locus takes the non-switching branch, drawing its dominant weight from
+    // the caller-configured range instead of the built-in constants.
+    let major_range = if args.major_usage_max > 0.0 || args.major_usage_min > 0.0 {
+        if args.major_usage_min <= 0.0
+            || args.major_usage_max < args.major_usage_min
+            || args.major_usage_max > 1.0
+        {
+            bail!("--major-usage-min/--major-usage-max must satisfy 0 < min <= max <= 1");
+        }
+        Some((args.major_usage_min, args.major_usage_max))
+    } else {
+        None
+    };
     let usage_profiles = if args.out_prefixes.len() > 1 {
-        build_sample_usage_profiles(&circs, &args.out_prefixes, args.switching_event)
+        build_sample_usage_profiles(
+            &circs,
+            &args.out_prefixes,
+            args.switching_event,
+            &mut rng,
+            None,
+        )
+    } else if let Some(range) = major_range {
+        build_sample_usage_profiles(&circs, &args.out_prefixes, 0, &mut rng, Some(range))
     } else {
         Vec::new()
+    };
+    // Auto linear fill: convert the requested sequencing budget into a
+    // per-sample read pair target and solve the linear transcript coverage
+    // that fills the gap left by the planned circular reads. The solved
+    // coverage bypasses Gaussian noise because `--target-total-gbp` is a
+    // total-budget contract; sampling variance would silently break it.
+    let auto_linear_coverage = if args.total_size_gbp() > 0.0 {
+        let total_target_pairs =
+            ((args.total_size_gbp() * 1e9) / (2.0 * args.read_len as f64)).floor() as usize;
+        let circ_pairs: usize = circs.iter().map(|circ| circ.read_pair_count).sum();
+        if circ_pairs >= total_target_pairs {
+            bail!(
+                "planned {circ_pairs} circular read pairs already exceed the --total-size budget of {total_target_pairs} pairs; raise the budget or lower --bsj-fraction"
+            );
+        }
+        let linear_pairs_needed = total_target_pairs - circ_pairs;
+        // Sum the same transcript list that `linear_pair_target` consumes so
+        // the solved coverage reproduces the needed count after identical
+        // rounding.
+        let exon_bases: usize = annotation
+            .linear_transcripts
+            .iter()
+            .flat_map(|tx| tx.exons.iter())
+            .map(Exon::len)
+            .sum();
+        if exon_bases == 0 {
+            bail!("no linear exon bases remain for linear background reads");
+        }
+        let coverage =
+            linear_pairs_needed as f64 * (2.0 * args.read_len as f64) / exon_bases as f64;
+        eprintln!(
+            "Auto linear coverage {coverage:.4} to reach {:.1} Gbp: {} total pairs = {} circular + {} linear",
+            args.total_size_gbp(), total_target_pairs, circ_pairs, linear_pairs_needed
+        );
+        Some(coverage)
+    } else {
+        None
     };
 
     let mut sample_circs = Vec::with_capacity(args.out_prefixes.len());
@@ -1652,37 +2651,69 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
         let r2_tmp_path = prefixed_path(prefix, "_2.fq.tmp");
         let r1_gz_path = prefixed_path(prefix, "_1.fq.gz");
         let r2_gz_path = prefixed_path(prefix, "_2.fq.gz");
-        let mut r1_writer = BufWriter::new(File::create(&r1_tmp_path)?);
-        let mut r2_writer = BufWriter::new(File::create(&r2_tmp_path)?);
-        let mut read_truth = BufWriter::new(File::create(prefixed_path(prefix, ".reads.tsv"))?);
+        let mut r1_writer =
+            BufWriter::with_capacity(STREAM_WRITE_BUFFER_BYTES, File::create(&r1_tmp_path)?);
+        let mut r2_writer =
+            BufWriter::with_capacity(STREAM_WRITE_BUFFER_BYTES, File::create(&r2_tmp_path)?);
+        let mut read_truth = BufWriter::with_capacity(
+            STREAM_WRITE_BUFFER_BYTES,
+            File::create(prefixed_path(prefix, ".reads.tsv"))?,
+        );
         writeln!(
             read_truth,
             "read_id\tcirc_id\tchrom\tstart\tend\tstrand\tisoform_id\tis_circular\tis_bsj\tr1_segments\tr1_is_bsj\tr2_segments\tr2_is_bsj\ttype"
         )?;
 
         let mut next_read_index = 1usize;
+        // Deterministic output shuffling: a dedicated salted RNG reorders the
+        // emitted triplets without touching the content sampling stream, so
+        // BSJ reads are interleaved like a real library instead of clustering
+        // at the file head (side-thread finding on the 24G run).
+        let mut shuffle_rng = Lcg64::new(args.seed ^ SHUFFLE_RNG_SALT ^ (sample_idx as u64));
+        // Scale buckets to the planned output: ~25k pairs per bucket keeps
+        // finalize memory modest while the floor avoids an all-but-empty
+        // staging fan-out on tiny fixtures and the cap keeps fds bounded even
+        // when several simulator runs execute in parallel (cargo test).
+        let circ_pairs_planned: usize = circs.iter().map(|circ| circ.read_pair_count).sum();
+        let shuffle_buckets = (circ_pairs_planned / 25_000).clamp(8, SHUFFLE_BUCKETS);
+        let mut sink =
+            shuffle::PairShuffleSink::new(&prefixed_path(prefix, ".shuffle_tmp"), shuffle_buckets)?;
+        eprintln!("[simulator] streaming circular reads");
         write_circular_reads(
             &mut circs_for_sample,
             profile,
             &args,
             &mut rng,
-            &mut r1_writer,
-            &mut r2_writer,
-            &mut read_truth,
+            &mut shuffle_rng,
+            &mut sink,
             &mut next_read_index,
         )?;
-        let sampled_linear_coverage = sample_coverage(args.linear_coverage, args.scale, &mut rng);
+        eprintln!("[simulator] circular reads done; streaming linear background");
+        // Auto mode reuses one deterministic solved coverage for every sample
+        // so each sample lands on the same pair budget; manual mode keeps the
+        // original Gaussian-sampled per-sample variability.
+        let sampled_linear_coverage = match auto_linear_coverage {
+            Some(coverage) => coverage,
+            None => sample_coverage(args.linear_coverage, args.scale, &mut rng),
+        };
         write_linear_reads(
             &annotation.linear_transcripts,
             &fasta.chr_tcga_map,
             &args,
             sampled_linear_coverage,
             &mut rng,
+            &mut shuffle_rng,
+            &mut sink,
+            &mut next_read_index,
+        )?;
+        eprintln!("[simulator] read generation done; shuffling read order");
+        sink.finalize(
             &mut r1_writer,
             &mut r2_writer,
             &mut read_truth,
-            &mut next_read_index,
+            &mut shuffle_rng,
         )?;
+        eprintln!("[simulator] read generation done; compressing FASTQ");
         r1_writer.flush()?;
         r2_writer.flush()?;
         read_truth.flush()?;
@@ -1717,7 +2748,7 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
 
     let isoform_count: usize = circs.iter().map(|circ| circ.isoforms.len()).sum();
 
-    Ok(SimulationSummary {
+    let summary = SimulationSummary {
         sample_count: args.out_prefixes.len(),
         circ_count: circs.len(),
         isoform_count,
@@ -1726,7 +2757,27 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
         linear_read_pairs,
         bsj_reads,
         bsj_read_pairs,
-    })
+    };
+    // Post-run feedback for the `--bsj-fraction` contract: sampling variance
+    // is tiny at benchmark scale, so a large deviation means the planning
+    // approximation drifted (for example many multi-isoform loci whose real
+    // pairs favor shorter, higher-BSJ-probability isoforms) and the user
+    // should see it instead of silently trusting the fixture.
+    if let Some(fraction) = args.bsj_fraction {
+        if summary.total_read_pairs > 0 {
+            let achieved = summary.bsj_read_pairs as f64 / summary.total_read_pairs as f64;
+            let deviation = (achieved - fraction).abs() / fraction;
+            if deviation > 0.25 {
+                eprintln!(
+                    "[simulator] WARNING: achieved BSJ fraction {:.4} deviates {:.0}% from the --bsj-fraction target {:.4}",
+                    achieved,
+                    deviation * 100.0,
+                    fraction
+                );
+            }
+        }
+    }
+    Ok(summary)
 }
 
 #[cfg(test)]

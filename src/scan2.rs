@@ -89,6 +89,9 @@ pub struct Scan2 {
     pub fsj_map: HashMap<String, i32>,
     /// Memory limit per thread for Page Cache eviction.
     pub mem_limit: u64,
+    /// Process a whole BAM as one shard. Used by STAR-assisted mode because
+    /// STAR read-order BAMs exposed multi-shard EOF edge cases.
+    pub single_shard: bool,
     /// Read IDs already assigned in Scan1 (Java parity: skip in Scan2).
     pub scan1_ids: HashSet<String>,
     /// Java Scan2 bucket size (`seqLen`) used for directional candidate traversal.
@@ -579,7 +582,7 @@ impl NonBsjMsid {
 /// The offset is aligned manually because `madvise` requires page alignment on
 /// Linux. Without that alignment the call can fail silently from the pipeline's
 /// point of view and the full BAM/SAM page cache footprint keeps growing.
-fn advise_dontneed(mmap: &Mmap, offset: usize, len: usize) {
+pub(crate) fn advise_dontneed(mmap: &Mmap, offset: usize, len: usize) {
     if len == 0 {
         return;
     }
@@ -823,6 +826,7 @@ impl Scan2 {
             site_array2: HashMap::new(),
             fsj_map: HashMap::new(),
             mem_limit: 2 * 1024 * 1024 * 1024,
+            single_shard: false,
             scan1_ids: HashSet::new(),
             seq_len,
             rescued_reads: 0,
@@ -831,7 +835,7 @@ impl Scan2 {
     }
 
     /// Binary-search lower bound used by the sorted candidate buckets.
-    fn lower_bound(list: &[CandidateBreakpoint], key: i32) -> usize {
+    pub(crate) fn lower_bound(list: &[CandidateBreakpoint], key: i32) -> usize {
         let mut lo = 0usize;
         let mut hi = list.len();
         while lo < hi {
@@ -849,7 +853,11 @@ impl Scan2 {
     ///
     /// The index vectors are sorted once during `build_index`, so hot-path bucket
     /// scans can stay branch-light and avoid re-filtering the whole chromosome list.
-    fn bucket_range(list: &[CandidateBreakpoint], bucket: i32, bucket_size: i32) -> (usize, usize) {
+    pub(crate) fn bucket_range(
+        list: &[CandidateBreakpoint],
+        bucket: i32,
+        bucket_size: i32,
+    ) -> (usize, usize) {
         if bucket < 0 || bucket_size <= 0 {
             return (0, 0);
         }
@@ -863,6 +871,11 @@ impl Scan2 {
     /// Overrides the per-thread page-cache eviction threshold.
     pub fn set_mem_limit(&mut self, limit: u64) {
         self.mem_limit = limit;
+    }
+
+    /// Forces BAM Scan2 to use one whole-file shard.
+    pub fn set_single_shard(&mut self, single_shard: bool) {
+        self.single_shard = single_shard;
     }
 
     /// Drops Scan2-only indexing state once rescue is complete.
@@ -1221,7 +1234,7 @@ impl Scan2 {
     /// purpose. Those magic-looking values control which bucket edge is treated
     /// as inclusive for full-match, MS, SM, and SMS alignments, and normalizing
     /// them into a more abstract enum made earlier parity checks harder to audit.
-    fn collect_fsj_keys_in_range(
+    pub(crate) fn collect_fsj_keys_in_range(
         &self,
         chr: &str,
         start_tem: i32,
@@ -1757,7 +1770,11 @@ impl Scan2 {
         // SAFETY: the file descriptor remains open while the mapping is created;
         // the returned `Mmap` owns the mapping for the rest of this scope.
         let mmap = unsafe { Mmap::map(&file)? };
-        let num_threads = bam_shard_count(mmap.len(), rayon::current_num_threads());
+        let num_threads = if self.single_shard {
+            1
+        } else {
+            bam_shard_count(mmap.len(), rayon::current_num_threads())
+        };
         let shard_size = mmap.len() / num_threads;
         let mut reader = bam::io::Reader::new(file);
         let header = reader.read_header()?;
@@ -1937,6 +1954,77 @@ impl Scan2 {
             ));
         }
         rows
+    }
+
+    /// Writes segment evidence rows directly to `writer`, bypassing the
+    /// intermediate `Vec<String>` + `format!()` allocations. Eliminates 2
+    /// heap allocations per alignment row (clips/cs formatting + TSV line).
+    /// Returns (rows_written, bytes_written) for profiling counters.
+    fn write_segment_evidence_to(
+        writer: &mut impl Write,
+        read_id: &str,
+        stage: &str,
+        alignments: &[AlignmentRecord<'_>],
+        reference: &HashMap<String, String>,
+    ) -> Result<(u64, u64)> {
+        let mut rows = 0u64;
+        let mut bytes = 0u64;
+        for aln in alignments {
+            if aln.chrom.as_ref() == "*" || aln.cigar.as_ref() == "*" {
+                continue;
+            }
+            let mate = if aln.flag & 0x40 != 0 { "R1" } else { "R2" };
+            let clips = clip_sequence_payload(aln.cigar.as_ref(), aln.seq.as_ref());
+            let cs = alignment_short_cs(
+                aln.cigar.as_ref(),
+                aln.seq.as_ref(),
+                aln.chrom.as_ref(),
+                aln.pos,
+                reference,
+            );
+            let start_len = {
+                // BufWriter doesn't expose its buffer length, so we estimate
+                // from the formatted parts to avoid a flush. The estimate is
+                // only used for profiling byte counts.
+                let flag_str = aln.flag.to_string();
+                let seq_len_str = aln.seq.len().to_string();
+                let pos_str = aln.pos.to_string();
+                let mapq_str = aln.mapq.to_string();
+                read_id.len()
+                    + stage.len()
+                    + mate.len()
+                    + flag_str.len()
+                    + aln.chrom.len()
+                    + pos_str.len()
+                    + mapq_str.len()
+                    + aln.cigar.len()
+                    + seq_len_str.len()
+                    + clips.len()
+                    + cs.len()
+                    + xa_payload(aln.xa.as_ref()).len()
+                    + 11 // tabs
+                    + 1 // newline
+            };
+            write!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                read_id,
+                stage,
+                mate,
+                aln.flag,
+                aln.chrom,
+                aln.pos,
+                aln.mapq,
+                aln.cigar,
+                aln.seq.len(),
+                clips,
+                cs,
+                xa_payload(aln.xa.as_ref())
+            )?;
+            rows += 1;
+            bytes += start_len as u64;
+        }
+        Ok((rows, bytes))
     }
 
     /// Formats Scan2 read-level non-BSJ topology candidates.
@@ -2572,12 +2660,20 @@ impl Scan2 {
             None
         };
         let mut segments_writer = if let Some(path) = segments_out_path {
-            Some(BufWriter::with_capacity(256 * 1024, File::create(path)?))
+            // Large buffer reduces syscalls for the high-volume segment
+            // sidecar (34 GB on whole-genome data, ~78M rows).
+            Some(BufWriter::with_capacity(
+                4 * 1024 * 1024,
+                File::create(path)?,
+            ))
         } else {
             None
         };
         let mut non_bsj_segments_writer = if let Some(path) = non_bsj_segments_out_path {
-            Some(BufWriter::with_capacity(256 * 1024, File::create(path)?))
+            Some(BufWriter::with_capacity(
+                4 * 1024 * 1024,
+                File::create(path)?,
+            ))
         } else {
             None
         };
@@ -3246,15 +3342,21 @@ impl Scan2 {
                         if has_bsj {
                             let mut bsj_lines = res_batch.clone();
                             bsj_lines.extend(display_lines.iter().cloned());
-                            let mut rows = 0_u64;
-                            let mut bytes = 0_u64;
-                            for line in Self::segment_evidence_lines_with_local(
+                            let (mut rows, mut bytes) = Self::write_segment_evidence_to(
+                                &mut *segments_writer,
                                 &id_str,
                                 "scan2",
-                                "scan2_local",
                                 &alignments,
+                                chr_tcga_map,
+                            )?;
+                            let refs: Vec<&AlignmentRecord<'_>> = alignments.iter().collect();
+                            for line in local_clip_evidence_lines(
+                                &id_str,
+                                "scan2_local",
+                                &refs,
                                 &bsj_lines,
                                 chr_tcga_map,
+                                10,
                             ) {
                                 rows += 1;
                                 bytes += line.len() as u64 + 1;
@@ -3491,15 +3593,21 @@ impl Scan2 {
                 if has_bsj {
                     let mut bsj_lines = res_batch.clone();
                     bsj_lines.extend(display_lines.iter().cloned());
-                    let mut rows = 0_u64;
-                    let mut bytes = 0_u64;
-                    for line in Self::segment_evidence_lines_with_local(
+                    let (mut rows, mut bytes) = Self::write_segment_evidence_to(
+                        &mut *segments_writer,
                         &id_str,
                         "scan2",
-                        "scan2_local",
                         &alignments,
+                        chr_tcga_map,
+                    )?;
+                    let refs: Vec<&AlignmentRecord<'_>> = alignments.iter().collect();
+                    for line in local_clip_evidence_lines(
+                        &id_str,
+                        "scan2_local",
+                        &refs,
                         &bsj_lines,
                         chr_tcga_map,
+                        10,
                     ) {
                         rows += 1;
                         bytes += line.len() as u64 + 1;

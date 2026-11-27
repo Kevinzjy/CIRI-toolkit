@@ -6,11 +6,13 @@
 //! read scanning.
 
 use anyhow::{bail, Context, Result};
+use chrono::Local;
 use clap::Parser;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+use std::time::Instant;
 
 use crate::annotation::Annotation;
 use crate::ciri_as::{run_ciri_assemble, CohortAssembleConfig, CohortSampleInput};
@@ -44,23 +46,74 @@ struct Args {
 
 /// Parses arguments, loads reference resources, and runs multi-sample assembly.
 pub fn main() -> Result<()> {
+    let run_started = Instant::now();
     let args = Args::parse();
     let samples = read_sample_list(&args.sample_list)?;
+    log_stderr(
+        "Inputs",
+        &format!("{} samples from {}", samples.len(), args.sample_list),
+    );
+    // The 3+ GB human genome load is a multi-second fixed cost with no
+    // internal progress surface, so stage INFO lines bracket it instead of
+    // leaving a silent window at startup.
+    let fasta_started = Instant::now();
+    log_stderr("Reference FASTA", &format!("loading {}...", args.ref_fasta));
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
+    let total_bp: u64 = fasta
+        .chr_tcga_map
+        .values()
+        .map(|sequence| sequence.len() as u64)
+        .sum();
+    log_stderr(
+        "Reference FASTA",
+        &format!(
+            "loaded {} chr / {} bp in {:.1}s",
+            fasta.chr_tcga_map.len(),
+            total_bp,
+            fasta_started.elapsed().as_secs_f64()
+        ),
+    );
+    let gtf_started = Instant::now();
+    log_stderr("Annotation GTF", &format!("loading {}...", args.gtf));
     let mut annotation = Annotation::new();
     annotation.read_gtf(&args.gtf)?;
+    log_stderr(
+        "Annotation GTF",
+        &format!("loaded in {:.1}s", gtf_started.elapsed().as_secs_f64()),
+    );
     let summary = run_ciri_assemble(CohortAssembleConfig {
         samples,
         out_prefix: &args.out_prefix,
         reference: &fasta.chr_tcga_map,
         annotation: Some(&annotation),
     })?;
-    eprintln!(
-        "Assembled {} isoforms from {} circRNAs across {} samples ({} isoform switching events)",
-        summary.isoforms, summary.circ_rnas, summary.samples, summary.switching_circ_rnas
+    // ciri-assemble keeps its logs stderr-only (no `<prefix>.log` yet), but
+    // the line format must stay identical to the single-sample `log_info`
+    // protocol: timestamp + padded label + message.
+    log_stderr("Output files", &format!("{}.bsj.tsv, {}.ratio.tsv, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv, {}.bedpe, {}.switching.tsv",
+        args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix));
+    log_stderr(
+        "Isoform summary",
+        &format!(
+            "Assembled {} isoforms from {} circRNAs across {} samples ({} isoform switching events)",
+            summary.isoforms, summary.circ_rnas, summary.samples, summary.switching_circ_rnas
+        ),
+    );
+    log_stderr(
+        "Total runtime",
+        &format!("{:.1}s", run_started.elapsed().as_secs_f64()),
     );
     Ok(())
+}
+
+/// Writes one `timestamp [INFO] label : message` line to stderr.
+///
+/// Mirrors `cli::ciri::log_info` so both entry points share one user-visible
+/// log style; ciri-assemble stays without a `<prefix>.log` file for now.
+fn log_stderr(label: &str, msg: &str) {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
+    eprintln!("{} [INFO] {:<18}: {}", now, label, msg);
 }
 
 /// Reads a headerless two-column sample manifest.

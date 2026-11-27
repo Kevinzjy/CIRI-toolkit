@@ -9,6 +9,7 @@ pub mod annotation;
 pub mod circ_catalog;
 pub mod ciri_as;
 pub mod cli;
+pub mod em;
 pub mod fasta;
 pub mod index_compare;
 pub mod is_bsj_hg2;

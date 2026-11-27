@@ -8,7 +8,7 @@ use anyhow::{bail, Result};
 use chrono::Local;
 use clap::Parser;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -23,7 +23,9 @@ use crate::ciri_as::{
 };
 use crate::fasta::FastaReader;
 use crate::runtime::init_runtime;
-use crate::sam_bam::{check_bam_sorting, detect_format, InputFormat};
+use crate::sam_bam::{
+    check_bam_sorting, detect_format, read_header_references, HeaderReference, InputFormat,
+};
 use crate::scan1::Scan1;
 use crate::scan2::Scan2;
 use crate::summary::Summary;
@@ -255,6 +257,7 @@ fn write_and_log_segments_bam(
     segments_output: &str,
     out_prefix: &str,
     reference: &HashMap<String, String>,
+    input_path: &str,
     threads: usize,
 ) -> Result<()> {
     let bam_path = format!("{}.segments.bam", out_prefix);
@@ -263,6 +266,7 @@ fn write_and_log_segments_bam(
         &bam_path,
         out_prefix,
         reference,
+        input_path,
         threads,
     )?;
     log_info(log_writer, "Output segments BAM", &bam_path)?;
@@ -289,16 +293,11 @@ struct IgvSegmentsColumns {
     r2_segments: usize,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
-struct IgvChromSortKey {
-    group: u8,
-    rank: u32,
-    suffix: String,
-}
-
 #[derive(Debug, Clone)]
 struct IgvSegmentRow {
-    chrom_key: IgvChromSortKey,
+    /// Contig rank copied from `build_segments_chrom_order` right before
+    /// sorting; 0 is a placeholder while rows are still being collected.
+    chrom_order: usize,
     chrom: String,
     chrom_start: i32,
     chrom_end: i32,
@@ -316,15 +315,21 @@ struct IgvPartPayload {
 ///
 /// Each R1/R2 chain is split at explicit `<bsj>` markers so BSJ-crossing pieces
 /// render as separate IGV alignments. Within each piece, ordinary internal
-/// junctions remain CIGAR `N` gaps. Rows are coordinate-sorted before BAM
-/// conversion so IGV region loading can use the generated BAI index.
+/// junctions remain CIGAR `N` gaps. Rows are sorted by the input header's
+/// `@SQ` reference order before BAM conversion, so records and the synthetic
+/// header share one total order and the BAI index is valid for any species
+/// naming (the previous chromosome-name heuristic collided "23" with "X" on
+/// bos taurus and broke `samtools index`).
 fn write_segments_review_tracks_from_segments(
     segments_path: &str,
     bam_path: &str,
     out_prefix: &str,
     reference: &HashMap<String, String>,
+    input_path: &str,
     threads: usize,
 ) -> Result<()> {
+    // Header-only read: cheap even for whole-genome BAM inputs.
+    let header_references = read_header_references(input_path)?;
     let file = File::open(segments_path)?;
     let mut lines = BufReader::new(file).lines();
     let header = lines
@@ -379,13 +384,50 @@ fn write_segments_review_tracks_from_segments(
             )?;
         }
     }
+    let chrom_order = build_segments_chrom_order(&rows, &header_references);
+    for row in &mut rows {
+        row.chrom_order = chrom_order[&row.chrom];
+    }
     rows.sort_by(compare_igv_segment_rows);
     let reference_lengths: HashMap<String, usize> = reference
         .iter()
         .map(|(chrom, seq)| (chrom.clone(), seq.len()))
         .collect();
-    write_segments_bam_from_sorted_rows(&rows, bam_path, out_prefix, &reference_lengths, threads)?;
+    write_segments_bam_from_sorted_rows(
+        &rows,
+        bam_path,
+        out_prefix,
+        &reference_lengths,
+        &header_references,
+        threads,
+    )?;
     Ok(())
+}
+
+/// Builds the contig order for `.segments.bam` record sorting.
+///
+/// Header `@SQ` order is the canonical total order: it matches the alignment
+/// file the rows were derived from, is deterministic, and avoids
+/// chromosome-name heuristics. Contigs absent from this sample's header
+/// (possible when `--circ` injects a shared multi-sample catalog) keep a
+/// deterministic first-seen order after all header contigs, so record order
+/// and the synthetic `@SQ` header always agree — which BAI indexing requires.
+fn build_segments_chrom_order(
+    rows: &[IgvSegmentRow],
+    header_references: &[HeaderReference],
+) -> HashMap<String, usize> {
+    let mut order: HashMap<String, usize> = header_references
+        .iter()
+        .enumerate()
+        .map(|(idx, reference)| (reference.name.clone(), idx))
+        .collect();
+    for row in rows {
+        // Insert-only: header contigs keep their header rank, unknown contigs
+        // get ranked by first appearance in row order.
+        let next = order.len();
+        order.entry(row.chrom.clone()).or_insert(next);
+    }
+    order
 }
 
 /// Resolves the public `<prefix>.segments` columns needed by IGV export.
@@ -531,7 +573,10 @@ fn push_segments_alignment_part(
         read_id, type_name, circ_id, mate_label, part
     );
     rows.push(IgvSegmentRow {
-        chrom_key: igv_chrom_sort_key(chrom),
+        // Placeholder rank; `write_segments_review_tracks_from_segments`
+        // overwrites it from the input header order before sorting. Doing this
+        // once after collection keeps the chain-walking code header-agnostic.
+        chrom_order: 0,
         chrom: chrom.to_string(),
         chrom_start,
         chrom_end,
@@ -554,48 +599,15 @@ fn push_segments_alignment_part(
     Ok(true)
 }
 
-/// Returns a human-genome-friendly chromosome key for coordinate sorting.
+/// Orders synthetic alignment rows by the input header's `@SQ` reference
+/// order, then coordinate, with the query name as tie-breaker.
 ///
-/// IGV accepts generic BED files, but review sessions here usually use hg38.
-/// Putting `chr1..chr22, chrX, chrY, chrM/MT` before alternate contigs makes
-/// the sidecar easier to scan while still keeping non-standard contigs sorted.
-fn igv_chrom_sort_key(chrom: &str) -> IgvChromSortKey {
-    let core = chrom.strip_prefix("chr").unwrap_or(chrom);
-    if let Ok(rank) = core.parse::<u32>() {
-        return IgvChromSortKey {
-            group: 0,
-            rank,
-            suffix: String::new(),
-        };
-    }
-    match core {
-        "X" => IgvChromSortKey {
-            group: 0,
-            rank: 23,
-            suffix: String::new(),
-        },
-        "Y" => IgvChromSortKey {
-            group: 0,
-            rank: 24,
-            suffix: String::new(),
-        },
-        "M" | "MT" => IgvChromSortKey {
-            group: 0,
-            rank: 25,
-            suffix: String::new(),
-        },
-        _ => IgvChromSortKey {
-            group: 1,
-            rank: 0,
-            suffix: chrom.to_string(),
-        },
-    }
-}
-
-/// Orders synthetic alignment rows by coordinate, with the query name as tie-breaker.
+/// The reference rank must be unique per contig: BAI indexing requires records
+/// to be non-decreasing in (reference id, position), so any ordering that lets
+/// two contigs interleave by coordinate breaks `samtools index`.
 fn compare_igv_segment_rows(left: &IgvSegmentRow, right: &IgvSegmentRow) -> Ordering {
-    left.chrom_key
-        .cmp(&right.chrom_key)
+    left.chrom_order
+        .cmp(&right.chrom_order)
         .then_with(|| left.chrom_start.cmp(&right.chrom_start))
         .then_with(|| left.chrom_end.cmp(&right.chrom_end))
         .then_with(|| left.name.cmp(&right.name))
@@ -1056,18 +1068,30 @@ fn igv_segment_mapq(type_name: &str) -> u8 {
 /// native BAI writer and `.segments.bam/.bai` is part of the normal review
 /// output contract. The SAM temp is deleted after successful conversion so the
 /// indexed BAM is the durable high-performance IGV artifact.
+///
+/// A failed conversion must not leave a half-written `.segments.bam` or the
+/// `.segments.sam.tmp` source behind: only a complete `.bam` + `.bai` pair is
+/// a valid review output, and leftover multi-GB temp files would confuse users
+/// debugging a failed run.
 fn write_segments_bam_from_sorted_rows(
     rows: &[IgvSegmentRow],
     bam_path: &str,
     out_prefix: &str,
     reference_lengths: &HashMap<String, usize>,
+    header_references: &[HeaderReference],
     threads: usize,
 ) -> Result<()> {
     let samtools = require_samtools()?;
     let sam_path = format!("{}.segments.sam.tmp", out_prefix);
-    write_segments_sam_from_sorted_rows(rows, &sam_path, reference_lengths)?;
+    write_segments_sam_from_sorted_rows(rows, &sam_path, reference_lengths, header_references)?;
     let view_threads = threads.max(1).to_string();
-    let status = Command::new(&samtools)
+    // Closure captures the temp/output paths by reference so both the spawn
+    // error and the non-zero exit paths share one cleanup implementation.
+    let remove_failed_outputs = || {
+        let _ = fs::remove_file(&sam_path);
+        let _ = fs::remove_file(bam_path);
+    };
+    let status = match Command::new(&samtools)
         .arg("view")
         .arg("-@")
         .arg(&view_threads)
@@ -1075,17 +1099,33 @@ fn write_segments_bam_from_sorted_rows(
         .arg("-o")
         .arg(bam_path)
         .arg(&sam_path)
-        .status()?;
+        .status()
+    {
+        Ok(status) => status,
+        Err(error) => {
+            remove_failed_outputs();
+            return Err(error.into());
+        }
+    };
     if !status.success() {
+        remove_failed_outputs();
         bail!("samtools view failed while creating {}", bam_path);
     }
-    let status = Command::new(&samtools)
+    let status = match Command::new(&samtools)
         .arg("index")
         .arg("-@")
         .arg(&view_threads)
         .arg(bam_path)
-        .status()?;
+        .status()
+    {
+        Ok(status) => status,
+        Err(error) => {
+            remove_failed_outputs();
+            return Err(error.into());
+        }
+    };
     if !status.success() {
+        remove_failed_outputs();
         bail!("samtools index failed while creating {}.bai", bam_path);
     }
     let _ = fs::remove_file(&sam_path);
@@ -1097,10 +1137,11 @@ fn write_segments_sam_from_sorted_rows(
     rows: &[IgvSegmentRow],
     sam_path: &str,
     reference_lengths: &HashMap<String, usize>,
+    header_references: &[HeaderReference],
 ) -> Result<()> {
     let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(sam_path)?);
     writeln!(writer, "@HD\tVN:1.6\tSO:coordinate")?;
-    for (chrom, len) in igv_bam_reference_lengths(rows, reference_lengths) {
+    for (chrom, len) in segments_bam_reference_list(rows, reference_lengths, header_references) {
         writeln!(writer, "@SQ\tSN:{}\tLN:{}", chrom, len)?;
     }
     writeln!(
@@ -1129,28 +1170,62 @@ fn write_segments_sam_from_sorted_rows(
     Ok(())
 }
 
-/// Returns reference lengths for all contigs touched by the synthetic rows.
-fn igv_bam_reference_lengths(
+/// Builds the synthetic BAM `@SQ` dictionary from the input header order.
+///
+/// The header order is the same total order the record sort uses, which BAI
+/// indexing requires. Header lengths stay authoritative; FASTA lengths and
+/// observed segment spans only raise `LN` when larger, so a stale header never
+/// clips a synthetic alignment. Contigs touched by rows but absent from this
+/// sample's header (possible when `--circ` injects a shared multi-sample
+/// catalog) are appended in first-seen row order, matching
+/// `build_segments_chrom_order`.
+fn segments_bam_reference_list(
     rows: &[IgvSegmentRow],
     reference_lengths: &HashMap<String, usize>,
+    header_references: &[HeaderReference],
 ) -> Vec<(String, usize)> {
-    let mut lengths: HashMap<String, usize> = HashMap::new();
+    let mut observed: HashMap<&str, usize> = HashMap::new();
     for row in rows {
         let observed_len = usize::try_from(row.chrom_end.max(1)).unwrap_or(1);
+        observed
+            .entry(row.chrom.as_str())
+            .and_modify(|current| *current = (*current).max(observed_len))
+            .or_insert(observed_len);
+    }
+    let mut references = Vec::with_capacity(header_references.len() + observed.len());
+    // `emitted` doubles as the header-contig membership set and the fallback
+    // dedup set, so a contig can never be listed twice in the dictionary.
+    let mut emitted: HashSet<&str> = header_references.iter().map(|r| r.name.as_str()).collect();
+    for header_reference in header_references {
+        let len = header_reference
+            .length
+            .max(
+                reference_lengths
+                    .get(header_reference.name.as_str())
+                    .copied()
+                    .unwrap_or(0),
+            )
+            .max(
+                observed
+                    .get(header_reference.name.as_str())
+                    .copied()
+                    .unwrap_or(0),
+            );
+        references.push((header_reference.name.clone(), len));
+    }
+    for row in rows {
+        if emitted.contains(row.chrom.as_str()) {
+            continue;
+        }
+        emitted.insert(row.chrom.as_str());
         let len = reference_lengths
             .get(row.chrom.as_str())
             .copied()
-            .unwrap_or(observed_len)
-            .max(observed_len);
-        lengths
-            .entry(row.chrom.clone())
-            .and_modify(|current| *current = (*current).max(len))
-            .or_insert(len);
+            .unwrap_or(0)
+            .max(observed.get(row.chrom.as_str()).copied().unwrap_or(0));
+        references.push((row.chrom.clone(), len));
     }
-    let mut entries: Vec<_> = lengths.into_iter().collect();
-    entries
-        .sort_by(|(left, _), (right, _)| igv_chrom_sort_key(left).cmp(&igv_chrom_sort_key(right)));
-    entries
+    references
 }
 
 /// Finds the `samtools` executable used for BAM/BAI review-track generation.
@@ -1350,18 +1425,38 @@ pub fn main() -> Result<()> {
                 &args.out_prefix,
                 &fasta.chr_tcga_map,
                 args.gtf.as_ref().map(|_| &annotation),
+                None,
             )?;
             log_info(
                 &mut log_writer,
-                "Isoforms output",
+                "Output isoform files",
                 &format!(
-                    "{}.isoforms.gtf, {}.isoforms.fa",
-                    args.out_prefix, args.out_prefix
+                    "{}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv",
+                    args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
                 ),
             )?;
+            {
+                let mut msg = format!(
+                    "quantified {} loci ({} multi-isoform) -> {}.isoforms.usage.tsv",
+                    isoform_summary.em_loci_quantified,
+                    isoform_summary.em_multi_iso_loci,
+                    args.out_prefix
+                );
+                // NA-skip anomaly check (2026-11-26 contract): a single-sample
+                // locus always carries this sample's own Summary BSJ, so a
+                // nonzero NA count means segments evidence went missing for a
+                // confirmed locus and must be investigated, not consumed.
+                if isoform_summary.em_na_loci > 0 {
+                    msg.push_str(&format!(
+                        "; {} loci had no BSJ observations (NA anomaly, check segments evidence)",
+                        isoform_summary.em_na_loci
+                    ));
+                }
+                log_info(&mut log_writer, "EM usage", &msg)?;
+            }
             log_info(
                 &mut log_writer,
-                "Isoforms summary",
+                "Isoform summary",
                 &format_isoform_summary(isoform_summary),
             )?;
             log_info(
@@ -1613,6 +1708,7 @@ pub fn main() -> Result<()> {
         &segments_output,
         &args.out_prefix,
         &fasta.chr_tcga_map,
+        input_path,
         args.threads,
     )?;
     log_info(
@@ -1673,15 +1769,30 @@ pub fn main() -> Result<()> {
         &args.out_prefix,
         &fasta.chr_tcga_map,
         args.gtf.as_ref().map(|_| &annotation),
+        None,
     )?;
     log_info(
         &mut log_writer,
         "Output isoform files",
         &format!(
-            "{}.isoforms.gtf, {}.isoforms.fa",
-            args.out_prefix, args.out_prefix
+            "{}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv",
+            args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
         ),
     )?;
+    {
+        let mut msg = format!(
+            "quantified {} loci ({} multi-isoform) -> {}.isoforms.usage.tsv",
+            isoform_summary.em_loci_quantified, isoform_summary.em_multi_iso_loci, args.out_prefix
+        );
+        // Same NA-skip anomaly note as the --continue path above.
+        if isoform_summary.em_na_loci > 0 {
+            msg.push_str(&format!(
+                "; {} loci had no BSJ observations (NA anomaly, check segments evidence)",
+                isoform_summary.em_na_loci
+            ));
+        }
+        log_info(&mut log_writer, "EM usage", &msg)?;
+    }
     log_info(
         &mut log_writer,
         "Isoform summary",
@@ -1733,6 +1844,127 @@ fn cleanup_pipeline_temp_files(stems: &[&str], extra_paths: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Builds a minimal row for sort/order tests; `sam_line` is irrelevant to
+    /// ordering and the BAM writer skips `None` lines.
+    fn igv_test_row(
+        chrom_order: usize,
+        chrom: &str,
+        chrom_start: i32,
+        chrom_end: i32,
+        name: &str,
+    ) -> IgvSegmentRow {
+        IgvSegmentRow {
+            chrom_order,
+            chrom: chrom.to_string(),
+            chrom_start,
+            chrom_end,
+            name: name.to_string(),
+            sam_line: None,
+        }
+    }
+
+    #[test]
+    fn segments_chrom_order_follows_input_header_and_first_seen_fallback() {
+        // Bovine-like header where the old human-friendly key collided
+        // ("23" == "X", "25" == "MT"); header ranks must stay unique.
+        let header_references = vec![
+            HeaderReference {
+                name: "1".to_string(),
+                length: 100,
+            },
+            HeaderReference {
+                name: "23".to_string(),
+                length: 200,
+            },
+            HeaderReference {
+                name: "24".to_string(),
+                length: 300,
+            },
+            HeaderReference {
+                name: "25".to_string(),
+                length: 400,
+            },
+            HeaderReference {
+                name: "X".to_string(),
+                length: 500,
+            },
+            HeaderReference {
+                name: "MT".to_string(),
+                length: 600,
+            },
+        ];
+        let rows = vec![
+            igv_test_row(0, "X", 1, 10, "a"),
+            igv_test_row(0, "23", 1, 10, "b"),
+            igv_test_row(0, "GL000009.2", 1, 10, "c"),
+            igv_test_row(0, "MT", 1, 10, "d"),
+            igv_test_row(0, "GL000009.2", 11, 20, "e"),
+        ];
+
+        let order = build_segments_chrom_order(&rows, &header_references);
+
+        assert_eq!(order["1"], 0);
+        assert_eq!(order["23"], 1);
+        assert_eq!(order["24"], 2);
+        assert_eq!(order["25"], 3);
+        assert_eq!(order["X"], 4);
+        assert_eq!(order["MT"], 5);
+        // Contigs missing from this sample's header (two-pass shared catalog)
+        // get a deterministic first-seen rank after all header contigs.
+        assert_eq!(order["GL000009.2"], 6);
+    }
+
+    #[test]
+    fn segments_row_sort_never_interleaves_colliding_chromosome_names() {
+        // Regression: with name-based ranks, "23" and "X" compared equal and
+        // rows interleaved by coordinate, so samtools index failed with
+        // "Chromosome blocks not continuous" on bos taurus.
+        let chr23 = igv_test_row(1, "23", 2_609_553, 2_673_157, "r23");
+        let chr_x = igv_test_row(4, "X", 100, 200, "rx");
+        assert_eq!(compare_igv_segment_rows(&chr23, &chr_x), Ordering::Less);
+        assert_eq!(compare_igv_segment_rows(&chr_x, &chr23), Ordering::Greater);
+
+        // Equal reference ranks only happen for the same contig; the
+        // coordinate tie-break then decides deterministically.
+        let same_contig_later = igv_test_row(1, "23", 5_000_000, 5_000_100, "r23b");
+        assert_eq!(
+            compare_igv_segment_rows(&chr23, &same_contig_later),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn segments_bam_reference_list_keeps_header_order_and_never_lowers_ln() {
+        let header_references = vec![
+            HeaderReference {
+                name: "23".to_string(),
+                length: 58_719_075,
+            },
+            HeaderReference {
+                name: "X".to_string(),
+                length: 500,
+            },
+        ];
+        let mut reference_lengths = HashMap::new();
+        reference_lengths.insert("X".to_string(), 1_000usize);
+        let rows = vec![
+            igv_test_row(0, "23", 100, 200, "a"), // observed below header LN
+            igv_test_row(1, "X", 100, 2_000, "b"), // observed above FASTA LN
+            igv_test_row(2, "GL000009.2", 100, 300, "c"), // fallback contig
+        ];
+
+        let references = segments_bam_reference_list(&rows, &reference_lengths, &header_references);
+
+        assert_eq!(
+            references,
+            vec![
+                ("23".to_string(), 58_719_075),
+                ("X".to_string(), 2_000),
+                ("GL000009.2".to_string(), 300),
+            ]
+        );
+    }
 
     #[test]
     fn igv_part_payloads_reconstruct_sequence_and_split_bsj_cs() {

@@ -37,7 +37,7 @@ path = "src/bin/ciri-assemble.rs"
 
 [dependencies]
 # Bioinformatic file parsing
-noodles = { version = "0.85", features = ["sam", "bam", "gtf", "fasta"] }
+noodles = { version = "0.85", features = ["sam", "bam", "gtf", "fasta", "bgzf"] }
 needletail = "0.5"
 
 # CLI and Utilities

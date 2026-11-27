@@ -20,6 +20,9 @@ pub struct GeneSpan {
     pub gene_id: String,
     pub start: i32,
     pub end: i32,
+    /// Gene (transcript-consistent) strand, needed by downstream locus-level
+    /// circRNA classification (sense vs antisense host relationship).
+    pub strand: char,
 }
 
 /// Parsed GTF-derived lookup tables used during BSJ validation and final labeling.
@@ -62,6 +65,17 @@ pub struct Annotation {
     /// Groups genes by chromosome with their outer exon span for Summary's
     /// exon/intron/intergenic fallback labeling.
     pub chr_gene_map: HashMap<String, Vec<GeneSpan>>,
+    /// Maps gene ID to its GENCODE `gene_name` symbol (e.g. "DDX11L1").
+    ///
+    /// Used by the isoform stage's gene-level circRNA GTF row; annotations
+    /// without `gene_name` attributes store nothing here and consumers fall
+    /// back to "NA".
+    pub gene_name_map: HashMap<String, String>,
+    /// Maps gene ID to its GENCODE `gene_type` biotype (e.g. "protein_coding").
+    ///
+    /// Same consumer as `gene_name_map`: the circRNA GTF row reports the host
+    /// gene biotype alongside the circ-specific classification.
+    pub gene_type_map: HashMap<String, String>,
 }
 
 impl Annotation {
@@ -77,20 +91,24 @@ impl Annotation {
             transcript_splice_map: HashSet::new(),
             transcript_splice_index: HashMap::new(),
             chr_gene_map: HashMap::new(),
+            gene_name_map: HashMap::new(),
+            gene_type_map: HashMap::new(),
         }
     }
 
     /// Reads a GTF file and populates the exon-boundary lookup tables.
     ///
     /// Only `exon` features are retained because the rest of the pipeline only
-    /// needs exon boundary membership and gene IDs for parity with CIRI3.
+    /// needs exon boundary membership and gene IDs for parity with CIRI3. The
+    /// same rows also feed the gene-level symbol/biotype maps consumed by the
+    /// isoform stage's gene-level circRNA GTF row (2026-11-25).
     ///
     /// # Arguments
     /// * `annotation_file` - Path to the input GTF file.
     pub fn read_gtf(&mut self, annotation_file: &str) -> Result<()> {
         let file = File::open(annotation_file)?;
         let reader = BufReader::new(file);
-        let mut gene_bounds: HashMap<(String, String), (i32, i32)> = HashMap::new();
+        let mut gene_bounds: HashMap<(String, String), (i32, i32, char)> = HashMap::new();
         let mut transcript_exons: HashMap<(String, String, String), Vec<(i32, i32, String)>> =
             HashMap::new();
         for line_res in reader.lines() {
@@ -118,6 +136,24 @@ impl Annotation {
                 .and_then(|s| s.split('"').nth(1))
                 .unwrap_or("NA")
                 .to_string();
+            // GENCODE exon rows carry gene_name/gene_type on every feature, so
+            // the gene-level symbol/biotype maps can be filled from the same
+            // exon scan without parsing the sparse `gene` feature rows.
+            for attr_key in ["gene_name", "gene_type"] {
+                if let Some(value) = attributes
+                    .split(';')
+                    .find(|s| s.trim().starts_with(attr_key))
+                    .and_then(|s| s.split('"').nth(1))
+                {
+                    let map = if attr_key == "gene_name" {
+                        &mut self.gene_name_map
+                    } else {
+                        &mut self.gene_type_map
+                    };
+                    map.entry(gene_id.clone())
+                        .or_insert_with(|| value.to_string());
+                }
+            }
             let transcript_id = attributes
                 .split(';')
                 .find(|s| s.trim().starts_with("transcript_id"))
@@ -150,14 +186,16 @@ impl Annotation {
                     .or_default()
                     .push((start, end, strand.to_string()));
             }
-            let gene_key = (chr.to_string(), gene_id_key);
+            let gene_key = (chr.to_string(), gene_id_key.clone());
+            let gene_strand = strand.chars().next().unwrap_or('?');
             gene_bounds
                 .entry(gene_key)
                 .and_modify(|bounds| {
                     bounds.0 = bounds.0.min(start);
                     bounds.1 = bounds.1.max(end);
+                    bounds.2 = gene_strand;
                 })
-                .or_insert((start, end));
+                .or_insert((start, end, gene_strand));
         }
         self.transcript_splice_map.clear();
         self.transcript_splice_index.clear();
@@ -196,11 +234,12 @@ impl Annotation {
             chains.dedup();
         }
         self.chr_gene_map.clear();
-        for ((chr, gene_id), (start, end)) in gene_bounds {
+        for ((chr, gene_id), (start, end, strand)) in gene_bounds {
             self.chr_gene_map.entry(chr).or_default().push(GeneSpan {
                 gene_id,
                 start,
                 end,
+                strand,
             });
         }
         for spans in self.chr_gene_map.values_mut() {
