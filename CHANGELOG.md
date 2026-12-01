@@ -7,6 +7,16 @@ The format is based on Keep a Changelog, adapted to the current release flow of
 
 ## [Unreleased]
 
+### Changed
+- All progress bars now compute their ETA from the whole-run average
+  (`elapsed/pos × remaining`, shared `{avg_eta}` key in the new
+  `src/progress.rs`) instead of indicatif's built-in 15-second-window EMA
+  rate (2026-12-02 user decision). The EMA estimator decays toward ~0
+  during tail stalls (straggler bin/locus with no increments for minutes),
+  which rendered nonsense multi-year ETAs; the whole-run average freezes
+  at a sane value instead. Progress bar template text and rendering are
+  unchanged; display only, no output files affected.
+
 ## [0.3.2] - 2026-12-01
 
 ### Fixed

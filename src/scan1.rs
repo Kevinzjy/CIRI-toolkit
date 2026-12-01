@@ -422,8 +422,8 @@ impl Scan1 {
         let file_size = std::fs::metadata(sam_file)?.len();
         let pb = ProgressBar::new(file_size);
         pb.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}")?
+            crate::progress::progress_style(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({avg_eta}) {msg}")?
                 .progress_chars("#>-"),
         );
         pb.set_message("");
@@ -471,8 +471,8 @@ impl Scan1 {
         let file_size = std::fs::metadata(sam_file)?.len();
         let pb = ProgressBar::new(file_size);
         pb.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}")?
+            crate::progress::progress_style(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({avg_eta}) {msg}")?
                 .progress_chars("#>-"),
         );
         pb.set_message("");
@@ -1009,8 +1009,8 @@ impl Scan1 {
 
         let pb = ProgressBar::new(file_size);
         pb.set_style(
-            ProgressStyle::default_bar()
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}")?
+            crate::progress::progress_style(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({avg_eta}) {msg}")?
                 .progress_chars("#>-"),
         );
         pb.set_message("");

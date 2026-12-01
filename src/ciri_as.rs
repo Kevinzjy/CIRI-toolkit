@@ -3047,11 +3047,10 @@ fn cohort_count_progress_bar(
 ) -> ProgressBar {
     let pb = ProgressBar::new(total as u64);
     let template = format!(
-        "{{spinner:.green}} [{{elapsed_precise}}] [{{bar:40.cyan/blue}}] {{pos}}/{{len}} {unit} {{percent:>3}}% ({{eta}})"
+        "{{spinner:.green}} [{{elapsed_precise}}] [{{bar:40.cyan/blue}}] {{pos}}/{{len}} {unit} {{percent:>3}}% ({{avg_eta}})"
     );
     pb.set_style(
-        ProgressStyle::default_bar()
-            .template(&template)
+        crate::progress::progress_style(&template)
             .expect("valid progress bar template")
             .progress_chars("#>-"),
     );
@@ -3095,8 +3094,9 @@ fn retained_segment_progress_bar(
     }
     let pb = ProgressBar::new(total_bytes);
     pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}")?
+        crate::progress::progress_style(
+            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({avg_eta}) {msg}",
+        )?
             .progress_chars("#>-"),
     );
     pb.set_message(message);
@@ -3746,10 +3746,9 @@ fn spill_grouped_non_bsj_segment_evidence_shards(
     })?;
     let pb = ProgressBar::new(total_bytes);
     pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}",
-            )?
+        crate::progress::progress_style(
+            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({avg_eta}) {msg}",
+        )?
             .progress_chars("#>-"),
     );
     pb.set_message("");
@@ -5344,8 +5343,9 @@ fn segment_scan_progress_bar(path: &str) -> Result<ProgressBar> {
     let file_size = std::fs::metadata(path)?.len();
     let pb = ProgressBar::new(file_size);
     pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}")?
+        crate::progress::progress_style(
+            "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({avg_eta}) {msg}",
+        )?
             .progress_chars("#>-"),
     );
     pb.set_message("");

@@ -21,6 +21,7 @@ pub mod index_compare;
 pub mod is_bsj_hg2;
 pub mod matrix_zarr;
 pub mod misd;
+pub mod progress;
 pub mod runtime;
 pub mod sam_bam;
 pub mod scan1;

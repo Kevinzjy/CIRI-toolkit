@@ -115,10 +115,11 @@ impl PairShuffleSink {
         }
         let pb = ProgressBar::new(self.n_buckets as u64);
         pb.set_style(
-            ProgressStyle::default_bar()
+            crate::progress::progress_style(
                 // Exactly the ciri Scan1/Scan2 count-bar template
-                // (pos/len + percent + eta + msg after the bar).
-                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} buckets {percent:>3}% ({eta}) {msg}")?
+                // (pos/len + percent + avg eta + msg after the bar); the
+                // shared helper registers the {avg_eta} key.
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} buckets {percent:>3}% ({avg_eta}) {msg}")?
                 .progress_chars("#>-"),
         );
         // The bar unit is one shuffle bucket: finalize reads each bucket
