@@ -47,6 +47,10 @@ struct Args {
     /// Number of parallel worker threads (0 = auto).
     #[arg(short = 't', long = "threads", default_value_t = 0)]
     threads: usize,
+
+    /// Write bsj/ratio/usage matrices as a chunked CSR Zarr instead of TSV files
+    #[arg(long)]
+    zarr: bool,
 }
 
 /// Parses arguments, loads reference resources, and runs multi-sample assembly.
@@ -83,7 +87,7 @@ pub fn main() -> Result<()> {
     // fixed cost with no internal progress surface, so stage INFO lines
     // bracket it instead of leaving a silent window at startup.
     // let fasta_started = Instant::now();
-    log_stderr("Loaging genome", "Building genome index...");
+    log_stderr("Loading genome", "Building genome index...");
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
     // let total_bp: u64 = fasta
@@ -110,12 +114,28 @@ pub fn main() -> Result<()> {
         out_prefix: &args.out_prefix,
         reference: &fasta.chr_tcga_map,
         annotation: Some(&annotation),
+        zarr_output: args.zarr,
     })?;
     // ciri-assemble keeps its logs stderr-only (no `<prefix>.log` yet), but
     // the line format must stay identical to the single-sample `log_info`
     // protocol: timestamp + padded label + message.
-    log_stderr("Isoform output", &format!("{}.bsj.tsv, {}.ratio.tsv, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv, {}.bedpe, {}.switching.tsv",
-        args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix));
+    // --zarr swaps the three matrix TSVs for the single CSR store; the rest
+    // of the output list is unchanged (user contract, 2026-12-01).
+    let matrix_outputs = if args.zarr {
+        format!("{}.matrix.zarr", args.out_prefix)
+    } else {
+        format!(
+            "{}.bsj.tsv, {}.ratio.tsv, {}.isoforms.usage.tsv",
+            args.out_prefix, args.out_prefix, args.out_prefix
+        )
+    };
+    log_stderr(
+        "Isoform output",
+        &format!(
+            "{}, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.bedpe, {}.switching.tsv",
+            matrix_outputs, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
+        ),
+    );
     log_stderr(
         "Isoform summary",
         &format!(

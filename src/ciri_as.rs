@@ -13,6 +13,7 @@
 //! decisions. Multi-sample major isoform switching can later reuse the same
 //! structure fields without changing the core BSJ contract.
 
+use crate::matrix_zarr::{MatrixZarrStore, ZarrElem};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Local;
 use indicatif::{ProgressBar, ProgressStyle};
@@ -545,6 +546,7 @@ fn spill_bucket_cohort_evidence(
     samples: &[CohortSampleInput],
     sample_idx_base: usize,
     spill_path: &str,
+    spill_pb: &ProgressBar,
 ) -> Result<()> {
     use std::io::{Seek, Write};
     let n_bins = layout.bin_circs.len();
@@ -677,6 +679,13 @@ fn spill_bucket_cohort_evidence(
             block_offset,
             bin_offsets,
         });
+        // Per-sample progress: the caller's bucket-granularity inc kept the
+        // bar frozen for the entire bucket (~182 samples, ~hours at 5000-
+        // sample scale) while the spill tmp files grew steadily - the exact
+        // "no output but tmp grows" report of 2026-12-01. Incrementing here
+        // (after the sample's parse + section write completes) makes the bar
+        // and its ETA track the real work.
+        spill_pb.inc(1);
     }
     // Footer: block table with per-(sample, bin) section offsets, then the
     // footer's own absolute offset as the last 8 bytes.
@@ -780,27 +789,48 @@ fn run_cohort_bin(
             }
         }
     }
-    let mut outputs = Vec::with_capacity(layout.bin_circs[bin].len());
-    for &circ_index in &layout.bin_circs[bin] {
-        let evidence = evidence_by_circ.remove(&circ_index).unwrap_or_else(|| {
-            // A circ without any spill entry still reaches the EM loop so the
-            // zero-evidence NA path matches the pre-bin behavior exactly.
-            CohortBinEvidence::new(n_samples)
-        });
-        outputs.push((
-            circ_index,
-            assemble_cohort_locus(
+    // Per-locus EM assembly runs in parallel within the bin (2026-12-01
+    // straggler fix): the outer scheduler parallelizes bins, but a single
+    // heavy bin (dense loci measured in thousands of samples) used to run
+    // its entire locus loop on one thread while every other core idled at
+    // the phase tail (5086-sample report: bar stuck at ~100% with a single
+    // active process and a nonsense ETA). assemble_cohort_locus is a pure
+    // function over shared read-only state and its result is slot-keyed by
+    // cohort circ index, so parallel execution cannot change any output
+    // byte; em_pb increments are atomic. Nested rayon is safe here - the
+    // inner tasks feed the same work-stealing pool, so they only get
+    // threads when the outer bin tasks run dry, which is exactly the
+    // straggler case. Extra residency is bounded by threads x one locus
+    // working set.
+    let bin_circs = &layout.bin_circs[bin];
+    let locus_evidence: Vec<CohortBinEvidence> = bin_circs
+        .iter()
+        .map(|&circ_index| {
+            evidence_by_circ.remove(&circ_index).unwrap_or_else(|| {
+                // A circ without any spill entry still reaches the EM
+                // loop so the zero-evidence NA path matches the pre-bin
+                // behavior exactly.
+                CohortBinEvidence::new(n_samples)
+            })
+        })
+        .collect();
+    let outputs: Vec<(usize, CohortLocusOutput)> = bin_circs
+        .par_iter()
+        .zip(locus_evidence.par_iter())
+        .map(|(&circ_index, evidence)| {
+            let output = assemble_cohort_locus(
                 circ_index,
                 &circ_records[circ_index],
-                &evidence,
+                evidence,
                 &bin_support,
                 cohort_sample_id,
                 annotation,
                 em_params,
-            ),
-        ));
-        em_pb.inc(1);
-    }
+            );
+            em_pb.inc(1);
+            (circ_index, output)
+        })
+        .collect();
     Ok(outputs)
 }
 
@@ -1388,6 +1418,13 @@ pub struct CohortAssembleConfig<'a> {
     /// Optional annotation used by the same major-isoform projection logic as
     /// single-sample reconstruction.
     pub annotation: Option<&'a Annotation>,
+    /// Writes the cohort quantification matrices as one chunked CSR Zarr
+    /// store (`<prefix>.matrix.zarr`, user decision 2026-12-01) instead of
+    /// the dense `<prefix>.bsj.tsv` / `.ratio.tsv` / `.isoforms.usage.tsv`
+    /// triplet. The TSV writers stay the default: their row order is the
+    /// parity reference for zarr validation, and small cohorts keep
+    /// human-readable output. See docs/07 for the store contract.
+    pub zarr_output: bool,
 }
 
 /// User-facing summary returned by cohort assembly.
@@ -2321,9 +2358,9 @@ fn assemble_cohort_locus(
         })
         .collect();
     let placeholder_ids: Vec<String> = (0..n).map(|idx| idx.to_string()).collect();
-    let mut per_sample_usage: Vec<Option<Vec<f64>>> = Vec::with_capacity(evidence.patterns.len());
+    let mut per_sample_usage: Vec<(u32, Vec<f64>)> = Vec::new();
     let mut total_expected = vec![0.0f64; n];
-    for observations in &evidence.patterns {
+    for (sample_idx, observations) in evidence.patterns.iter().enumerate() {
         // The bin evidence view keys patterns by cohort circ index (see
         // run_cohort_bin), so the EM loop indexes directly without a
         // per-sample id remap. Empty slices mark NA samples.
@@ -2334,7 +2371,11 @@ fn assemble_cohort_locus(
         // result, and the skipping also removes hundreds of millions of
         // no-op EM calls on whole-genome cohorts.
         if observations.is_empty() {
-            per_sample_usage.push(None);
+            // Measured-only entries: samples without BSJ observations are
+            // absent rather than occupying a dense None slot. The NA
+            // semantic lives in the writers, which fill absent samples when
+            // merging pairs against the sample order (2026-12-01 memory
+            // fix; EM results and output bytes unchanged).
             continue;
         }
         let em_observations: Vec<crate::em::EmObservation> = observations
@@ -2353,7 +2394,7 @@ fn assemble_cohort_locus(
             200,
             1e-9,
         );
-        per_sample_usage.push(Some(result.usage));
+        per_sample_usage.push((sample_idx as u32, result.usage));
         for (total, expected) in total_expected.iter_mut().zip(&result.expected_reads) {
             *total += expected;
         }
@@ -2373,7 +2414,7 @@ fn assemble_cohort_locus(
             // decided by measured samples only.
             per_sample_usage
                 .iter()
-                .filter_map(|usage| usage.as_ref())
+                .map(|(_, usage)| usage)
                 .any(|usage| em_usage_prints_nonzero(usage[i]))
         })
         .collect();
@@ -2412,12 +2453,13 @@ fn assemble_cohort_locus(
     // Alignment must follow `order` (rank positions), not `kept`
     // (enumeration order): `kept_isoform_ids` row r is the rank-r
     // candidate, so row r must carry that candidate's usage.
-    let kept_usage: Vec<Option<Vec<f64>>> = per_sample_usage
+    let kept_usage: Vec<(u32, Vec<f64>)> = per_sample_usage
         .iter()
-        .map(|usage| {
-            usage
-                .as_ref()
-                .map(|values| order.iter().map(|&i| values[i]).collect::<Vec<f64>>())
+        .map(|(sample_idx, values)| {
+            (
+                *sample_idx,
+                order.iter().map(|&i| values[i]).collect::<Vec<f64>>(),
+            )
         })
         .collect();
 
@@ -2425,19 +2467,17 @@ fn assemble_cohort_locus(
     // guard), valid only when the sample carries enough BSJ observations.
     let mut majors = vec![String::new(); evidence.totals.len()];
     let mut valid_samples = 0usize;
-    for (sample_idx, &raw_reads) in evidence.totals.iter().enumerate() {
+    for (pair_sample_idx, usage) in kept_usage.iter() {
+        let sample_idx = *pair_sample_idx as usize;
         // Raw read count, not deduped pattern count: the switching gate
         // threshold is defined on BSJ reads, so the spill keeps the
         // pre-dedup totals alongside the deduped EM observations.
+        let raw_reads = evidence.totals[sample_idx];
         if (raw_reads as f64) < COHORT_SWITCHING_MIN_BSJ_READS {
             continue;
         }
-        // NA samples never reach here: the observation-count guard above
-        // already skipped samples without BSJ observations, so `None` in a
-        // valid sample slot would be an internal inconsistency.
-        let Some(usage) = kept_usage[sample_idx].as_ref() else {
-            continue;
-        };
+        // Measured rows are kept-aligned full candidate vectors, so every
+        // pair covers all candidates (no NA case here anymore).
         let mut best: Option<usize> = None;
         let mut tied = false;
         for (i, &value) in usage.iter().enumerate() {
@@ -2506,31 +2546,37 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
         .map(|sample| sample.sample_id.clone())
         .collect();
 
-    cohort_log_info("Matrix output", "Writing bsj matrix...");
     let circ_infos = cohort_circ_infos_from_records(&cohort_circ_records);
-    // let matrix_started = Instant::now();
-    write_cohort_bsj_matrix(
-        &format!("{}.bsj.tsv", config.out_prefix),
-        &sample_ids,
-        &circ_infos,
-        &sample_assemblies,
-    )?;
-    // cohort_log_info(
-    //     "Matrix output",
-    //     &format!(
-    //         "bsj/ratio {} loci x {} samples in {:.1}s",
-    //         circ_infos.len(),
-    //         sample_ids.len(),
-    //         matrix_started.elapsed().as_secs_f64()
-    //     ),
-    // );
-    cohort_log_info("Matrix output", "Writing ratio matrix...");
-    write_cohort_ratio_matrix(
-        &format!("{}.ratio.tsv", config.out_prefix),
-        &sample_ids,
-        &circ_infos,
-        &sample_assemblies,
-    )?;
+    // --zarr replaces the dense matrix TSVs with one chunked CSR store, so
+    // the bsj/ratio TSV writers only run on the default path. The zarr write
+    // itself happens after phase 3 (single store-creation site) because the
+    // usage CSR and the circRNA/isoform tables need the quantified entries.
+    if !config.zarr_output {
+        cohort_log_info("Matrix output", "Writing bsj matrix...");
+        // let matrix_started = Instant::now();
+        write_cohort_bsj_matrix(
+            &format!("{}.bsj.tsv", config.out_prefix),
+            &sample_ids,
+            &circ_infos,
+            &sample_assemblies,
+        )?;
+        // cohort_log_info(
+        //     "Matrix output",
+        //     &format!(
+        //         "bsj/ratio {} loci x {} samples in {:.1}s",
+        //         circ_infos.len(),
+        //         sample_ids.len(),
+        //         matrix_started.elapsed().as_secs_f64()
+        //     ),
+        // );
+        cohort_log_info("Matrix output", "Writing ratio matrix...");
+        write_cohort_ratio_matrix(
+            &format!("{}.ratio.tsv", config.out_prefix),
+            &sample_ids,
+            &circ_infos,
+            &sample_assemblies,
+        )?;
+    }
 
     // EM-integrated cohort quantification (docs/07 section 12.7/12.8), now
     // on the binned evidence pipeline (batch 2, user-selected design): phase
@@ -2581,16 +2627,15 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             if start >= end {
                 return Ok(());
             }
-            let result = spill_bucket_cohort_evidence(
+            spill_bucket_cohort_evidence(
                 &cohort_circ_records,
                 &circ_lookup,
                 &layout,
                 &config.samples[start..end],
                 start,
                 &spill_paths[bucket],
-            );
-            spill_pb.inc((end - start) as u64);
-            result
+                &spill_pb,
+            )
         })
         .collect();
     for result in spill_results {
@@ -2619,7 +2664,9 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     let bin_outputs: Vec<Vec<(usize, CohortLocusOutput)>> = (0..n_bins)
         .into_par_iter()
         .map(|bin| {
-            run_cohort_bin(
+            let bin_started = Instant::now();
+            let bin_loci = layout.bin_circs[bin].len();
+            let result = run_cohort_bin(
                 bin,
                 &cohort_circ_records,
                 &layout,
@@ -2629,7 +2676,25 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
                 config.annotation,
                 &em_params,
                 &em_pb,
-            )
+            );
+            // Per-bin timing (2026-12-01 straggler diagnosis): with
+            // bin-granularity parallelism the phase tail runs the heaviest
+            // bin on a single thread; this line identifies which bin
+            // dominated and how long the tail actually took. Bins below the
+            // threshold are the common case and stay silent.
+            let bin_elapsed = bin_started.elapsed();
+            if bin_elapsed >= Duration::from_secs(10) {
+                cohort_log_info(
+                    "Building isoforms",
+                    &format!(
+                        "bin {} ({} loci) completed in {:.1}s",
+                        bin,
+                        bin_loci,
+                        bin_elapsed.as_secs_f64()
+                    ),
+                );
+            }
+            result
         })
         .collect::<Result<Vec<_>>>()?;
     em_pb.set_style(
@@ -2688,33 +2753,64 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     );
 
     // Same numeric-aware chromosome order as the single-sample path so
-    // single/cohort isoform files stay line-diffable.
-    cohort_isoforms.sort_by(|a, b| {
+    // single/cohort isoform files stay line-diffable. The records arrive in
+    // cohort circ order and the circ catalog is chromosome-sorted
+    // (cohort_circ_records_from_union), so this sort is a defensive no-op in
+    // practice: verify in one O(n) pass and only pay the full O(n log n)
+    // sort - whose comparator re-parses the chromosome key on every
+    // comparison - when the invariant actually breaks.
+    let records_sorted = cohort_isoforms.is_sorted_by(|a, b| {
+        // is_sorted_by takes a bool comparator: a pair is fine unless the
+        // left element sorts strictly after the right one.
         cohort_chrom_sort_key(&a.chr)
             .cmp(&cohort_chrom_sort_key(&b.chr))
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.circ_id.cmp(&b.circ_id))
             .then_with(|| a.isoform_rank.cmp(&b.isoform_rank))
+            .is_le()
     });
+    if !records_sorted {
+        cohort_log_info(
+            "Isoform output",
+            "Sorting isoform records (chromosome-order invariant broken)...",
+        );
+        cohort_isoforms.sort_by(|a, b| {
+            cohort_chrom_sort_key(&a.chr)
+                .cmp(&cohort_chrom_sort_key(&b.chr))
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| a.end.cmp(&b.end))
+                .then_with(|| a.circ_id.cmp(&b.circ_id))
+                .then_with(|| a.isoform_rank.cmp(&b.isoform_rank))
+        });
+    }
     // Locus-level Summary junction reads (user-facing `bsj_reads` on the
     // circRNA summary row): summed across samples, distinct from the
-    // per-isoform EM expected reads stored on each record.
-    let mut locus_bsj_reads: HashMap<String, i64> = HashMap::new();
-    for (circ_index, circ) in cohort_circ_records.iter().enumerate() {
-        let total: i64 = sample_assemblies
-            .iter()
-            .filter_map(|sample| sample.circ_value(circ_index))
-            .map(|(bsj_reads, _ratio)| bsj_reads as i64)
-            .sum();
-        locus_bsj_reads.insert(circ.id.clone(), total);
+    // per-isoform EM expected reads stored on each record. One sequential
+    // scan per sample replaces the old per-locus x per-sample binary search
+    // (641M searches at 883 samples, the dominant silent-window cost right
+    // after EM quantification); cohort circ indices are dense by
+    // construction, so a flat vector carries the totals.
+    cohort_log_info("Isoform output", "Summarizing locus BSJ reads...");
+    let mut locus_bsj_totals = vec![0i64; cohort_circ_records.len()];
+    for sample in sample_assemblies.iter() {
+        for value in &sample.circ_values {
+            locus_bsj_totals[value.cohort_index as usize] += value.bsj_reads as i64;
+        }
     }
+    let mut locus_bsj_reads: HashMap<String, i64> =
+        HashMap::with_capacity(cohort_circ_records.len());
+    for (circ, total) in cohort_circ_records.iter().zip(locus_bsj_totals.iter()) {
+        locus_bsj_reads.insert(circ.id.clone(), *total);
+    }
+    cohort_log_info("Isoform output", "Writing isoforms.gtf...");
     write_major_isoform_gtf(
         &format!("{}.isoforms.gtf", config.out_prefix),
         &cohort_isoforms,
         &locus_bsj_reads,
         config.annotation,
     )?;
+    cohort_log_info("Isoform output", "Writing bedpe...");
     // BSJ-only review track: one BSJ anchor arc per locus (user request,
     // 2026-11-24; narrowed to BSJ-only on 2026-11-29).
     let bedpe_rows =
@@ -2725,21 +2821,42 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     // of expression.
     // Records are already filtered to expressed candidates, so
     // mature = structural confidence AND expression.
+    cohort_log_info("Isoform output", "Writing isoforms.all.fa...");
     let _all_summary = write_all_isoform_fasta(
         &format!("{}.isoforms.all.fa", config.out_prefix),
         &cohort_isoforms,
         config.reference,
     )?;
+    cohort_log_info("Isoform output", "Writing isoforms.mature.fa...");
     let mature_summary = write_cohort_isoforms_mature_fa(
         &format!("{}.isoforms.mature.fa", config.out_prefix),
         &cohort_isoforms,
         config.reference,
     )?;
-    write_cohort_usage_matrix(
-        &format!("{}.isoforms.usage.tsv", config.out_prefix),
-        &sample_ids,
-        &usage_entries,
-    )?;
+    if config.zarr_output {
+        // Matrix store replaces bsj.tsv/ratio.tsv/usage.tsv (user decision,
+        // 2026-12-01). Written after phase 3 so the usage CSR, the locus
+        // bsj-read sums and the isoform records are all available; the
+        // switching report still stays a plain TSV (few rows, derived view).
+        write_cohort_matrix_zarr(
+            config.out_prefix,
+            &sample_ids,
+            &cohort_circ_records,
+            &sample_assemblies,
+            &usage_entries,
+            &cohort_isoforms,
+            &locus_bsj_reads,
+            config.annotation,
+        )?;
+    } else {
+        cohort_log_info("Isoform output", "Writing isoforms.usage.tsv...");
+        write_cohort_usage_matrix(
+            &format!("{}.isoforms.usage.tsv", config.out_prefix),
+            &sample_ids,
+            &usage_entries,
+        )?;
+    }
+    cohort_log_info("Isoform output", "Writing switching.tsv...");
     write_cohort_switching_report(
         &format!("{}.switching.tsv", config.out_prefix),
         &sample_ids,
@@ -15516,13 +15633,18 @@ fn write_cohort_isoforms_mature_fa(
 struct CohortUsageEntry {
     circ_id: String,
     isoform_ids: Vec<String>,
-    /// Per-sample usage aligned to `isoform_ids` (rank order). `None` means
-    /// the sample carried no BSJ observations at this locus: the usage matrix
-    /// prints `NA` (not measured), distinct from EM zero usage `0.0000`
-    /// (measured but not expressed). This replaces the old behavior where
-    /// unsupported samples leaked the EM uniform prior into the matrix
-    /// (user decision, 2026-11-26).
-    per_sample_usage: Vec<Option<Vec<f64>>>,
+    /// Measured samples only, ascending by sample index: `(sample index,
+    /// per-candidate usage row)` with rows aligned to `isoform_ids` (rank
+    /// order). Samples without BSJ observations are simply ABSENT - that is
+    /// the `NA` (not measured) semantic of the usage matrix, distinct from
+    /// EM zero usage `0.0000` (measured but not expressed, user decision
+    /// 2026-11-26). Storing absent samples as dense `None` slots made this
+    /// struct O(loci x samples) resident (~16GB at 883 samples, ~200GB
+    /// projected at 5000 - the phase-3 core dump of 2026-12-01); the
+    /// measured-only form is O(measured pairs) (~2GB at 883). Output bytes
+    /// are unchanged: every writer merges the pairs against the sample
+    /// order and fills `NA` for absent samples.
+    per_sample_usage: Vec<(u32, Vec<f64>)>,
 }
 
 /// Derived switching call: per-sample EM major isoform (empty when the sample
@@ -15550,19 +15672,637 @@ fn write_cohort_usage_matrix(
         write!(writer, "\t{sample_id}")?;
     }
     writeln!(writer)?;
+    // Formatting is the TSV path's dominant serial cost at cohort scale
+    // (630M formatted cells at 883 samples, 12.5B at 5000): entry chunks
+    // format on rayon in ordered windows and the window text is appended
+    // serially, so output bytes are unchanged while resident formatting
+    // memory stays capped (the dense-None writers collected every chunk up
+    // front, which does not scale to wide cohorts).
+    const USAGE_ENTRIES_PER_CHUNK: usize = 256;
+    const USAGE_CHUNKS_PER_WINDOW: usize = 64;
+    let total_rows: usize = entries.iter().map(|entry| entry.isoform_ids.len()).sum();
+    let pb = cohort_count_progress_bar(total_rows, "isoforms", "usage matrix");
+    let entry_chunks: Vec<(usize, usize)> = (0..entries.len())
+        .step_by(USAGE_ENTRIES_PER_CHUNK)
+        .map(|start| (start, (start + USAGE_ENTRIES_PER_CHUNK).min(entries.len())))
+        .collect();
+    for window_start in (0..entry_chunks.len()).step_by(USAGE_CHUNKS_PER_WINDOW) {
+        let window_end = (window_start + USAGE_CHUNKS_PER_WINDOW).min(entry_chunks.len());
+        let formatted: Vec<String> = entry_chunks[window_start..window_end]
+            .par_iter()
+            .map(|(start, end)| format_usage_rows(&entries[*start..*end], sample_ids.len()))
+            .collect();
+        for (chunk_idx, chunk) in formatted.into_iter().enumerate() {
+            writer.write_all(chunk.as_bytes())?;
+            let (start, end) = entry_chunks[window_start + chunk_idx];
+            pb.inc(
+                entries[start..end]
+                    .iter()
+                    .map(|e| e.isoform_ids.len())
+                    .sum::<usize>() as u64,
+            );
+        }
+    }
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
+    writer.flush()?;
+    Ok(())
+}
+
+/// Formats the usage rows of one entry chunk: merge-walks the
+/// measured-only pairs against the sample order and fills NA for absent
+/// samples - identical text to the serial loop this was extracted from, so
+/// chunks can format on rayon without changing the output.
+fn format_usage_rows(entries: &[CohortUsageEntry], sample_count: usize) -> String {
+    let mut buf = String::new();
     for entry in entries {
         for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
-            write!(writer, "{isoform_id}")?;
-            for usage in &entry.per_sample_usage {
-                match usage.as_ref().and_then(|row| row.get(candidate_idx)) {
-                    Some(value) => write!(writer, "\t{value:.4}")?,
-                    None => write!(writer, "\tNA")?,
+            buf.push_str(isoform_id);
+            let mut measured = entry.per_sample_usage.iter();
+            let mut next = measured.next();
+            for sample_idx in 0..sample_count {
+                match next {
+                    Some((pair_idx, row)) if (*pair_idx as usize) == sample_idx => {
+                        // Kept-aligned rows always cover every candidate.
+                        let _ = write!(buf, "\t{:.4}", row[candidate_idx]);
+                        next = measured.next();
+                    }
+                    _ => buf.push_str("\tNA"),
                 }
             }
-            writeln!(writer)?;
+            buf.push('\n');
+        }
+    }
+    buf
+}
+
+/// Row-block width for the bsj/ratio CSR extraction. One block's nonzeros
+/// live in a reorder buffer at a time, so writer memory stays bounded by one
+/// genomic slice instead of the whole cohort matrix (batch-2 working-set
+/// philosophy). 64k rows also keeps each CSR data chunk in the tens-of-MB
+/// range at real cohort densities.
+const COHORT_CSR_ROW_BLOCK: usize = 65_536;
+
+/// One contiguous per-locus group of cohort isoform records.
+struct CohortIsoformGroup<'a> {
+    circ_id: &'a str,
+    start: usize,
+    len: usize,
+    /// Minimum maturity tier within the locus (drives the level 1/2/3
+    /// summary, same inputs as the GTF circRNA row).
+    best_tier: u8,
+    /// Locus-level multi-gene gene-id column for the isoforms.tsv table
+    /// (2026-12-01 semantics): comma-joined overlapping same-strand genes in
+    /// genomic order; falls back to the first record's `.out` gene_id when
+    /// no annotation is available. Shared by every isoform row of the locus.
+    /// (isoforms.tsv has no gene_name/gene_type columns, so only the id list
+    /// is carried here.)
+    source_gene_id: String,
+}
+
+/// Sorted group index over the chromosome-sorted cohort isoform records.
+///
+/// The cohort records arrive chromosome-sorted with contiguous per-locus
+/// groups (the same contiguity the GTF group formatter relies on), so a
+/// linear group walk plus binary search over ids replaces a hash map without
+/// adding hundreds of MB at whole-cohort scale (725k loci / 5M+ isoforms at
+/// 5000 samples). Lookup cost is O(log groups) per matrix row, negligible
+/// next to the row formatting itself.
+struct CohortIsoformGroups<'a> {
+    records: &'a [MajorIsoformRecord],
+    groups: Vec<CohortIsoformGroup<'a>>,
+    /// circ-id-sorted lookup index over `groups` (group slot, 16 B/locus).
+    /// The records themselves are chromosome-sorted with numeric-aware chr
+    /// order (chr2 sorts before chr10), which is NOT circ_id lexicographic
+    /// order - binary searching the group vec directly silently misses loci
+    /// on multi-digit chromosomes (caught by the two_sample fixture), so the
+    /// id index is sorted separately.
+    id_index: Vec<(&'a str, u32)>,
+}
+
+impl<'a> CohortIsoformGroups<'a> {
+    fn build(records: &'a [MajorIsoformRecord], annotation: Option<&'a Annotation>) -> Self {
+        let mut groups = Vec::new();
+        let mut idx = 0usize;
+        while idx < records.len() {
+            let circ_id = records[idx].circ_id.as_str();
+            let group_len = records[idx..]
+                .iter()
+                .take_while(|record| record.circ_id == circ_id)
+                .count();
+            let group_end = idx + group_len;
+            let best_tier = records[idx..group_end]
+                .iter()
+                .map(|record| record.maturity_tier)
+                .min()
+                .unwrap_or(8);
+            // Same annotation scan as the GTF formatter: the multi-gene
+            // gene-info columns are locus-level, so every isoform row of the
+            // locus joins with the same gene columns.
+            let scan = scan_circ_annotation(
+                annotation,
+                &records[idx].chr,
+                records[idx].start,
+                records[idx].end,
+                records[idx].strand,
+            );
+            // isoforms.tsv only carries the gene-id list, so the name/type
+            // joins are not needed here.
+            let source_gene_id = if annotation.is_some() && !scan.genes.is_empty() {
+                scan.genes
+                    .iter()
+                    .map(|(id, _, _)| *id)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                records[idx].source_gene_id.clone()
+            };
+            groups.push(CohortIsoformGroup {
+                circ_id,
+                start: idx,
+                len: group_len,
+                best_tier,
+                source_gene_id,
+            });
+            idx = group_end;
+        }
+        let mut id_index: Vec<(&str, u32)> = groups
+            .iter()
+            .enumerate()
+            .map(|(slot, group)| (group.circ_id, slot as u32))
+            .collect();
+        id_index.sort_unstable_by_key(|(id, _)| *id);
+        Self {
+            records,
+            groups,
+            id_index,
+        }
+    }
+
+    fn find(&self, circ_id: &str) -> Option<&CohortIsoformGroup<'a>> {
+        let slot = self
+            .id_index
+            .binary_search_by(|(id, _)| (*id).cmp(circ_id))
+            .ok()
+            .map(|idx| self.id_index[idx].1 as usize)?;
+        self.groups.get(slot)
+    }
+
+    /// Locus confidence tier 1/2/3 - identical formula to the GTF circRNA
+    /// row writer so the table and the GTF never disagree on `level`.
+    fn level(group: &CohortIsoformGroup) -> u8 {
+        if group.best_tier <= 2 {
+            1
+        } else if group.best_tier <= 4 {
+            2
+        } else {
+            3
+        }
+    }
+}
+
+/// Writes the full `<prefix>.matrix.zarr` store that replaces the dense
+/// bsj/ratio/usage TSV triplet (user contract, 2026-12-01).
+///
+/// Store layout: `bsj/`, `ratio/`, `isoform_usage/` CSR groups plus three
+/// flat tables (`circRNA.tsv` = circRNA feature mirror, `isoforms.tsv` =
+/// transcript feature mirror, `samples.tsv` = column space). Row order is the
+/// retired TSV row order: circRNA table and bsj/ratio rows follow the cohort
+/// circ catalog, isoform rows follow the usage-entry order. The store is
+/// recreated wholesale so rerun semantics match the `File::create` overwrite
+/// behavior of the TSV writers.
+fn write_cohort_matrix_zarr(
+    out_prefix: &str,
+    sample_ids: &[String],
+    circ_records: &[CircRecord],
+    samples: &[MajorSampleAssembly],
+    usage_entries: &[CohortUsageEntry],
+    isoform_records: &[MajorIsoformRecord],
+    locus_bsj_reads: &HashMap<String, i64>,
+    annotation: Option<&Annotation>,
+) -> Result<()> {
+    cohort_log_info("Matrix output", "Writing matrix.zarr store...");
+    let store_path = format!("{}.matrix.zarr", out_prefix);
+    if std::path::Path::new(&store_path).exists() {
+        // A stale store from an earlier run must not leak old groups into the
+        // fresh output (zarr groups are just directories; overwrite-in-place
+        // would mix old and new chunk files).
+        std::fs::remove_dir_all(&store_path)?;
+    }
+    let store = MatrixZarrStore::create(std::path::Path::new(&store_path))?;
+    cohort_log_info("Matrix output", "Writing samples.tsv table...");
+    write_cohort_samples_table(&store_path, sample_ids)?;
+    let isoform_groups = CohortIsoformGroups::build(isoform_records, annotation);
+    cohort_log_info("Matrix output", "Writing bsj matrix...");
+    write_cohort_locus_csr(&store, "bsj", circ_records.len(), samples, |value| {
+        value.bsj_reads as i32
+    })?;
+    cohort_log_info("Matrix output", "Writing junction ratio matrix...");
+    write_cohort_locus_csr(&store, "ratio", circ_records.len(), samples, |value| {
+        value.junction_ratio as f32
+    })?;
+    cohort_log_info("Matrix output", "Writing isoform usage matrix...");
+    write_cohort_usage_csr(&store, usage_entries)?;
+    cohort_log_info("Matrix output", "Writing circRNA locus table...");
+    write_cohort_circrna_table(
+        &format!("{store_path}/circRNA.tsv"),
+        circ_records,
+        &isoform_groups,
+        locus_bsj_reads,
+        annotation,
+    )?;
+    cohort_log_info("Matrix output", "Writing circRNA isoform table...");
+    write_cohort_isoform_table(
+        &format!("{store_path}/isoforms.tsv"),
+        usage_entries,
+        &isoform_groups,
+    )?;
+    Ok(())
+}
+
+/// Writes `samples.tsv`, the column-space table shared by all three matrices.
+/// Row k = CSR column k = `sample_list.tsv` order, same as the retired TSV
+/// headers.
+fn write_cohort_samples_table(store_path: &str, sample_ids: &[String]) -> Result<()> {
+    let mut writer = BufWriter::new(File::create(format!("{store_path}/samples.tsv"))?);
+    writeln!(writer, "sample_id")?;
+    for sample_id in sample_ids {
+        writeln!(writer, "{sample_id}")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+/// Streams one locus-by-sample CSR matrix (`bsj` counts or `ratio` values)
+/// into the zarr store.
+///
+/// Samples hold their matrix values columnar and sorted by cohort circ index
+/// (batch 1), so a per-block merge join replaces the TSV writers' per-cell
+/// binary search: cost drops from O(rows x samples x log nnz) to
+/// O(nnz + blocks x samples), which is what makes the 5000-sample store
+/// viable at all. Entries arrive grouped per block but sample-major inside a
+/// block - not CSR row-major - so each block runs count pass -> indptr push
+/// -> fill pass over a bounded reorder buffer. Ascending sample order during
+/// the fill keeps column indices sorted within every row (scipy CSR
+/// convention), and the two merge-join passes share cached per-sample ranges
+/// so the block costs two sequential scans instead of two binary-search
+/// sweeps.
+fn write_cohort_locus_csr<T, F>(
+    store: &MatrixZarrStore,
+    name: &str,
+    n_loci: usize,
+    samples: &[MajorSampleAssembly],
+    extract: F,
+) -> Result<()>
+where
+    T: ZarrElem,
+    F: Fn(&SampleCircValue) -> T,
+{
+    let mut writer = store.csr_matrix::<T>(name)?;
+    // The progress-bar message field is &'static str (indicatif template
+    // constraint), so a static placeholder stands in for the group name;
+    // the matrix identity is already carried by the log line above.
+    let pb = cohort_count_progress_bar(n_loci, "loci", "CSR");
+    let mut nnz: u64 = 0;
+    for block_start in (0..n_loci).step_by(COHORT_CSR_ROW_BLOCK) {
+        let block_end = (block_start + COHORT_CSR_ROW_BLOCK).min(n_loci);
+        let block_rows = block_end - block_start;
+        // Cached per-sample ranges: two binary searches per (sample, block),
+        // reused by both passes.
+        let ranges: Vec<(usize, usize)> = samples
+            .iter()
+            .map(|sample| {
+                let lo = sample
+                    .circ_values
+                    .partition_point(|value| (value.cohort_index as usize) < block_start);
+                let hi = sample
+                    .circ_values
+                    .partition_point(|value| (value.cohort_index as usize) < block_end);
+                (lo, hi)
+            })
+            .collect();
+        // Count pass: per-row nonzero counts inside the block.
+        let mut counts = vec![0u32; block_rows];
+        for (sample, (lo, hi)) in samples.iter().zip(&ranges) {
+            for value in &sample.circ_values[*lo..*hi] {
+                counts[(value.cohort_index as usize) - block_start] += 1;
+            }
+        }
+        // indptr pass: global running offsets. indptr is an independent 1-D
+        // zarr array, so pushing it before the fill pass is fine - only its
+        // element order must be row order, which the block iteration already
+        // provides.
+        let mut prefix = vec![0u64; block_rows + 1];
+        for (idx, count) in counts.iter().enumerate() {
+            prefix[idx + 1] = prefix[idx] + *count as u64;
+        }
+        for offset in &prefix[1..] {
+            writer.push_indptr(nnz + *offset)?;
+        }
+        // Fill pass: place entries at their row-major positions, then append
+        // the block buffer to the streaming arrays (mid-append chunk flushes
+        // are fine - data/indices are 1-D arrays chunked by entry count).
+        let block_nnz = *prefix.last().expect("prefix always has row 0") as usize;
+        let mut buf_val: Vec<T> = vec![T::zero(); block_nnz];
+        let mut buf_col: Vec<u32> = vec![0; block_nnz];
+        let mut cursor: Vec<usize> = prefix[..block_rows]
+            .iter()
+            .map(|off| *off as usize)
+            .collect();
+        for (col, sample) in samples.iter().enumerate() {
+            let (lo, hi) = ranges[col];
+            for value in &sample.circ_values[lo..hi] {
+                let row = (value.cohort_index as usize) - block_start;
+                let pos = cursor[row];
+                buf_val[pos] = extract(value);
+                buf_col[pos] = col as u32;
+                cursor[row] += 1;
+            }
+        }
+        for pos in 0..block_nnz {
+            writer.push_entry(buf_col[pos], buf_val[pos])?;
+        }
+        nnz += block_nnz as u64;
+        pb.inc(block_rows as u64);
+    }
+    writer.finish()?;
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} loci {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
+    Ok(())
+}
+
+/// Streams the isoform-by-sample EM usage matrix as CSR rows in usage-entry
+/// order (identical to the retired `.isoforms.usage.tsv` row order).
+///
+/// Semantics survive losslessly (user contract, 2026-11-26 + zarr decision
+/// 2026-12-01): a stored entry - including an explicit 0.0 - means the sample
+/// had BSJ observations at the locus (measured); an absent cell means NA
+/// (not measured). Rows stream directly in arrival order, so no reorder
+/// buffer is needed here.
+fn write_cohort_usage_csr(
+    store: &MatrixZarrStore,
+    usage_entries: &[CohortUsageEntry],
+) -> Result<()> {
+    let total_rows: usize = usage_entries
+        .iter()
+        .map(|entry| entry.isoform_ids.len())
+        .sum();
+    let pb = cohort_count_progress_bar(total_rows, "isoforms", "usage");
+    let mut writer = store.csr_matrix::<f32>("isoform_usage")?;
+    for entry in usage_entries {
+        for candidate_idx in 0..entry.isoform_ids.len() {
+            for (col, row) in &entry.per_sample_usage {
+                // The pair's sample index is the CSR column; kept-aligned
+                // rows always cover every candidate, so columns are emitted
+                // ascending exactly as with the dense-None form.
+                writer.push_entry(*col, row[candidate_idx] as f32)?;
+            }
+            writer.push_indptr(writer.nnz())?;
+        }
+    }
+    writer.finish()?;
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
+    Ok(())
+}
+
+/// Writes `circRNA.tsv` (12 columns): a full flattening of the `isoforms.gtf`
+/// circRNA feature plus its coordinate columns. Row order = cohort circ
+/// catalog order = `bsj/` and `ratio/` CSR rows.
+///
+/// Fields mirror the GTF writer exactly (same annotation lookups, same
+/// circ_type classifier, same level formula from the best maturity tier), so
+/// the table and the GTF circRNA rows can be diffed cell-by-cell. gene_name /
+/// gene_type degrade to `NA` without annotation, matching the GTF.
+fn write_cohort_circrna_table(
+    path: &str,
+    circ_records: &[CircRecord],
+    isoform_groups: &CohortIsoformGroups,
+    locus_bsj_reads: &HashMap<String, i64>,
+    annotation: Option<&Annotation>,
+) -> Result<()> {
+    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+    writeln!(
+        writer,
+        "circRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\tgene_name\tgene_type\tcirc_type\tbsj_reads\tisoform_count\tlevel"
+    )?;
+    let pb = cohort_count_progress_bar(circ_records.len(), "loci", "circRNA table");
+    for circ in circ_records {
+        let strand = circ.strand.chars().next().unwrap_or('.');
+        // Same annotation scan as the GTF circRNA row: circ_type + the
+        // multi-gene gene-info columns (2026-12-01 semantics, comma-joined
+        // in genomic order). Without an annotation the .out gene_id
+        // passthrough and NA names keep the legacy behavior.
+        let scan = scan_circ_annotation(annotation, &circ.chr, circ.start, circ.end, strand);
+        let circ_type = scan.circ_type;
+        let (source_gene_id, gene_name, gene_type) =
+            if annotation.is_some() && !scan.genes.is_empty() {
+                (
+                    scan.genes
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    scan.genes
+                        .iter()
+                        .map(|(_, name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    scan.genes
+                        .iter()
+                        .map(|(_, _, gene_type)| *gene_type)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            } else {
+                (
+                    circ.gene_id.clone(),
+                    annotation
+                        .and_then(|anno| anno.gene_name_map.get(circ.gene_id.as_str()))
+                        .map(String::as_str)
+                        .unwrap_or("NA")
+                        .to_string(),
+                    annotation
+                        .and_then(|anno| anno.gene_type_map.get(circ.gene_id.as_str()))
+                        .map(String::as_str)
+                        .unwrap_or("NA")
+                        .to_string(),
+                )
+            };
+        // Documented invariant: every cohort locus quantifies >=1 isoform, so
+        // the lookup should always hit; the (0, 0) fallback only exists to
+        // keep table row order aligned with the matrix rows if that invariant
+        // ever breaks (level 0 marks the un-quantified locus loudly).
+        let (isoform_count, level) = isoform_groups
+            .find(&circ.id)
+            .map(|group| (group.len, CohortIsoformGroups::level(group) as u32))
+            .unwrap_or((0, 0));
+        let bsj_reads = locus_bsj_reads.get(circ.id.as_str()).copied().unwrap_or(0);
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            circ.id,
+            circ.chr,
+            circ.start,
+            circ.end,
+            strand,
+            &source_gene_id,
+            &gene_name,
+            &gene_type,
+            circ_type,
+            bsj_reads,
+            isoform_count,
+            level
+        )?;
+        pb.inc(1);
+    }
+    writer.flush()?;
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} loci {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
+    Ok(())
+}
+
+/// Formats the UCSC BED12-style block columns for one isoform exon chain:
+/// `exon_lens` (per-exon genomic length `end - start + 1`) and `intron_lens`
+/// (genomic gaps between consecutive exons, `next.start - cur.end - 1`).
+///
+/// Mirrors the UCSC knownGene/BED12 blocks convention: comma-separated lists
+/// with a trailing comma. The chain must arrive in genomic ascending order
+/// (`major_exons_from_edges` / `sort_unstable` guarantee it) - the same order
+/// the GTF exon rows use, so this table, the GTF and the FASTA `cirexon`
+/// display all agree even on minus-strand loci. Single-exon isoforms return
+/// an empty intron list: "no intron" is a structural fact, not missing data,
+/// and an empty cell avoids colliding with the store's NA semantics (usage
+/// matrix "not measured"). The BSJ closure between the last and first exon is
+/// deliberately NOT an intron entry - back-splicing is circular topology, so
+/// the lists describe only the linear transcript interior (AGENTS: cross-
+/// `<bsj>` coordinate distances stay circular). Directly adjacent blocks keep
+/// an explicit `0,` gap instead of being silently merged.
+fn cohort_isoform_block_columns(exons: &[(i32, i32)]) -> (String, String) {
+    let mut lens = String::new();
+    let mut introns = String::new();
+    for (idx, &(start, end)) in exons.iter().enumerate() {
+        // fmt::Write to a String is infallible; `use ...Write as FmtWrite`
+        // is already in scope at the top of this module.
+        let _ = write!(lens, "{},", end - start + 1);
+        if idx > 0 {
+            let prev_end = exons[idx - 1].1;
+            let _ = write!(introns, "{},", start - prev_end - 1);
+        }
+    }
+    (lens, introns)
+}
+
+/// Writes `isoforms.tsv` (18 columns): a full flattening of the `isoforms.gtf`
+/// transcript feature plus the explicit locus back-reference and the UCSC
+/// BED12-style block columns (`exon_lens`/`intron_lens`, see
+/// [`cohort_isoform_block_columns`]). Row order = usage-entry order =
+/// `isoform_usage/` CSR rows.
+///
+/// Numeric fields reuse the GTF formatting ({:.3} for weakness/score/weight)
+/// so the table and the GTF transcript rows diff cell-by-cell. Exon-level
+/// attributes deliberately stay in the GTF exon rows (variable length, not
+/// needed by the usage matrix). Records within a locus are rank-ordered and
+/// usage isoform ids carry the same rank order, so the default join is an
+/// index-aligned zip; the id check guards against ordering drift and falls
+/// back to an O(group) scan rather than writing a silently mis-joined row.
+fn write_cohort_isoform_table(
+    path: &str,
+    usage_entries: &[CohortUsageEntry],
+    isoform_groups: &CohortIsoformGroups,
+) -> Result<()> {
+    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+    writeln!(
+        writer,
+        "isoform_id\tcircRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\ttype\tevidence\tweakness\tscore\tbsj_reads\tweight\texon_count\texon_lens\tintron_lens\tisoform_len\tlow_confidence_junctions"
+    )?;
+    let total_rows: usize = usage_entries
+        .iter()
+        .map(|entry| entry.isoform_ids.len())
+        .sum();
+    let pb = cohort_count_progress_bar(total_rows, "isoforms", "isoform table");
+    for entry in usage_entries {
+        let Some(group) = isoform_groups.find(&entry.circ_id) else {
+            bail!(
+                "isoforms.tsv: locus {} present in usage entries but missing from cohort isoform records",
+                entry.circ_id
+            );
+        };
+        for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
+            let record = isoform_groups
+                .records
+                .get(group.start + candidate_idx)
+                .filter(|record| &record.isoform_id == isoform_id)
+                .or_else(|| {
+                    isoform_groups.records[group.start..group.start + group.len]
+                        .iter()
+                        .find(|record| &record.isoform_id == isoform_id)
+                });
+            let Some(record) = record else {
+                bail!(
+                    "isoforms.tsv: isoform {isoform_id} (locus {}) not found in cohort isoform records",
+                    entry.circ_id
+                );
+            };
+            let block_columns = cohort_isoform_block_columns(&record.exons);
+            writeln!(
+                writer,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
+                record.isoform_id,
+                entry.circ_id,
+                record.chr,
+                record.start,
+                record.end,
+                record.strand,
+                &group.source_gene_id,
+                record.isoform_origin,
+                record.evidence,
+                record.cov,
+                record.segment_coverage_pct,
+                record.bsj_reads,
+                record.path_score,
+                record.exons.len(),
+                block_columns.0,
+                block_columns.1,
+                record.isoform_len,
+                record.low_confidence_junctions
+            )?;
+            pb.inc(1);
         }
     }
     writer.flush()?;
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
     Ok(())
 }
 
@@ -15650,30 +16390,21 @@ fn write_cohort_switching_report(
             let mut major_samples = Vec::new();
             let mut minor_samples = Vec::new();
             let mut usage_values = Vec::new();
-            for (sample_idx, sample_id) in sample_ids.iter().enumerate() {
-                let usage = entry
-                    .per_sample_usage
-                    .get(sample_idx)
-                    .and_then(|row| row.as_ref())
-                    .and_then(|row| row.get(candidate_idx))
-                    .copied()
-                    .map(|usage| {
-                        (
-                            usage,
-                            call.majors.get(sample_idx).map(String::as_str)
-                                == Some(isoform_id.as_str()),
-                        )
-                    });
-                // NA samples (no BSJ observations) carry no usage evidence:
-                // they are excluded from CV and the minor list, and can never
-                // be majors because the switching guard already skips them.
-                if let Some((usage, is_major)) = usage {
-                    usage_values.push(usage);
-                    if is_major {
-                        major_samples.push(sample_id.clone());
-                    } else if usage > 0.0 {
-                        minor_samples.push(sample_id.clone());
-                    }
+            // Measured-only pairs already exclude NA samples: they carry no
+            // usage evidence, are excluded from CV and the minor list, and
+            // can never be majors (the switching guard skips them upstream).
+            for (pair_sample_idx, row) in &entry.per_sample_usage {
+                let sample_idx = *pair_sample_idx as usize;
+                let sample_id = &sample_ids[sample_idx];
+                // Kept-aligned rows always cover every candidate.
+                let usage = row[candidate_idx];
+                let is_major =
+                    call.majors.get(sample_idx).map(String::as_str) == Some(isoform_id.as_str());
+                usage_values.push(usage);
+                if is_major {
+                    major_samples.push(sample_id.clone());
+                } else if usage > 0.0 {
+                    minor_samples.push(sample_id.clone());
                 }
             }
             // CV: population std / mean over measured samples only; NA
@@ -15750,24 +16481,45 @@ fn write_major_isoform_gtf(
     // ~256 groups per chunk keeps chunk strings a few MB at whole-genome
     // scale while amortizing rayon task overhead.
     const GTF_GROUPS_PER_CHUNK: usize = 256;
-    let formatted: Vec<String> = ranges
-        .par_chunks(GTF_GROUPS_PER_CHUNK)
-        .map(|chunk_ranges| {
-            let mut buf = String::new();
-            for &(group_start, group_end) in chunk_ranges {
-                let group = &records[group_start..group_end];
-                buf.push_str(&format_major_isoform_gtf_group(
-                    group,
-                    locus_bsj_reads,
-                    annotation,
-                )?);
-            }
-            Ok(buf)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for chunk in formatted {
-        writer.write_all(chunk.as_bytes())?;
+    // Windowed formatting (2026-12-01): format a bounded window of chunks
+    // on rayon, append serially, then move to the next window - output
+    // bytes are unchanged while resident formatted text stays capped
+    // instead of buffering the whole GTF before the first write. The bar
+    // advances per written group so the stage stays visible end to end
+    // (AGENTS long-phase visibility rule).
+    const GTF_GROUPS_PER_WINDOW: usize = GTF_GROUPS_PER_CHUNK * 16;
+    let pb = cohort_count_progress_bar(records.len(), "isoforms", "gtf");
+    for window_start in (0..ranges.len()).step_by(GTF_GROUPS_PER_WINDOW) {
+        let window_end = (window_start + GTF_GROUPS_PER_WINDOW).min(ranges.len());
+        let formatted: Vec<String> = ranges[window_start..window_end]
+            .par_chunks(GTF_GROUPS_PER_CHUNK)
+            .map(|chunk_ranges| {
+                let mut buf = String::new();
+                for &(group_start, group_end) in chunk_ranges {
+                    let group = &records[group_start..group_end];
+                    buf.push_str(&format_major_isoform_gtf_group(
+                        group,
+                        locus_bsj_reads,
+                        annotation,
+                    )?);
+                }
+                Ok(buf)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (chunk_idx, chunk) in formatted.into_iter().enumerate() {
+            writer.write_all(chunk.as_bytes())?;
+            let chunk_range = &ranges[window_start + chunk_idx * GTF_GROUPS_PER_CHUNK];
+            pb.inc((chunk_range.1 - chunk_range.0) as u64);
+        }
     }
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
     writer.flush()?;
     Ok(())
 }
@@ -15802,9 +16554,52 @@ fn format_major_isoform_gtf_group(
     } else {
         3
     };
-    let circ_type =
-        classify_circ_type(annotation, &first.chr, first.start, first.end, first.strand);
+    // Annotation scan once per locus: circ_type + the multi-gene gene info
+    // columns (2026-12-01 user decision - a BSJ crossing two adjacent genes
+    // reports all overlapping same-strand genes in genomic order,
+    // comma-separated, instead of CIRI3's single-hostgene-or-NA; the .out
+    // gene_id column and its Java semantics stay unchanged).
+    let scan = scan_circ_annotation(annotation, &first.chr, first.start, first.end, first.strand);
+    let circ_type = scan.circ_type;
     let bsj_reads = locus_bsj_reads.get(circ_id).copied().unwrap_or(0);
+    // With an annotation the gene fields come from the scan (comma-joined in
+    // genomic order, NA entries preserved); without one the .out gene_id
+    // passthrough and NA names keep the legacy behavior (two_sample smoke
+    // test contract).
+    let (locus_source_gene_id, locus_gene_name, locus_gene_type) =
+        if annotation.is_some() && !scan.genes.is_empty() {
+            (
+                scan.genes
+                    .iter()
+                    .map(|(id, _, _)| *id)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                scan.genes
+                    .iter()
+                    .map(|(_, name, _)| *name)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                scan.genes
+                    .iter()
+                    .map(|(_, _, gene_type)| *gene_type)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        } else {
+            (
+                first.source_gene_id.clone(),
+                annotation
+                    .and_then(|anno| anno.gene_name_map.get(first.source_gene_id.as_str()))
+                    .map(String::as_str)
+                    .unwrap_or("NA")
+                    .to_string(),
+                annotation
+                    .and_then(|anno| anno.gene_type_map.get(first.source_gene_id.as_str()))
+                    .map(String::as_str)
+                    .unwrap_or("NA")
+                    .to_string(),
+            )
+        };
     writeln!(
         buf,
         "{}\tCIRI\tcircRNA\t{}\t{}\t.\t{}\t.\tgene_id \"{}\"; source_gene_id \"{}\"; gene_name \"{}\"; gene_type \"{}\"; circ_type \"{}\"; bsj_reads \"{}\"; isoform_count \"{}\"; level \"{}\";",
@@ -15813,26 +16608,18 @@ fn format_major_isoform_gtf_group(
         first.end,
         first.strand,
         gtf_escape(circ_id),
-        gtf_escape(&first.source_gene_id),
-        gtf_escape(
-            annotation
-                .and_then(|anno| anno.gene_name_map.get(first.source_gene_id.as_str()))
-                .map(String::as_str)
-                .unwrap_or("NA")
-        ),
-        gtf_escape(
-            annotation
-                .and_then(|anno| anno.gene_type_map.get(first.source_gene_id.as_str()))
-                .map(String::as_str)
-                .unwrap_or("NA")
-        ),
+        gtf_escape(locus_source_gene_id.as_str()),
+        gtf_escape(&locus_gene_name),
+        gtf_escape(&locus_gene_type),
         circ_type,
         bsj_reads,
         group.len(),
         level
     )?;
     for record in group {
-        let attrs = major_gtf_attributes(record);
+        // Transcript rows carry the same locus gene list as the circRNA row
+        // so both rows join cleanly with the annotation scan.
+        let attrs = major_gtf_attributes(record, &locus_source_gene_id);
         writeln!(
             buf,
             "{}\tCIRI\ttranscript\t{}\t{}\t.\t{}\t.\t{}",
@@ -15854,28 +16641,52 @@ fn format_major_isoform_gtf_group(
     Ok(buf)
 }
 
-/// Classifies a circRNA locus against annotation genes (user contract,
-/// 2026-11-25; vocabulary: exonic / intronic / exon-intronic / antisense /
-/// intergenic).
+/// Annotation scan for one circ locus (2026-12-01 multi-gene semantics,
+/// user decision): the circ_type classification (vocabulary unchanged:
+/// exonic / intronic / exon-intronic / antisense / intergenic) plus the
+/// overlapping genes for the gene-info columns.
 ///
-/// The two BSJ anchor points decide: both anchors on exons of a same-strand
-/// host gene -> exonic; both inside the same-strand gene but off exons ->
-/// intronic; one on an exon and one off -> exon-intronic; anchors only
-/// inside opposite-strand genes -> antisense; no overlapping host gene ->
-/// intergenic. When several host genes overlap, the same-strand gene with the
-/// largest overlap wins so antisense neighbours cannot shadow the actual host.
-fn classify_circ_type(
-    annotation: Option<&Annotation>,
+/// The two BSJ anchor points decide circ_type: both anchors on exons of a
+/// same-strand host gene -> exonic; both inside the same-strand gene but off
+/// exons -> intronic; one on an exon and one off -> exon-intronic; anchors
+/// only inside opposite-strand genes -> antisense; no overlapping host gene
+/// -> intergenic. When several same-strand genes overlap, the largest
+/// span-overlap gene hosts the anchor test so antisense neighbours cannot
+/// shadow the actual host.
+///
+/// The gene list reports ALL overlapping genes of the relevant strand in
+/// genomic order (upstream -> downstream, `gene_id` tie-break); callers join
+/// them with ",". A BSJ crossing two adjacent genes therefore lists both
+/// instead of CIRI3's single-hostgene-or-NA (e.g. chr1:1279068|1280666
+/// straddles LINC01786 and SCNN1D). Sense loci report same-strand overlaps;
+/// antisense loci report the overlapping opposite-strand genes so host
+/// information is not lost. The `.out` gene_id column keeps the Java
+/// hostgene semantics unchanged.
+struct CircAnnotationScan<'a> {
+    circ_type: &'static str,
+    /// `(gene_id, gene_name, gene_type)` per overlapping gene, genomic
+    /// order. Empty when no gene overlaps or no annotation was provided.
+    genes: Vec<(&'a str, &'a str, &'a str)>,
+}
+
+fn scan_circ_annotation<'a>(
+    annotation: Option<&'a Annotation>,
     chrom: &str,
     circ_start: i32,
     circ_end: i32,
     strand: char,
-) -> &'static str {
+) -> CircAnnotationScan<'a> {
     let Some(annotation) = annotation else {
-        return "NA";
+        return CircAnnotationScan {
+            circ_type: "NA",
+            genes: Vec::new(),
+        };
     };
     let Some(genes) = annotation.chr_gene_map.get(chrom) else {
-        return "intergenic";
+        return CircAnnotationScan {
+            circ_type: "intergenic",
+            genes: Vec::new(),
+        };
     };
     let mut same_strand: Vec<&GeneSpan> = Vec::new();
     let mut antisense: Vec<&GeneSpan> = Vec::new();
@@ -15889,55 +16700,111 @@ fn classify_circ_type(
         }
     }
     if same_strand.is_empty() {
-        return if antisense.is_empty() {
+        // Sense anchors absent: antisense loci report their overlapping
+        // opposite-strand genes so host information is not lost.
+        let circ_type = if antisense.is_empty() {
             "intergenic"
         } else {
             "antisense"
         };
+        return CircAnnotationScan {
+            circ_type,
+            genes: gene_info(&antisense, annotation),
+        };
     }
-    // Host gene = same-strand gene with the largest span overlap (deterministic
-    // gene_id tie-break keeps the classification stable on ties).
-    let overlap = |gene: &GeneSpan| gene.end.min(circ_end) - gene.start.max(circ_start);
-    let mut host = same_strand[0];
-    for gene in &same_strand {
-        if overlap(gene) > overlap(host)
-            || (overlap(gene) == overlap(host) && gene.gene_id < host.gene_id)
-        {
-            host = gene;
+    let circ_type = {
+        // Host gene = same-strand gene with the largest span overlap
+        // (deterministic gene_id tie-break keeps the classification stable
+        // on ties).
+        let overlap = |gene: &GeneSpan| gene.end.min(circ_end) - gene.start.max(circ_start);
+        let mut host = same_strand[0];
+        for gene in &same_strand {
+            if overlap(gene) > overlap(host)
+                || (overlap(gene) == overlap(host) && gene.gene_id < host.gene_id)
+            {
+                host = gene;
+            }
         }
-    }
-    let Some(host_exons) = annotation.gene_exon_map.get(&host.gene_id) else {
-        return "exonic";
+        let Some(host_exons) = annotation.gene_exon_map.get(&host.gene_id) else {
+            return CircAnnotationScan {
+                circ_type: "exonic",
+                genes: gene_info(&same_strand, annotation),
+            };
+        };
+        let anchor_on_exon = |point: i32| {
+            host_exons
+                .iter()
+                .any(|exon| exon.0 <= point && point <= exon.1)
+        };
+        let left_on_exon = anchor_on_exon(circ_start);
+        let right_on_exon = anchor_on_exon(circ_end);
+        if left_on_exon && right_on_exon {
+            "exonic"
+        } else if !left_on_exon && !right_on_exon {
+            "intronic"
+        } else {
+            "exon-intronic"
+        }
     };
-    let anchor_on_exon = |point: i32| {
-        host_exons
-            .iter()
-            .any(|exon| exon.0 <= point && point <= exon.1)
-    };
-    let left_on_exon = anchor_on_exon(circ_start);
-    let right_on_exon = anchor_on_exon(circ_end);
-    if left_on_exon && right_on_exon {
-        "exonic"
-    } else if !left_on_exon && !right_on_exon {
-        "intronic"
-    } else {
-        "exon-intronic"
+    CircAnnotationScan {
+        circ_type,
+        genes: gene_info(&same_strand, annotation),
     }
 }
 
+/// Collects one strand's overlapping genes into `(gene_id, gene_name,
+/// gene_type)` tuples in genomic order (upstream -> downstream, gene_id
+/// tie-break). Name/type degrade to `NA` when the annotation has no entry
+/// for the id.
+fn gene_info<'a>(
+    overlaps: &[&'a GeneSpan],
+    annotation: &'a Annotation,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    let mut info: Vec<(i32, i32, &'a str, &'a str, &'a str)> = overlaps
+        .iter()
+        .map(|gene| {
+            (
+                gene.start,
+                gene.end,
+                gene.gene_id.as_str(),
+                annotation
+                    .gene_name_map
+                    .get(gene.gene_id.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("NA"),
+                annotation
+                    .gene_type_map
+                    .get(gene.gene_id.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("NA"),
+            )
+        })
+        .collect();
+    info.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
+    info.into_iter()
+        .map(|(_, _, id, name, ty)| (id, name, ty))
+        .collect()
+}
 /// Formats stable GTF attributes for the `transcript` row (isoform level,
-/// 2026-11-27 exon contract). Per-exon evidence (`exon_reads` / `exon_cov` /
+/// 2026-11-27 exon contract). `locus_source_gene_id` is the locus-level
+/// multi-gene list (2026-12-01 semantics) shared with the circRNA row. Per-exon evidence (`exon_reads` / `exon_cov` /
 /// `exon_class` / `exon_boundary`) moved to the `exon` rows; the per-exon
 /// aggregates `min_exon_reads` / `zero_read_exons` were removed (derivable
 /// from the exon rows). `unproven_junctions` was renamed
 /// `low_confidence_junctions` - same computation (internal junctions without
 /// BSJ/backward support within ±3bp), clearer user-facing name.
-fn major_gtf_attributes(record: &MajorIsoformRecord) -> String {
+fn major_gtf_attributes(record: &MajorIsoformRecord, locus_source_gene_id: &str) -> String {
     format!(
         "gene_id \"{}\"; transcript_id \"{}\"; source_gene_id \"{}\"; type \"{}\"; evidence \"{}\"; weakness \"{:.3}\"; score \"{:.3}\"; bsj_reads \"{}\"; weight \"{:.3}\"; exon_count \"{}\"; isoform_len \"{}\"; low_confidence_junctions \"{}\";",
         gtf_escape(&record.circ_id),
         gtf_escape(&record.isoform_id),
-        gtf_escape(&record.source_gene_id),
+        // Locus-level multi-gene list (2026-12-01 semantics) so transcript
+        // rows and the circRNA row always join with the same gene columns.
+        gtf_escape(locus_source_gene_id),
         gtf_escape(&record.isoform_origin),
         gtf_escape(&record.evidence),
         record.cov,
@@ -16023,18 +16890,12 @@ fn write_all_isoform_fasta(
     records: &[MajorIsoformRecord],
     reference: &HashMap<String, String>,
 ) -> Result<MajorIsoformFastaSummary> {
-    let mut writer = BufWriter::new(File::create(path)?);
-    let mut summary = MajorIsoformFastaSummary::default();
-    let mut circ_ids = HashSet::new();
-    for record in records {
-        let record_text = format_major_isoform_fasta_record(record, reference)?;
-        writer.write_all(record_text.as_bytes())?;
-        summary.isoforms += 1;
-        circ_ids.insert(record.circ_id.as_str());
-    }
-    writer.flush()?;
-    summary.circ_rnas = circ_ids.len();
-    Ok(summary)
+    // all.fa emits every EM-expressed candidate without the trust gate;
+    // reuse the batch-2 parallel writer with the gate disabled. The shared
+    // record formatter keeps the output byte-identical to the old serial
+    // loop, which was the slowest post-EM stage at cohort scale (11s at 883
+    // samples, minutes at 5000).
+    write_major_isoform_fasta_parallel(path, records, reference, false)
 }
 
 /// Formats one FASTA record (header + 80-column wrapped sequence).
@@ -16051,9 +16912,10 @@ fn format_major_isoform_fasta_record(
     let evidence = record.evidence.as_str();
     let mut text = String::new();
     text.push_str(&format!(
-        ">{} circRNA_id={} sample_id={} type={} evidence={} len={} cirexon={}\n",
+        ">{} circRNA_id={} strand={} sample_id={} type={} evidence={} len={} cirexon={}\n",
         record.isoform_id,
         record.circ_id,
+        record.strand,
         record.sample_id,
         record.isoform_origin,
         evidence,
@@ -17261,6 +18123,8 @@ mod tests {
         }
         let fasta = std::fs::read_to_string(format!("{}.isoforms.mature.fa", out_prefix)).unwrap();
         assert!(fasta.contains(">chrT:100|300.iso1 "));
+        // Strand field after circRNA_id (2026-12-01, user request).
+        assert!(fasta.contains("circRNA_id=chrT:100|300 strand=+ "));
         assert!(fasta.contains("type=mature"));
         assert!(fasta.contains("evidence=1_all_phased_junc"));
         assert!(fasta.contains("len=131"));
@@ -17411,6 +18275,7 @@ mod tests {
             out_prefix: &out_prefix,
             reference: &reference,
             annotation: None,
+            zarr_output: false,
         })
         .unwrap();
 
@@ -17432,6 +18297,43 @@ mod tests {
         assert!(gtf.contains("transcript_id \"chrT:100|300.iso1\";"));
         assert!(gtf.contains("transcript_id \"chrT:100|300.iso2\";"));
 
+        // --zarr parity pass (2026-12-01): the store must reproduce the TSV
+        // writers' cells. Capture the TSV text first, delete the matrix TSVs,
+        // rerun with the zarr writer, and diff the expanded store back
+        // against the captured text (value tolerance per docs/07: bsj exact,
+        // ratio/usage to the TSV rounding precision).
+        let bsj_tsv = bsj_matrix.clone();
+        let ratio_tsv = ratio_matrix.clone();
+        let usage_tsv = usage_matrix.clone();
+        let _ = std::fs::remove_file(format!("{}.bsj.tsv", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.ratio.tsv", out_prefix));
+        let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
+        run_ciri_assemble(CohortAssembleConfig {
+            samples: vec![
+                CohortSampleInput {
+                    sample_id: "sample1".to_string(),
+                    prefix: s1_prefix.clone(),
+                },
+                CohortSampleInput {
+                    sample_id: "sample2".to_string(),
+                    prefix: s2_prefix.clone(),
+                },
+            ],
+            out_prefix: &out_prefix,
+            reference: &reference,
+            annotation: None,
+            zarr_output: true,
+        })
+        .unwrap();
+        // Replacement contract: the three matrix TSVs stay absent.
+        assert!(!std::path::Path::new(&format!("{}.bsj.tsv", out_prefix)).exists());
+        assert!(!std::path::Path::new(&format!("{}.ratio.tsv", out_prefix)).exists());
+        assert!(
+            !std::path::Path::new(&format!("{}.isoforms.usage.tsv", out_prefix)).exists(),
+            "--zarr must replace the matrix TSVs, not duplicate them"
+        );
+        assert_cohort_zarr_matches_tsv(&out_prefix, &bsj_tsv, &ratio_tsv, &usage_tsv);
+
         let _ = std::fs::remove_file(format!("{}.out", s1_prefix));
         let _ = std::fs::remove_file(format!("{}.segments", s1_prefix));
         let _ = std::fs::remove_file(format!("{}.out", s2_prefix));
@@ -17443,7 +18345,265 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.isoforms.gtf", out_prefix));
         let _ = std::fs::remove_file(format!("{}.isoforms.fa", out_prefix));
         let _ = std::fs::remove_file(format!("{}.isoforms.mature.fa", out_prefix));
+        let _ = std::fs::remove_dir_all(format!("{}.matrix.zarr", out_prefix));
         let _ = std::fs::remove_dir(&tmp_dir);
+    }
+
+    /// Expands the cohort matrix.zarr store back into TSV-shaped rows and
+    /// diffs it against the captured TSV-writer text. bsj cells compare
+    /// exactly (integer counts); ratio/usage cells compare within the TSV
+    /// rounding tolerance because the store keeps f32 precision while the
+    /// retired TSVs print {:.6}/{:.4} rounded text; NA/absent states must
+    /// match exactly. Also verifies the circRNA.tsv / isoforms.tsv feature
+    /// tables and the replacement contract headers.
+    fn assert_cohort_zarr_matches_tsv(
+        out_prefix: &str,
+        bsj_tsv: &str,
+        ratio_tsv: &str,
+        usage_tsv: &str,
+    ) {
+        use crate::matrix_zarr::{read_zarr_array_f32, read_zarr_array_i32, read_zarr_array_i64};
+        let store_path = format!("{}.matrix.zarr", out_prefix);
+        let store = std::path::Path::new(&store_path);
+        assert!(store.join(".zgroup").exists());
+        assert!(store.join(".zattrs").exists());
+        let samples: Vec<String> = std::fs::read_to_string(store.join("samples.tsv"))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+
+        fn tsv_rows(tsv: &str) -> Vec<Vec<String>> {
+            tsv.lines()
+                .map(|line| line.split('\t').map(str::to_string).collect())
+                .collect()
+        }
+
+        let mut header = vec!["circRNA_id".to_string()];
+        header.extend(samples.iter().cloned());
+
+        // bsj: exact integer comparison, absent cell == 0.
+        let data = read_zarr_array_i32(&store.join("bsj/data")).unwrap();
+        let indices = read_zarr_array_i32(&store.join("bsj/indices")).unwrap();
+        let indptr = read_zarr_array_i64(&store.join("bsj/indptr")).unwrap();
+        let expected = tsv_rows(bsj_tsv);
+        assert_eq!(expected[0], header, "bsj header");
+        assert_eq!(indptr.len() - 1, expected.len() - 1, "bsj row count");
+        for (row, expected_cells) in expected[1..].iter().enumerate() {
+            let (start, end) = (indptr[row] as usize, indptr[row + 1] as usize);
+            let mut by_col: HashMap<usize, i32> = HashMap::new();
+            for k in start..end {
+                by_col.insert(indices[k] as usize, data[k]);
+            }
+            for (col, cell) in expected_cells[1..].iter().enumerate() {
+                match by_col.get(&col) {
+                    Some(value) => {
+                        assert_eq!(
+                            *value as i64,
+                            cell.parse::<i64>().unwrap(),
+                            "bsj {row},{col}"
+                        )
+                    }
+                    None => assert_eq!(cell, "0", "bsj absent {row},{col}"),
+                }
+            }
+        }
+
+        // ratio: {:.6}-rounded text vs f32 store, tolerance 1e-6.
+        let data = read_zarr_array_f32(&store.join("ratio/data")).unwrap();
+        let indices = read_zarr_array_i32(&store.join("ratio/indices")).unwrap();
+        let indptr = read_zarr_array_i64(&store.join("ratio/indptr")).unwrap();
+        let expected = tsv_rows(ratio_tsv);
+        assert_eq!(indptr.len() - 1, expected.len() - 1, "ratio row count");
+        for (row, expected_cells) in expected[1..].iter().enumerate() {
+            let (start, end) = (indptr[row] as usize, indptr[row + 1] as usize);
+            let mut by_col: HashMap<usize, f32> = HashMap::new();
+            for k in start..end {
+                by_col.insert(indices[k] as usize, data[k]);
+            }
+            for (col, cell) in expected_cells[1..].iter().enumerate() {
+                match by_col.get(&col) {
+                    Some(value) => {
+                        let diff = (*value as f64 - cell.parse::<f64>().unwrap()).abs();
+                        // 2e-6 covers the worst case gap between an f32 store
+                        // value and {:.6}-rounded text on half-ulp boundaries
+                        // (5e-7 display rounding each side plus f32 error).
+                        assert!(diff <= 2e-6, "ratio {row},{col}: {value} vs {cell}");
+                    }
+                    None => assert_eq!(cell, "0", "ratio absent {row},{col}"),
+                }
+            }
+        }
+
+        // usage: {:.4}-rounded text vs f32 store; absent cell == NA.
+        let data = read_zarr_array_f32(&store.join("isoform_usage/data")).unwrap();
+        let indices = read_zarr_array_i32(&store.join("isoform_usage/indices")).unwrap();
+        let indptr = read_zarr_array_i64(&store.join("isoform_usage/indptr")).unwrap();
+        let expected = tsv_rows(usage_tsv);
+        assert_eq!(
+            expected[0],
+            {
+                let mut header = vec!["isoform_id".to_string()];
+                header.extend(samples.iter().cloned());
+                header
+            },
+            "usage header"
+        );
+        assert_eq!(indptr.len() - 1, expected.len() - 1, "usage row count");
+        for (row, expected_cells) in expected[1..].iter().enumerate() {
+            let (start, end) = (indptr[row] as usize, indptr[row + 1] as usize);
+            let mut by_col: HashMap<usize, f32> = HashMap::new();
+            for k in start..end {
+                by_col.insert(indices[k] as usize, data[k]);
+            }
+            for (col, cell) in expected_cells[1..].iter().enumerate() {
+                match by_col.get(&col) {
+                    Some(value) => {
+                        let diff = (*value as f64 - cell.parse::<f64>().unwrap()).abs();
+                        // Same half-ulp argument as ratio: {:.4} display
+                        // rounding plus f32 error can reach 1e-4 + epsilon.
+                        assert!(diff <= 2e-4, "usage {row},{col}: {value} vs {cell}");
+                    }
+                    None => assert_eq!(cell, "NA", "usage absent {row},{col}"),
+                }
+            }
+        }
+
+        // circRNA.tsv: full circRNA feature mirror, one row per locus in
+        // matrix row order.
+        let circ_table = std::fs::read_to_string(store.join("circRNA.tsv")).unwrap();
+        let mut lines = circ_table.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "circRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\tgene_name\tgene_type\tcirc_type\tbsj_reads\tisoform_count\tlevel"
+        );
+        let cells: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        assert_eq!(cells.len(), 12);
+        assert_eq!(cells[0], "chrT:100|300");
+        assert_eq!(cells[1], "chrT");
+        assert_eq!(cells[2], "100");
+        assert_eq!(cells[3], "300");
+        assert_eq!(cells[4], "+");
+        assert_eq!(cells[5], "geneT");
+        assert_eq!(cells[6], "NA");
+        assert_eq!(cells[7], "NA");
+        // No annotation in this fixture: circ_type stays NA (same as GTF).
+        assert_eq!(cells[8], "NA");
+        // Locus Summary junction reads = 5 + 5 across the two samples.
+        assert_eq!(cells[9], "10");
+        assert_eq!(cells[10], "2");
+        let level = cells[11].parse::<u8>().unwrap();
+        assert!((1..=3).contains(&level), "level {level} out of range");
+        assert_eq!(lines.next(), None, "exactly one locus row expected");
+
+        // isoforms.tsv: full transcript feature mirror in usage row order.
+        let iso_table = std::fs::read_to_string(store.join("isoforms.tsv")).unwrap();
+        let mut lines = iso_table.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "isoform_id\tcircRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\ttype\tevidence\tweakness\tscore\tbsj_reads\tweight\texon_count\texon_lens\tintron_lens\tisoform_len\tlow_confidence_junctions"
+        );
+        let mut isoform_ids = Vec::new();
+        for line in lines {
+            let cells: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cells.len(), 18, "isoforms.tsv column count: {line}");
+            assert_eq!(cells[1], "chrT:100|300");
+            // UCSC blocks columns: iso1 = exons 100-150 / 221-300 (51bp +
+            // 80bp, 70bp genomic gap).
+            if cells[0] == "chrT:100|300.iso1" {
+                assert_eq!(cells[13], "2");
+                assert_eq!(cells[14], "51,80,");
+                assert_eq!(cells[15], "70,");
+                assert_eq!(cells[16], "131");
+            }
+            isoform_ids.push(cells[0].to_string());
+        }
+        assert!(isoform_ids.contains(&"chrT:100|300.iso1".to_string()));
+        assert!(isoform_ids.contains(&"chrT:100|300.iso2".to_string()));
+    }
+
+    /// Multi-gene scan semantics (2026-12-01): a locus spanning two adjacent
+    /// same-strand genes lists both genes in genomic order (insertion order
+    /// in the annotation map must not leak), with name/type lookups and the
+    /// host-based circ_type from the largest-overlap gene.
+    #[test]
+    fn circ_annotation_scan_lists_multi_gene_overlaps_in_genomic_order() {
+        let mut annotation = Annotation::new();
+        // Insert out of genomic order on purpose.
+        annotation.chr_gene_map.insert(
+            "chrT".to_string(),
+            vec![
+                GeneSpan {
+                    gene_id: "geneB".to_string(),
+                    start: 2000,
+                    end: 3000,
+                    strand: '+',
+                },
+                GeneSpan {
+                    gene_id: "geneA".to_string(),
+                    start: 500,
+                    end: 1500,
+                    strand: '+',
+                },
+            ],
+        );
+        annotation
+            .gene_name_map
+            .insert("geneA".to_string(), "GeneA".to_string());
+        annotation
+            .gene_name_map
+            .insert("geneB".to_string(), "GeneB".to_string());
+        annotation
+            .gene_type_map
+            .insert("geneA".to_string(), "lncRNA".to_string());
+        annotation
+            .gene_type_map
+            .insert("geneB".to_string(), "protein_coding".to_string());
+        annotation
+            .gene_exon_map
+            .insert("geneA".to_string(), vec![(500, 1500)]);
+
+        let scan = scan_circ_annotation(Some(&annotation), "chrT", 500, 2600, '+');
+        // host = largest span overlap = geneA (1000bp vs 600bp); left anchor
+        // sits on geneA's exon, right anchor is off it -> exon-intronic.
+        assert_eq!(
+            scan.genes,
+            vec![
+                ("geneA", "GeneA", "lncRNA"),
+                ("geneB", "GeneB", "protein_coding"),
+            ]
+        );
+
+        // Locus fully inside one gene stays exonic and single-gene. geneB
+        // has no exon-map entry, which exercises the legacy
+        // missing-host-exons -> "exonic" quirk branch that byte parity
+        // requires us to keep.
+        let scan = scan_circ_annotation(Some(&annotation), "chrT", 2100, 2500, '+');
+        assert_eq!(scan.circ_type, "exonic");
+        assert_eq!(scan.genes.len(), 1);
+        assert_eq!(scan.genes[0].0, "geneB");
+
+        // No overlapping gene at all: intergenic with an empty gene list.
+        let scan = scan_circ_annotation(Some(&annotation), "chrT", 5000, 6000, '+');
+        assert_eq!(scan.circ_type, "intergenic");
+        assert!(scan.genes.is_empty());
+    }
+
+    /// UCSC BED12-style block columns: inclusive genomic exon lengths and
+    /// inter-exon gaps, trailing-comma lists, empty intron list for single
+    /// exons, explicit zero gap for adjacent blocks.
+    #[test]
+    fn cohort_isoform_block_columns_follow_ucsc_blocks() {
+        let (lens, introns) = cohort_isoform_block_columns(&[(100, 150), (221, 300)]);
+        assert_eq!(lens, "51,80,");
+        assert_eq!(introns, "70,");
+        let (lens, introns) = cohort_isoform_block_columns(&[(100, 150)]);
+        assert_eq!(lens, "51,");
+        assert_eq!(introns, "");
+        let (lens, introns) = cohort_isoform_block_columns(&[(100, 150), (151, 200)]);
+        assert_eq!(lens, "51,50,");
+        assert_eq!(introns, "0,");
     }
 
     #[test]
@@ -21021,32 +22181,35 @@ fn circ_type_classification_follows_anchor_and_strand() {
 
     // Both anchors on same-strand exons -> exonic.
     assert_eq!(
-        classify_circ_type(Some(&annotation), "chrT", 150, 550, '+'),
+        scan_circ_annotation(Some(&annotation), "chrT", 150, 550, '+').circ_type,
         "exonic"
     );
     // Both anchors inside the gene but off exons -> intronic.
     assert_eq!(
-        classify_circ_type(Some(&annotation), "chrT", 250, 450, '+'),
+        scan_circ_annotation(Some(&annotation), "chrT", 250, 450, '+').circ_type,
         "intronic"
     );
     // One anchor on an exon, one off -> exon-intronic.
     assert_eq!(
-        classify_circ_type(Some(&annotation), "chrT", 150, 450, '+'),
+        scan_circ_annotation(Some(&annotation), "chrT", 150, 450, '+').circ_type,
         "exon-intronic"
     );
     // Anchors inside an opposite-strand gene -> antisense. (Reuse the same
     // gene span with the circ strand flipped.)
     assert_eq!(
-        classify_circ_type(Some(&annotation), "chrT", 150, 550, '-'),
+        scan_circ_annotation(Some(&annotation), "chrT", 150, 550, '-').circ_type,
         "antisense"
     );
     // No overlapping gene -> intergenic.
     assert_eq!(
-        classify_circ_type(Some(&annotation), "chrT", 5000, 6000, '+'),
+        scan_circ_annotation(Some(&annotation), "chrT", 5000, 6000, '+').circ_type,
         "intergenic"
     );
     // Missing annotation -> NA (cannot classify).
-    assert_eq!(classify_circ_type(None, "chrT", 150, 550, '+'), "NA");
+    assert_eq!(
+        scan_circ_annotation(None, "chrT", 150, 550, '+').circ_type,
+        "NA"
+    );
 }
 
 /// Regression guard for the 2026-11-29 cohort ingest fix.
@@ -21126,6 +22289,7 @@ fn cohort_ingest_assigns_non_bsj_evidence_from_samples_without_the_locus() {
         &samples,
         0,
         spill_path.to_string_lossy().as_ref(),
+        &ProgressBar::hidden(),
     )
     .unwrap();
     let reader = CohortSpillReader::open(

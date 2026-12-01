@@ -19,6 +19,7 @@ pub mod em;
 pub mod fasta;
 pub mod index_compare;
 pub mod is_bsj_hg2;
+pub mod matrix_zarr;
 pub mod misd;
 pub mod runtime;
 pub mod sam_bam;

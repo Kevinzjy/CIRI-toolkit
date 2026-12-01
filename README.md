@@ -161,8 +161,9 @@ Main outputs: `*.out` (detected BSJs), `*.isoforms.gtf` (all assembled isoforms)
 `<prefix>.isoforms.mature.fa` contains full-length assembled circRNA isoform
 sequences for downstream sequence-based functional analysis. `<prefix>.isoforms.all.fa`
 includes both full-length and low-confidence isoforms. FASTA IDs are
-`<circRNA_id>.isoN`. Headers include `type`, `evidence`, `len`, and `cirexon`,
-so you can filter further for your own analysis.
+`<circRNA_id>.isoN`. Headers include `circRNA_id`, `strand`, `type`,
+`evidence`, `len`, and `cirexon`, so you can filter further for your own
+analysis.
 
 ##### Isoform assembly levels
 
@@ -195,7 +196,7 @@ full-length base coverage:
 | Estimate | **`7_low_cov_iso`** | Less than 10% of the bases are covered.
 | Estimate | **`8_zero_cov_exon`** | A low-confidence isoform is placed at this level once at least one exon has no supporting circular read. 
 
-### `.gtf` Outputs
+#### `.gtf` Outputs
 
 `<prefix>.isoforms.gtf` records circRNA loci, circRNA isoforms and 
 circular exons in a standard GTF file.
@@ -203,12 +204,15 @@ circular exons in a standard GTF file.
 `circRNA` features:
 
 - `gene_id`: locus ID, `chr:start|end`
-- `source_gene_id`, `gene_name`, `gene_type`: host gene; `NA` if unannotated
+- `source_gene_id`, `gene_name`, `gene_type`: all same-strand genes
+  overlapping the locus, in genomic order and comma-separated when the BSJ
+  spans multiple genes; `NA` if unannotated
 - `circ_type`: genomic class of the locus
 - `bsj_reads`: junction reads reported for this locus
 - `isoform_count`: number of expressed isoforms
-- `level`: `1` if every isoform is mature, `2` if at least one mature isoform
-  is detected, `3` if no mature isoform is assembled
+- `level`: locus confidence from its best isoform: `1` if the locus has a
+  junction-proven isoform, `2` if its best isoform is mature with only
+  exon-level evidence, `3` if only estimates are assembled
 
 `transcript` features:
 
@@ -272,6 +276,9 @@ printf "sample2\tsample2_2nd_pass\n" >> sample_list.tsv
 
 # Assemble isoforms across the cohort.
 ciri-assemble -i sample_list.tsv -o merged -r ref.fa -a annotation.gtf -t 16
+
+# If you have large cohort (n > 1_000), use --zarr to store sparse matrices
+ciri-assemble -i sample_list.tsv -o merged -r ref.fa -a annotation.gtf -t 16 --zarr
 ```
 
 `ciri-assemble` writes `merged.bedpe`, `merged.isoforms.gtf`,
@@ -280,6 +287,9 @@ the single-sample analysis. The additional files `merged.bsj.tsv`,
 `merged.ratio.tsv`, and `merged.isoforms.usage.tsv` report per-sample BSJ read
 counts, junction ratios, and isoform usage. `merged.switching.tsv` also records
 isoform switching events and the covariance of each isoform's usage.
+
+For large cohorts, `ciri-assemble --zarr` replaces those three matrix TSVs with one
+sparse Zarr store (see [Reading the `--zarr` matrix store](#reading-the---zarr-matrix-store)).
 
 ### `ciri-assemble` options
 
@@ -294,9 +304,74 @@ Options:
   -r, --ref <REF_FASTA>    Reference genome FASTA
   -a, --anno <GTF>         GTF annotation file
   -t, --threads <THREADS>  Number of parallel worker threads (0 = auto) [default: 0]
+      --zarr               Write bsj/ratio/usage matrices as a chunked CSR Zarr instead of TSV files
   -h, --help               Print help
   -V, --version            Print version
 ```
+
+### Reading the `--zarr` matrix store
+
+For large cohorts the three dense matrix TSVs (`<prefix>.bsj.tsv`,
+`<prefix>.ratio.tsv`, `<prefix>.isoforms.usage.tsv`) get slow to write and are
+almost entirely filled with zeros. `ciri-assemble --zarr` replaces them with one
+chunked sparse store, which scales to thousands of samples:
+
+```bash
+ciri-assemble -i sample_list.tsv -o merged -r ref.fa -a annotation.gtf -t 16 --zarr
+```
+
+This writes `<merged>.matrix.zarr` (Zarr v2 layout, scipy-style CSR arrays,
+zstd-compressed) plus three plain-text tables:
+
+```
+merged.matrix.zarr/
+├── circRNA.tsv        # circRNA feature table (coordinates, gene(s), circ_type, level, ...)
+├── isoforms.tsv       # isoform feature table (type, evidence, exon_lens/intron_lens, ...)
+├── samples.tsv        # sample_id column, one row per sample
+├── bsj/               # circRNA x sample BSJ read counts (int32)
+├── ratio/             # circRNA x sample junction ratios (float32)
+└── isoform_usage/     # isoform x sample EM usage (float32)
+```
+
+`circRNA.tsv` indexes the rows of `bsj/` and `ratio/`, `isoforms.tsv` indexes
+the rows of `isoform_usage/`, and `samples.tsv` indexes the columns of all
+three matrices. Each matrix group stores three 1-D Zarr arrays (`data`,
+`indices`, `indptr`) forming a scipy CSR matrix. Absent-cell semantics:
+
+- `bsj` and `ratio`: an absent cell means 0 (that sample has no BSJ reads at
+  this locus). Fill absent cells with 0 when densifying.
+- `isoform_usage`: an absent cell means NA (the sample had no BSJ reads at this
+  locus, i.e. usage was not measured). A *stored* 0.0 means measured but EM
+  assigned no reads to that isoform. Stored zeros are meaningful, so do **not**
+  call `eliminate_zeros()` on this matrix.
+
+Read it from Python (`pip install zarr numpy scipy pandas`):
+
+```python
+import numpy as np
+import pandas as pd
+import zarr
+from scipy.sparse import csr_matrix
+
+store = zarr.open_group("merged.matrix.zarr", mode="r")
+samples = [s.strip() for s in open("merged.matrix.zarr/samples.tsv")][1:]
+circ = pd.read_csv("merged.matrix.zarr/circRNA.tsv", sep="\t")
+iso = pd.read_csv("merged.matrix.zarr/isoforms.tsv", sep="\t")
+
+def load_csr(group):
+    data = np.asarray(store[f"{group}/data"])
+    indices = np.asarray(store[f"{group}/indices"])
+    indptr = np.asarray(store[f"{group}/indptr"])
+    return csr_matrix((data, indices, indptr), shape=(len(indptr) - 1, len(samples)))
+
+bsj = load_csr("bsj")             # counts; densify with .toarray() on small cohorts
+ratio = load_csr("ratio")
+usage = load_csr("isoform_usage") # keep sparse: stored 0.0 is meaningful
+```
+
+`scripts/ciri_matrix_zarr_check.py` in this repository expands and diffs a
+store against the TSV writers if you need to audit a store or convert one back
+to dense text.
 
 ## Test the installation
 
