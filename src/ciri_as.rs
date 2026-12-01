@@ -37,6 +37,7 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -2661,6 +2662,14 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
         .par_iter()
         .map(|path| CohortSpillReader::open(path, n_bins))
         .collect::<Result<Vec<_>>>()?;
+    // Per-bin timing log is opt-in (CIRI_PROFILE_COHORT_EM=1, mirroring the
+    // CIRI_PROFILE_SEGMENTS convention): at cohort scale most bins exceed
+    // the 10s threshold and logging every completion is noise (5086-sample
+    // report, 2026-12-01); the log exists to identify tail-straggler bins.
+    let profile_cohort_em = matches!(
+        std::env::var("CIRI_PROFILE_COHORT_EM"),
+        Ok(v) if !v.is_empty() && v != "0"
+    );
     let bin_outputs: Vec<Vec<(usize, CohortLocusOutput)>> = (0..n_bins)
         .into_par_iter()
         .map(|bin| {
@@ -2683,7 +2692,7 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             // dominated and how long the tail actually took. Bins below the
             // threshold are the common case and stay silent.
             let bin_elapsed = bin_started.elapsed();
-            if bin_elapsed >= Duration::from_secs(10) {
+            if profile_cohort_em && bin_elapsed >= Duration::from_secs(10) {
                 cohort_log_info(
                     "Building isoforms",
                     &format!(
@@ -2983,13 +2992,40 @@ fn segments_profile_enabled() -> bool {
 /// Emits one `timestamp [INFO] label : message` line for cohort assembly
 /// stages.
 ///
-/// Same line protocol as `cli::ciri::log_info` and `cli::assemble::log_stderr`
-/// so every entry point shares one user-visible log format; ciri-assemble
-/// stays stderr-only (no `<prefix>.log` yet), so this writes straight to
-/// stderr.
-fn cohort_log_info(label: &str, msg: &str) {
+/// Same line protocol as `cli::ciri::log_info` so every entry point shares
+/// one user-facing log format. Lines mirror to stderr for the live terminal
+/// and to `<prefix>.log` when `cohort_log_file_init` has opened it (the
+/// first-class log file the single-sample pipeline already has), so long
+/// cohort runs leave a durable record without re-capturing terminal output.
+/// Progress bars stay stderr-only - the log file holds the clean INFO
+/// record only. File-mirror failures fail soft: losing the log file must
+/// not abort a multi-hour cohort run.
+static COHORT_LOG_FILE: OnceLock<Mutex<BufWriter<File>>> = OnceLock::new();
+
+/// Opens `<prefix>.log` for the current cohort run (2026-12-01, user
+/// request: re-capturing terminal output for long cohort runs is
+/// error-prone, so ciri-assemble now writes the same first-class log file
+/// the single-sample pipeline has). Truncated per run, matching the
+/// overwrite semantics of every other `<prefix>.*` output. Called by the
+/// CLI entry point before the first log line; file-mirror failures fail
+/// soft (stderr keeps flowing) because losing the log file must not abort
+/// a multi-hour cohort run.
+pub(crate) fn cohort_log_file_init(prefix: &str) -> Result<()> {
+    let writer = BufWriter::new(File::create(format!("{}.log", prefix))?);
+    let _ = COHORT_LOG_FILE.set(Mutex::new(writer));
+    Ok(())
+}
+
+pub(crate) fn cohort_log_info(label: &str, msg: &str) {
     let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-    eprintln!("{} [INFO] {:<18}: {}", now, label, msg);
+    let line = format!("{} [INFO] {:<18}: {}", now, label, msg);
+    eprintln!("{}", line);
+    if let Some(writer) = COHORT_LOG_FILE.get() {
+        if let Ok(mut writer) = writer.lock() {
+            let _ = writeln!(writer, "{}", line);
+            let _ = writer.flush();
+        }
+    }
 }
 
 /// Builds a counting progress bar shared by sample ingest, matrix writers and

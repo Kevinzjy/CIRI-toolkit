@@ -6,7 +6,6 @@
 //! read scanning.
 
 use anyhow::{bail, Context, Result};
-use chrono::Local;
 use clap::Parser;
 use rayon::ThreadPoolBuilder;
 use std::collections::HashSet;
@@ -16,7 +15,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::annotation::Annotation;
-use crate::ciri_as::{run_ciri_assemble, CohortAssembleConfig, CohortSampleInput};
+use crate::ciri_as::{
+    cohort_log_file_init, cohort_log_info, run_ciri_assemble, CohortAssembleConfig,
+    CohortSampleInput,
+};
 use crate::fasta::FastaReader;
 
 /// Parsed command-line arguments for `ciri-assemble`.
@@ -66,15 +68,15 @@ pub fn main() -> Result<()> {
             .build_global()?;
     }
     let samples = read_sample_list(&args.sample_list)?;
-    log_stderr(
-        // Parameter header first (ciri ordering): report the reference
-        // FASTA, annotation GTF and inputs before any run-status line.
-        "Reference FASTA",
-        &args.ref_fasta,
-    );
-    log_stderr("Annotation GTF", &args.gtf);
-    log_stderr("Inputs", &args.sample_list);
-    log_stderr(
+    // First-class run log (2026-12-01, user request): every INFO line from
+    // here on mirrors into <prefix>.log so long cohort runs leave a durable
+    // record without re-capturing terminal output. Initialized before the
+    // parameter header so the log captures the full run.
+    cohort_log_file_init(&args.out_prefix)?;
+    cohort_log_info("Reference FASTA", &args.ref_fasta);
+    cohort_log_info("Annotation GTF", &args.gtf);
+    cohort_log_info("Inputs", &args.sample_list);
+    cohort_log_info(
         "Threads",
         &(if args.threads > 0 {
             args.threads.to_string()
@@ -87,7 +89,7 @@ pub fn main() -> Result<()> {
     // fixed cost with no internal progress surface, so stage INFO lines
     // bracket it instead of leaving a silent window at startup.
     // let fasta_started = Instant::now();
-    log_stderr("Loading genome", "Building genome index...");
+    cohort_log_info("Loading genome", "Building genome index...");
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
     // let total_bp: u64 = fasta
@@ -105,7 +107,7 @@ pub fn main() -> Result<()> {
     // );
 
     // let gtf_started = Instant::now();
-    log_stderr("Loading GTF", "Building GTF index...");
+    cohort_log_info("Loading GTF", "Building GTF index...");
     let mut annotation = Annotation::new();
     annotation.read_gtf(&args.gtf)?;
 
@@ -129,14 +131,14 @@ pub fn main() -> Result<()> {
             args.out_prefix, args.out_prefix, args.out_prefix
         )
     };
-    log_stderr(
+    cohort_log_info(
         "Isoform output",
         &format!(
             "{}, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.bedpe, {}.switching.tsv",
             matrix_outputs, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
         ),
     );
-    log_stderr(
+    cohort_log_info(
         "Isoform summary",
         &format!(
             "Assembled {} isoforms ({:.1}% full-length) from {} circRNAs loci",
@@ -149,27 +151,18 @@ pub fn main() -> Result<()> {
             summary.circ_rnas,
         ),
     );
-    log_stderr(
+    cohort_log_info(
         "Isoform summary",
         &format!(
             "Identified {} isoform switching events",
             summary.switching_circ_rnas
         ),
     );
-    log_stderr(
+    cohort_log_info(
         "Total runtime",
         &format!("{:.1}s", run_started.elapsed().as_secs_f64()),
     );
     Ok(())
-}
-
-/// Writes one `timestamp [INFO] label : message` line to stderr.
-///
-/// Mirrors `cli::ciri::log_info` so both entry points share one user-visible
-/// log style; ciri-assemble stays without a `<prefix>.log` file for now.
-fn log_stderr(label: &str, msg: &str) {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-    eprintln!("{} [INFO] {:<18}: {}", now, label, msg);
 }
 
 /// Reads a headerless two-column sample manifest.

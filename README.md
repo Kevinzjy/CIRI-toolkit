@@ -345,38 +345,31 @@ three matrices. Each matrix group stores three 1-D Zarr arrays (`data`,
   assigned no reads to that isoform. Stored zeros are meaningful, so do **not**
   call `eliminate_zeros()` on this matrix.
 
-Read it from Python (`pip install zarr numpy scipy pandas`):
+Read it from Python (`pip install zarr numpy scipy pandas`) with the
+companion loader `scripts/ciri_matrix_zarr_load.py`, which applies the
+absent-cell semantics for you (`bsj`/`ratio` fill 0, `usage` fills NaN for
+unmeasured samples and keeps stored zeros distinct):
 
 ```python
-import numpy as np
-import pandas as pd
-import zarr
-from scipy.sparse import csr_matrix
+import sys
+sys.path.insert(0, "scripts")
+from ciri_matrix_zarr_load import CircMatrixStore
 
-store = zarr.open_group("merged.matrix.zarr", mode="r")
-samples = [s.strip() for s in open("merged.matrix.zarr/samples.tsv")][1:]
-circ = pd.read_csv("merged.matrix.zarr/circRNA.tsv", sep="\t")
-iso = pd.read_csv("merged.matrix.zarr/isoforms.tsv", sep="\t")
-
-def load_csr(group):
-    data = np.asarray(store[f"{group}/data"])
-    indices = np.asarray(store[f"{group}/indices"])
-    indptr = np.asarray(store[f"{group}/indptr"])
-    return csr_matrix((data, indices, indptr), shape=(len(indptr) - 1, len(samples)))
-
-bsj = load_csr("bsj")             # counts; densify with .toarray() on small cohorts
-ratio = load_csr("ratio")
-usage = load_csr("isoform_usage") # keep sparse: stored 0.0 is meaningful
+store = CircMatrixStore("merged.matrix.zarr")
+print(store.summary())
+bsj = store.bsj(dense=True)     # DataFrame; absent cells = 0
+ratio = store.ratio(dense=True)
+usage = store.usage(dense=True) # NaN = not measured; stored 0.0 = unassigned
+per_sample = store.detection_counts()
 ```
 
-`scripts/ciri_matrix_zarr_check.py` in this repository expands and diffs a
-store against the TSV writers if you need to audit a store or convert one back
-to dense text.
+The underlying arrays are plain scipy CSR (`store.group["bsj/data"]`,
+`.../indices`, `.../indptr`) if you prefer to read them without the loader.
 
 ## Test the installation
 
-The [releases page](https://github.com/Kevinzjy/CIRI-toolkit/releases) includes
-`test_data.tar.gz`, a pipeline for a 500 Mb region of chr1. `00_prep.sh`
+The [v0.3.1 release](https://github.com/Kevinzjy/CIRI-toolkit/releases/download/v0.3.1/test_data.tar.gz)
+includes `test_data.tar.gz`, a pipeline for a 500 Mb region of chr1. `00_prep.sh`
 builds the BWA-MEM and minibwa indexes. `01_pipeline.sh` then runs
 `ciri-simulator`, `ciri` (full run, `--continue`, 1st-pass, 2nd-pass, and
 single-end), `ciri-merge`, `ciri-assemble`, and a minibwa mapping test.

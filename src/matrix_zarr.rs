@@ -174,7 +174,18 @@ impl StreamingZarrArray {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let compressed = zstd::stream::encode_all(&self.buf[..], ZSTD_LEVEL)?;
+        // bulk::compress (one-shot) writes the content size into the zstd
+        // frame header, which numcodecs/zstd-python require to decode; the
+        // streaming encoder omits it and would produce chunks the standard
+        // zarr stack cannot read (caught by the python loader on the 883
+        // store, 2026-12-01).
+        // Zarr v2 requires every chunk file to decode to the full declared
+        // chunk length, so a partial tail chunk is zero-padded up to the
+        // grid size before compression; readers clip the tail to the array
+        // shape and the padded zeros never surface in the logical array.
+        debug_assert!(self.buf.len() <= self.chunk_elems * self.elem_size);
+        self.buf.resize(self.chunk_elems * self.elem_size, 0);
+        let compressed = zstd::bulk::compress(&self.buf[..], ZSTD_LEVEL)?;
         // Zarr v2 chunk key for a 1-D array is the bare chunk index.
         fs::write(self.dir.join(self.chunk_index.to_string()), compressed)?;
         self.chunk_index += 1;
@@ -388,6 +399,12 @@ pub(crate) fn read_zarr_array_bytes(dir: &Path) -> Result<(String, Vec<u8>)> {
         "<i8" => 8,
         other => bail!("unsupported dtype {other}"),
     };
+    let shape_elems: usize = meta
+        .split("\"shape\":[")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .and_then(|v| v.parse().ok())
+        .context(".zarray shape missing")?;
     // Chunk files are "0", "1", ... in creation order; decode in order and
     // concatenate. The last chunk may be partial, so decode all files present.
     let mut names: Vec<(usize, PathBuf)> = fs::read_dir(dir)?
@@ -411,6 +428,9 @@ pub(crate) fn read_zarr_array_bytes(dir: &Path) -> Result<(String, Vec<u8>)> {
         }
         bytes.extend_from_slice(&decoded);
     }
+    // Tail chunks are zero-padded to the full grid length (Zarr v2); clip
+    // the concatenation back to the logical array shape before returning.
+    bytes.truncate(shape_elems * elem_size);
     Ok((dtype, bytes))
 }
 
@@ -559,7 +579,9 @@ mod tests {
             let compressed = fs::read(dir.join(idx.to_string())).unwrap();
             chunk_sizes.push(zstd::decode_all(&compressed[..]).unwrap().len() / 4);
         }
-        assert_eq!(chunk_sizes, vec![3, 3, 1]);
+        // Every stored chunk decodes to the full grid length; the tail is
+        // zero-padded (readers clip it to the logical shape).
+        assert_eq!(chunk_sizes, vec![3, 3, 3]);
         let meta = fs::read_to_string(dir.join(".zarray")).unwrap();
         assert!(meta.contains("\"shape\":[7]"));
         assert!(meta.contains("\"chunks\":[3]"));

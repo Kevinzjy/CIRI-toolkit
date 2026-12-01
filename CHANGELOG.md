@@ -7,6 +7,34 @@ The format is based on Keep a Changelog, adapted to the current release flow of
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-01
+
+### Fixed
+- Fixed the `--zarr` matrix store so standard zarr tooling can read it:
+  chunks are now compressed with one-shot zstd frames that carry the
+  content size (v0.3.1's streaming frames omitted it, so zarr-python /
+  numcodecs failed to decode), and partial tail chunks are zero-padded to
+  the full declared chunk length as Zarr v2 requires. Stores written by
+  v0.3.1 need to be regenerated with v0.3.2.
+
+### Added
+- `ciri-assemble` now writes `<prefix>.log`: every INFO line (parameter
+  header through Total runtime) mirrors from stderr into the log file
+  (truncated per run; progress bars stay stderr-only), so long cohort runs
+  leave a durable record without re-capturing terminal output.
+
+### Changed
+- The per-bin >=10s EM timing log moved behind `CIRI_PROFILE_COHORT_EM=1`:
+  at cohort scale most bins exceed the threshold and logging every
+  completion was noise; the log remains available for tail-straggler
+  diagnosis.
+- `scripts/ciri_matrix_zarr_load.py` (analysis loader, decision recorded
+  2026-12-01) replaces `scripts/ciri_matrix_zarr_check.py`: a
+  `CircMatrixStore` wrapper that applies the absent-cell semantics
+  (bsj/ratio fill 0; usage densifies with NaN for unmeasured samples while
+  stored 0.0 stays distinct), plus detection counts, locus totals and a
+  store summary.
+
 ## [0.3.1] - 2026-12-01
 
 ### Added
