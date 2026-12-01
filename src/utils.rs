@@ -721,7 +721,7 @@ pub fn bam_shard_count(file_len: usize, requested_threads: usize) -> usize {
     if let Ok(bytes) = std::env::var("CIRI_SHARD_BYTES") {
         if let Ok(bytes) = bytes.parse::<usize>() {
             if bytes > 0 {
-                return file_len.div_ceil(bytes).max(1).min(8192);
+                return file_len.div_ceil(bytes).clamp(1, 8192);
             }
         }
     }
@@ -730,7 +730,7 @@ pub fn bam_shard_count(file_len: usize, requested_threads: usize) -> usize {
     let by_64m = file_len.div_ceil(64 * 1024 * 1024);
     let shards = by_threads.max(by_64m);
     let by_floor = (file_len / MIN_BAM_SHARD_BYTES).max(1);
-    shards.min(by_floor).max(1).min(8192)
+    shards.min(by_floor).clamp(1, 8192)
 }
 
 #[cfg(test)]

@@ -2,85 +2,57 @@
 
 `CIRI-toolkit` is a high-performance circRNA detection and isoform reconstruction toolkit for large-scale transcriptome data. It provides CIRI3-compatible BSJ detection, read-level circRNA segment reconstruction, high-confidence isoform sequence output, and IGV-ready review tracks.
 
-## Performance Benchmarking
+## Performance
 
-Benchmark dataset: ~80 GB BAM file (~300 GB SAM).
+On one ~80 GB BAM (about 300 GB as SAM):
 
-| Tool / workflow | Output scope | Runtime |
+| Tool | Result | Runtime |
 |---|---|---:|
 | CIRI3 | BSJ detection | ~80 min |
-| CIRI-toolkit | BSJ detection + isoform reconstruction | ~11.5 min |
+| CIRI-toolkit | BSJ detection and isoform reconstruction | ~11.5 min |
 
 ## Prerequisites
 
 - Rust >= 1.85.0 if building from source
 - GCC >= 5
 - `pigz` or `gzip`
-- `samtools` in `PATH`, or set `SAMTOOLS=/path/to/samtools`
+- `samtools` on `PATH`, or set `SAMTOOLS=/path/to/samtools`
 
 ## Installation
 
-The recommended installation method is Cargo:
+From crates.io:
 
 ```bash
 # Install Rust first if needed.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
-# Install CIRI-toolkit from crates.io.
 cargo install ciri-toolkit
 ```
 
-Alternatively, you can download the prebuilt Linux x86-64 static binaries from
-the [GitHub release page](https://github.com/Kevinzjy/CIRI-toolkit/releases)
-and verify them with the attached `.sha256` checksum. The binaries are
-musl-linked against the generic x86-64 CPU baseline and do not require the
-host glibc, so they run on older distributions such as CentOS 7 without
-Docker. Or build CIRI-toolkit from source:
+Linux x86-64 static binaries are on the
+[GitHub releases page](https://github.com/Kevinzjy/CIRI-toolkit/releases).
+To build from source:
 
 ```bash
-git clone https://gitee.com/rna-lab/CIRI-toolkit.git
+git clone https://github.com/Kevinzjy/CIRI-toolkit.git
 cd CIRI-toolkit
 cargo build --release
 
-# Run the compiled binary
 ./target/release/ciri --help
 ```
 
-### Linux x86-64 static binaries
+## Quick start
 
-Prebuilt Linux x86-64 static binaries are attached to each [GitHub
-release](https://github.com/Kevinzjy/CIRI-toolkit/releases). Download and
-verify a release tarball:
-
-```bash
-sha256sum -c ciri-toolkit-*-linux-x86_64-musl.tar.gz.sha256
-tar -xzf ciri-toolkit-*-linux-x86_64-musl.tar.gz
-./ciri --help
-```
-
-The binaries target the generic x86-64 CPU baseline and do not require the host
-glibc, so they are suitable for older distributions such as CentOS 7. Docker is
-not needed to run them. `samtools` remains a runtime dependency for BAM input,
-and `ciri-simulator` uses `pigz` when available and otherwise falls back to
-`gzip`.
-
-To reproduce the release package on an x86-64 host with Docker:
-
-```bash
-cd docker
-make package
-```
-
-`make package` writes the tarball under `docker/dist/`; the release workflow
-also attaches a SHA-256 checksum. See `docker/README.md` for verification
-details.
-
-## Quick Start
+Single-sample run:
 
 ```bash
 # Step 1. Align reads with BWA-MEM and write a BAM file.
-# NOTE: BAM must **NOT** be coordinate-sorted.
+# The BAM must stay in read-name order. Do not coordinate-sort it.
 bwa mem -t <threads> -T 19 <bwa_index> <R1.fastq.gz> <R2.fastq.gz> \
+  | samtools view -bS -@ <threads> -o <bam_file> -
+
+# Or use minibwa (about 3-4x faster than BWA).
+minibwa map -t <threads> -x sr --adap=no -m19 -s19 <bwa_index> <R1.fastq.gz> <R2.fastq.gz> \
   | samtools view -bS -@ <threads> -o <bam_file> -
 
 # Step 2. Run CIRI-toolkit.
@@ -92,16 +64,26 @@ ciri \
   -t <threads>
 ```
 
-**Mapper note:** BWA-MEM is the recommended default for production runs.
-Do not use minibwa by default: current real-data use shows only limited
-runtime savings and lower sensitivity than BWA. Keep it for explicit mapper
-evaluation only.
+Use BWA-MEM when you need BSJ calls that match CIRI3. minibwa is faster, but
+its alignments can shift BSJ results slightly.
 
-**CIRI3 comparison note:** the command above uses the CIRI-toolkit downstream
-defaults (`-s 0 --min-span 50`), not CIRI3's stricter default result policy.
-See [Default differences from CIRI3](#default-differences-from-ciri3).
+### Differences from CIRI3
 
-## Usage
+Detection uses the same BSJ, Scan2 rescue, and Summary stringency strategy as
+CIRI3. The default filters are looser (`-s 0 --min-span 50`), so short and
+low-stringency candidates stay available for segment and isoform
+reconstruction. Only these filters differ:
+
+| Parameter | CIRI-toolkit default | CIRI3 default |
+|---|---:|---:|
+| Stringency | `-s 0` | `-S 2` |
+| Minimum circRNA span | `--min-span 50` | `-Min 140` |
+
+By default, CIRI-toolkit reports extra short-span candidates relative to
+CIRI3. For a head-to-head comparison with the same filters, the circRNA,
+BSJ, and FSJ calls matched the CIRI3 `-S 0 -Min 50` run completely.
+
+### `ciri` usage
 
 ```text
 CIRI-toolkit: fast circRNA detection and isoform reconstruction
@@ -137,50 +119,26 @@ Debugging arguments:
   -v, --version                   Print version
 ```
 
-### Default differences from CIRI3
+### `ciri` Outputs
 
-CIRI-toolkit keeps the CIRI3 BSJ detection, Scan2 rescue, and Summary
-stringency formulas, but its command-line defaults are intentionally relaxed to
-retain candidates for downstream segment and isoform reconstruction. This is an
-interface-level policy difference; it applies to the complete BWA workflow.
+Main outputs: `*.out` (detected BSJs), `*.isoforms.gtf` (all assembled isoforms), and `*.isoforms.mature.fa` (full-length isoform sequences).
 
-| Policy | CIRI-toolkit default | CIRI3 default |
-|---|---:|---:|
-| Stringency | `-s 0` | `-S 2` |
-| Minimum circRNA span | `--min-span 50` | `-Min 140` |
+| Output | Note |
+|---|---|
+| `<prefix>.out` | circRNA result table in the CIRI3-compatible format
+| `<prefix>.bsj` | mate-level BSJ read evidence for debugging
+| `<prefix>.segments` | read-level BSJ, backward, and outward alignments
+| `<prefix>.isoforms.gtf` | assembled circRNA structure in GTF format. Each `circRNA` feature represents one circRNA locus, and `transcript` and `exon` features represent circRNA isoforms and exons.
+| `<prefix>.isoforms.all.fa` | sequences of all assembled circRNA isoforms
+| `<prefix>.isoforms.mature.fa` | sequences of high-confidence circRNA isoforms (see [Isoform assembly levels](#isoform-assembly-levels))
+| `<prefix>.isoforms.usage.tsv` | per-isoform usage matrix
+| `<prefix>.bedpe` | IGV track of circRNA loci
+| `<prefix>.segments.bam` | IGV track for visualizing BSJ read alignments
+| `<prefix>.log` | run log |
 
-Therefore, do not compare default CIRI-toolkit output directly with default
-CIRI3 output. Use the following mapping:
+#### `.out` Format
 
-- CIRI3 default result policy: add `-s 2 --min-span 140`.
-- Explicit CIRI3 `-S 0` comparison: still add `--min-span 140` (for example,
-  `-s 0 --min-span 140`).
-- Downstream segment/isoform discovery: keep `-s 0` and choose `--min-span`
-  according to the desired candidate-retention policy.
-
-As a concrete real-data example, RNA015434_S1 showed many Rust-only short-span
-candidates when comparing CIRI-toolkit `--min-span 50` with CIRI3 `-Min 140`.
-With `-s 0 --min-span 140`, circRNA, BSJ, and FSJ results reached 100% parity
-against the explicit CIRI3 `-S 0` run.
-
-## Outputs
-
-The main output files are:
-
-- `<prefix>.out`: CIRI3-compatible circRNA result table
-- `<prefix>.bsj`: mate-level BSJ evidence display used for review/debugging
-- `<prefix>.segments`: read-level BSJ/backward/outward segments
-- `<prefix>.isoforms.gtf`: circRNA isoform audit table for all expressed candidates; one gene-level `circRNA` row per locus plus `transcript`/`exon` rows per candidate isoform (ranked by EM usage, `.iso1` = EM major). `transcript` rows carry isoform-level attributes (`gene_id`, `transcript_id`, `source_gene_id`, `type`, `evidence`, `weakness`, `score`, `bsj_reads`, `weight`, `exon_count`, `isoform_len`, `low_confidence_junctions`); `exon` rows carry per-exon evidence (`gene_id`, `transcript_id`, `exon_class`, `exon_reads`, `exon_cov`, `exon_boundary`, `exon_number`)
-- `<prefix>.isoforms.all.fa`: all expressed candidate isoform sequences; FASTA IDs use `<circRNA_id>.isoN` and headers keep compact sequence/filter fields such as `type`, `evidence`, `len`, and `cirexon`
-- `<prefix>.isoforms.mature.fa`: sequence-ready subset (reliability-ladder tiers 1-4 with nonzero EM usage) of the above, intended for downstream functional annotation; renamed from `passed.fa` on 2026-11-27
-- `<prefix>.isoforms.usage.tsv`: per-isoform EM usage (`circRNA_id`, `isoform_id`, `usage`)
-- `<prefix>.bedpe`: IGV-compatible BSJ anchor track; regenerated at the isoform stage as the pseudo-all review track (locus BSJ arcs plus one internal-junction arc per candidate isoform, filterable by isoform name)
-- `<prefix>.segments.bam` and `<prefix>.segments.bam.bai`: IGV-compatible segment alignments
-- `<prefix>.log`: run log
-
-### `.out` Format
-
-`<prefix>.out` uses the CIRI3-compatible 13-column format:
+`<prefix>.out` uses the CIRI2/CIRI3-compatible 13-column format:
 
 ```text
 1.  circRNA_ID
@@ -198,161 +156,181 @@ The main output files are:
 13. Score
 ```
 
-### Full-length isoform sequence assembly
+#### `.fa` circRNA isoform outputs
 
-`<prefix>.isoforms.all.fa` contains every expressed candidate isoform, and
-`<prefix>.isoforms.mature.fa` keeps the sequence-ready subset: reliability
-ladder tiers 1-4 (`type=mature`) with nonzero EM usage. Each isoform carries
-an 8-tier reliability ladder in its `evidence` attribute
-(`1_all_phased_junc` / `2_unphased_junc` / `3_ref_guided_exon` /
-`4_single_gapped_exon` are `mature`; `5_high_cov_iso` / `6_mid_cov_iso` /
-`7_low_cov_iso` / `8_zero_cov_exon` stay `estimate`). The FASTA header
-includes `type` and `evidence` fields so users can choose a filtering strategy
-that matches the tolerance of their downstream analysis.
+`<prefix>.isoforms.mature.fa` contains full-length assembled circRNA isoform
+sequences for downstream sequence-based functional analysis. `<prefix>.isoforms.all.fa`
+includes both full-length and low-confidence isoforms. FASTA IDs are
+`<circRNA_id>.isoN`. Headers include `type`, `evidence`, `len`, and `cirexon`,
+so you can filter further for your own analysis.
 
-Recommended filtering criteria:
+##### Isoform assembly levels
 
-- For the highest-confidence sequence set, use `<prefix>.isoforms.mature.fa`;
-  it keeps only `type=mature` records. The mature gate requires no
-  `ambiguous_exon` (unresolved long block), no `unconfident_long_exon`
-  (giant low-coverage unannotated long exon), and every exon read-covered
-  (no `ref_only` exon class). Coverage never promotes an estimate into
-  `mature`.
-- For a recall-oriented set, start from `<prefix>.isoforms.all.fa` and include
-  `type=estimate` records; coverage grades (`5_high_cov_iso` >= 50%) indicate
-  broadly covered chains whose structure still failed the mature gate.
-- Records containing `ambiguous_exon` or `unconfident_long_exon` evidence
-  suffixes stay in `all.fa` to preserve recall, but should be treated as
-  lower-confidence candidates in sequence-sensitive downstream analyses.
+BSJ reads, backward reads (BSJ-like reads whose precise junction site cannot
+be determined), and outward reads (non-linear circRNA reads that do not span
+the BSJ) are integrated to construct gene-level splice graphs. Only BSJ and
+backward reads are then used to phase flanking junctions, while outward reads
+add weak junction evidence only when at least two outward supporting reads are
+detected. Exon chains are assembled into circRNA isoforms by a heuristic method
+and quantified with an EM strategy. An `evidence` label is assigned to each
+isoform based on how it was assembled:
 
-### How exons and isoform classes are determined
+| Type | Level | Usage |
+| - | - | - |
+| Mature | **`1_all_phased_junc`** | Every adjacent junction and the BSJ boundaries are phased by supporting read pairs. The assembled isoform has no internal gap >70 bp.
+| Mature | **`2_unphased_junc`** | Every junction is supported by circular read pairs, but some adjacent junctions are not phased on the same read. The assembled isoform has no internal gap >70 bp.
+| Mature | **`3_ref_guided_exon`** | Some junction boundaries are taken from the GTF annotation (`low_confidence_junctions > 0`). All exons are still covered by circular reads. The assembled isoform has no internal gap >70 bp.
+| Mature | **`4_single_gapped_exon`** | Single-exon circRNA in which most bases are supported by circular reads, but the exon has an internal gap >70 bp. The full-length sequence can still be strongly supported.
 
-Isoform chains are assembled from read-supported splice junctions
-(BSJ-phased and circular backward junctions; an outward internal junction also
-contributes weak structural evidence only when supported by at least two
-outward reads), graded by an 8-tier reliability ladder (2026-11-27):
+Specifically, some exons could be chosen only from annotated exon chains
+(`8_zero_cov_exon`), but no circular reads support their inclusion or skipping.
+Other exons have internal gaps >70 bp with no spanning reads, which may contain
+undetected internal junctions. These low-confidence isoforms are categorized by
+full-length base coverage:
 
-1. **`1_all_phased_junc`** (`mature`) — every junction (including the implicit
-   BSJ boundaries) is covered by read-chain phasing.
-2. **`2_unphased_junc`** (`mature`) — every internal junction has circular
-   read support (`low_confidence_junctions=0`) but adjacent-junction
-   co-occurrence (phasing) is missing.
-3. **`3_ref_guided_exon`** (`mature`) — some connections are
-   annotation-inferred (`low_confidence_junctions>0`); exons stay
-   read-covered.
-4. **`4_single_gapped_exon`** (`mature`) — a single exon with read coverage
-   but no gap-free tiling proof; the interior may still hide junctions.
-5-8. **`5_high_cov_iso` / `6_mid_cov_iso` / `7_low_cov_iso` /
-   `8_zero_cov_exon`** (`estimate`) — the structural gate failed (an
-   unresolved long block, a giant low-coverage unannotated long exon, or a
-   zero-coverage exon); tiers 5-7 grade the isoform aggregate coverage
-   (>=50% / 10-50% / <10%) and tier 8 fires when any exon has no read
-   coverage at all. Coverage never promotes an estimate into `mature`.
+| Type | Level | Usage |
+| - | - | - |
+| Estimate | **`5_high_cov_iso`** | At least 50% of the bases are covered.
+| Estimate | **`6_mid_cov_iso`** | 10–50% of the bases are covered.
+| Estimate | **`7_low_cov_iso`** | Less than 10% of the bases are covered.
+| Estimate | **`8_zero_cov_exon`** | A low-confidence isoform is placed at this level once at least one exon has no supporting circular read. 
 
-Per-exon evidence lives on the `exon` rows: `exon_class`
-(`ref_only` / `unresolved_long_exon` / `weak_long_exon` / `gapped_exon` /
-`5p|3p|both_ref_corrected` / `assembled`, worst-first), `exon_reads`
-(read-evidence weight), `exon_cov` (covered fraction 0-1), and
-`exon_boundary` (left+right over `bsj` / `junc` / `ref` / `open`).
+### `.gtf` Outputs
 
-**`weak_long_exon`** marks exons longer than 2 kb that no single GENCODE exon
-fully contains, in isoforms whose aggregate `score` is below 10% — i.e. a
-novel long exon that neither annotation knows nor reads cover. The
-score < 10% condition is evaluated at the ISOFORM level (the same threshold
-as the `unconfident_long_exon` gate), not per exon; the exon rows themselves
-carry `exon_cov` so per-exon coverage is still visible.
+`<prefix>.isoforms.gtf` records circRNA loci, circRNA isoforms and 
+circular exons in a standard GTF file.
 
-Mature tiers deliberately ignore coverage: junction-level proof (tiers 1-2)
-and a complete read-covered chain (tiers 3-4) are the maturity contract. On
-the circAtlas hg38 benchmark the mature-locus ratio (83.1%) matches
-CIRI-full's own mature proportion (83.7%).
+`circRNA` features:
 
-### `<prefix>.isoforms.gtf` audit attributes
+- `gene_id`: locus ID, `chr:start|end`
+- `source_gene_id`, `gene_name`, `gene_type`: host gene; `NA` if unannotated
+- `circ_type`: genomic class of the locus
+- `bsj_reads`: junction reads reported for this locus
+- `isoform_count`: number of expressed isoforms
+- `level`: `1` if every isoform is mature, `2` if at least one mature isoform
+  is detected, `3` if no mature isoform is assembled
 
-The GTF uses a gene/transcript hierarchy: one `circRNA` row per locus
-(gene-level) and one `transcript` row plus `exon` rows per candidate isoform.
+`transcript` features:
 
-`circRNA` row attributes:
+- `type`: `mature` (evidence level 1–4) or `estimate` (evidence level 5–8)
+- `evidence`: [evidence-level tag](#isoform-assembly-levels)
+- `score`: percentage of bases covered by read segments (0–100)
+- `bsj_reads`, `weight`: estimated BSJ reads for this isoform
+- `weakness`: weakest edge on the chosen path, kept for debugging
+- `exon_count`: number of exons
+- `isoform_len`: length of the isoform
+- `low_confidence_junctions`: internal junctions with no BSJ or backward
+  read support
 
-- `gene_id` — circRNA locus ID (`chr:start|end`); `source_gene_id`,
-  `gene_name`, `gene_type` — host-gene annotation (NA when unannotated);
-- `circ_type` — locus genomic classification; `bsj_reads` — Summary junction
-  reads at this locus; `isoform_count` — number of expressed isoforms;
-- `level` — per-locus confidence tier: `1` every isoform is `mature`, `2` at
-  least one isoform is a trusted estimate (would pass the FASTA gate), `3`
-  otherwise.
+`exon` features: 
 
-`transcript` row attributes (isoform level):
+- `exon_reads`: weighted read support for this exon. A value near 0 means there is no overlapping segment.
+- `exon_cov`: fraction of the exon whose bases are detected by any aligned
+  segment (0–1), using the same covered-base interval-union semantics as `score`
+- `exon_boundary`: sources of the left and right boundaries. `bsj` comes from the
+  circRNA BSJ site, `junc` is a read-supported junction, `ref` is an annotated
+  boundary, and `pad` means the exon has internal gaps but is extended to the
+  flanking BSJ sites. An internal junction can still fall inside these exons.
+- `exon_class` records the exon evidence level:
 
-- `type` — `mature` (ladder tiers 1-4) or `estimate` (tiers 5-8);
-- `evidence` — first token is the tier label (number + explanation, see the
-  ladder above); comma-separated suffixes are exon-level structural flags
-  (`ambiguous_exon` = an unresolvable long block,
-  `unconfident_long_exon` = a >2kb unannotated long exon under 10% coverage);
-- `score` — percent of the isoform length covered by read segments (0-100);
-- `bsj_reads` / `weight` — EM expected BSJ reads of this isoform;
-  `weakness` — weakest edge support on the selected path (audit-only);
-- `exon_count`, `isoform_len` — structural summary;
-- `low_confidence_junctions` — number of internal junctions without any
-  BSJ/backward read support (±3bp tolerance); 0 for tiers 1/2/4, >0 for
-  tier 3 and estimates. Audit-only: attributes do not influence assembly.
+| Exon class | Exon boundaries | Base coverage |
+| - | - | - |
+| `full_assembled` | Direct evidence from circular reads | No internal gap >70 bp |
+| `full_annotated` | Inferred from gene annotation | No internal gap >70 bp |
+| `gapped_assembled` | Direct evidence from circular reads | Has an internal gap >70 bp |
+| `gapped_annotated` | Inferred from gene annotation | Has an internal gap >70 bp |
+| `ref_only` | Inferred from gene annotation | No supporting reads (inferred from annotated exon chains; only present in `estimate` isoforms) |
 
-`exon` row attributes (per-exon level, 2026-11-27):
+Users can further judge each exon's confidence from its coverage (`exon_cov`) and
+length (`exon_len`), and filter for suspiciously long exons that lack enough evidence.
 
-- `exon_class` — worst-first evidence label: `ref_only` (no read evidence;
-  annotation projection alone), `unresolved_long_exon` (retained block whose
-  interior could not be explained by reads or annotation), `weak_long_exon`
-  (>2kb, no full GENCODE containment, isoform `score` < 10%), `gapped_exon`
-  (covered fraction < 1.0 — any uncovered base), `5p_ref_corrected` / `3p_ref_corrected` /
-  `both_ref_corrected` (fully covered but at least one boundary is
-  annotation-derived; strand decides which genomic side is 5'), or
-  `assembled` (every base covered, read-proven boundaries);
-- `exon_reads` — per-exon read-evidence weight (≈0 = no overlapping segment);
-- `exon_cov` — covered fraction of the exon (0-1, same weighting as `score`);
-- `exon_boundary` — left+right boundary provenance over `bsj` (circRNA
-  anchor), `junc` (read-supported junction), `ref` (annotation boundary),
-  `open` (coverage-defined truncation; true end unknown).
+## Multi-sample analysis
 
-`mature.fa` admission: ladder tiers 1-4 (`type=mature`) pass when expressed;
-tiers 5-8 never pass, regardless of coverage. All written isoforms already
-carry nonzero EM usage.
-
-## Multi-sample integration
-
-For multi-sample integrated analysis, `ciri` provides a two-pass
-workflow:
+CIRI-toolkit uses a two-pass scan to improve full-length assembly. BSJ sites from
+all samples are first merged. Backward reads (BSJ-like reads without a precise BSJ
+site) and outward reads (circular reads that do not span the BSJ) are then recovered
+at each BSJ locus, even when that sample has no BSJ reads. Finally, `ciri-assemble`
+uses BSJ, backward, and outward read pairs from all samples to assemble full-length
+isoforms, which substantially improves assembly performance over the original
+`CIRI-full` strategy.
 
 ```bash
-# Run the first pass: BSJ detection
+# Pass 1. Detect BSJ sites. This writes only <prefix>.out.
 ciri -i sample1.bam -o sample1_1st_pass -r ref.fa -a annotation.gtf -s 0 --1st-pass
 ciri -i sample2.bam -o sample2_1st_pass -r ref.fa -a annotation.gtf -s 0 --1st-pass
 
-# Merge detected BSJ sites
+# Union the BSJ sites into one catalog.
 ciri-merge -i sample1_1st_pass.out sample2_1st_pass.out -o 1st_pass.bed
 
-# Run the second pass: segment detection
+# Pass 2. Recount every sample against that catalog.
 ciri -i sample1.bam -o sample1_2nd_pass -r ref.fa -a annotation.gtf --circ 1st_pass.bed -s 0 --2nd-pass
 ciri -i sample2.bam -o sample2_2nd_pass -r ref.fa -a annotation.gtf --circ 1st_pass.bed -s 0 --2nd-pass
 
-# Prepare the sample list
+# Sample list: sample name, then the pass-2 prefix.
 printf "sample1\tsample1_2nd_pass\n" > sample_list.tsv
 printf "sample2\tsample2_2nd_pass\n" >> sample_list.tsv
 
-# Integrated assembly of circRNA isoforms
-ciri-assemble -i sample_list.tsv -o merged -r ref.fa -a annotation.gtf
+# Assemble isoforms across the cohort.
+ciri-assemble -i sample_list.tsv -o merged -r ref.fa -a annotation.gtf -t 16
 ```
 
-The final `merged.isoforms.all.fa` / `merged.isoforms.mature.fa` and
-`merged.isoforms.gtf` contain co-assembled isoform structures and sequences
-(`merged.isoforms.usage.tsv` carries per-sample EM usage, `merged.bedpe` the
-pseudo-all review track). Isoform reconstruction and multi-sample assembly currently
-run with the EM quantification loop parallelized across BSJ loci
-(deterministic, order-preserving execution; sample ingest currently runs
-serially). This stage is fast on current validation datasets.
+`ciri-assemble` writes `merged.bedpe`, `merged.isoforms.gtf`,
+`merged.isoforms.all.fa`, and `merged.isoforms.mature.fa`, in the same form as
+the single-sample analysis. The additional files `merged.bsj.tsv`,
+`merged.ratio.tsv`, and `merged.isoforms.usage.tsv` report per-sample BSJ read
+counts, junction ratios, and isoform usage. `merged.switching.tsv` also records
+isoform switching events and the covariance of each isoform's usage.
 
-## Generate simulation datasets with `ciri-simulator`
+### `ciri-assemble` options
 
-CIRI-toolkit also includes `ciri-simulator`, which generates paired-end circRNA reads and structured truth tables from a reference genome and annotation.
+```bash
+Integrative assemble of circRNA isoforms from multi-sample segments
+
+Usage: ciri-assemble [OPTIONS] --in <SAMPLE_LIST> --out <OUT_PREFIX> --ref <REF_FASTA> --anno <GTF>
+
+Options:
+  -i, --in <SAMPLE_LIST>   Sample list TSV
+  -o, --out <OUT_PREFIX>   Output prefix
+  -r, --ref <REF_FASTA>    Reference genome FASTA
+  -a, --anno <GTF>         GTF annotation file
+  -t, --threads <THREADS>  Number of parallel worker threads (0 = auto) [default: 0]
+  -h, --help               Print help
+  -V, --version            Print version
+```
+
+## Test the installation
+
+The [releases page](https://github.com/Kevinzjy/CIRI-toolkit/releases) includes
+`test_data.tar.gz`, a pipeline for a 500 Mb region of chr1. `00_prep.sh`
+builds the BWA-MEM and minibwa indexes. `01_pipeline.sh` then runs
+`ciri-simulator`, `ciri` (full run, `--continue`, 1st-pass, 2nd-pass, and
+single-end), `ciri-merge`, `ciri-assemble`, and a minibwa mapping test.
+
+```bash
+# 1. Extract the test data into the source checkout's tests/ directory.
+#    The pipeline runs `cargo run --release`, so tests/ must stay inside
+#    the checkout, with Cargo.toml in its parent directory.
+cd /path/to/CIRI-toolkit/tests
+tar zxvf /path/to/test_data.tar.gz
+
+# 2. Build the chr1 indexes (BWA-MEM and minibwa).
+sh 00_prep.sh
+
+# 3. Run the full test pipeline.
+sh 01_pipeline.sh
+```
+
+You need `bwa`, `minibwa`, and `samtools` on `PATH`, plus a local Rust
+toolchain.
+
+Results go to `tests/run/`: `run/two_sample/` is the isoform-switching
+example, and `run/ciri_long/` is the CIRI-long catalog example. To start
+over, run `rm -rf tests/run`.
+
+## Simulate reads
+
+`ciri-simulator` writes paired-end reads and simulated truth from a 
+reference genome and annotation.
 
 ```bash
 ciri-simulator \
@@ -366,16 +344,15 @@ ciri-simulator \
   --seed 5
 ```
 
-Simulator outputs:
+Each run writes:
 
-- `<prefix>_1.fq.gz` and `<prefix>_2.fq.gz`: simulated paired-end reads
-- `<prefix>.annotation.gtf`: masked linear annotation for de novo evaluation
-- `<prefix>.isoforms.tsv`: isoform-level truth table
-- `<prefix>.reads.tsv`: read-pair-level truth table
+- `<prefix>_1.fq.gz`, `<prefix>_2.fq.gz`: paired-end reads
+- `<prefix>.annotation.gtf`: linear annotation with circRNA exons masked, for de novo evaluation
+- `<prefix>.isoforms.tsv`: simulated isoform truth 
+- `<prefix>.reads.tsv`: simulated read-pair truth
 
-To generate a matched two-sample fixture with shared circRNA/isoform structures
-and controlled major isoform switching, pass two output prefixes and set
-`--switching-event`:
+To simulate two samples that share the same BSJ sites but undergo major
+isoform switching, pass two prefixes and set `--switching-event`:
 
 ```bash
 ciri-simulator \
@@ -388,16 +365,33 @@ ciri-simulator \
   --switching-event 200
 ```
 
-The simulator writes the normal per-sample FASTQ/truth files for each prefix.
-It also writes `<sample1>.usage.tsv` and `<sample2>.usage.tsv` with per-sample
-isoform usage truth.
+Each prefix gets its own FASTQ, simulation answers, and `<prefix>.usage.tsv`
+that contains the sample's relative isoform usage.
 
-### CIRI-long mode: expression-weighted multi-isoform simulation
+### CIRI-long mode
 
-For realistic multi-isoform benchmarks driven by real CIRI-long data, pass
-`--ciri-long <GTF>` with a CIRI-long-derived circRNA annotation GTF (generated
-by `scripts/collapse_info_to_circ_gtf.py`). The GTF's `bsj_reads` attribute
-provides per-locus expression weighting, replacing uniform `--circ-coverage`.
+`ciri-simulator` can also simulate circRNA isoforms from a reference circRNA
+GTF. Convert that GTF from CIRI-long collapse output with
+`scripts/collapse_info_to_circ_gtf.py`. The `bsj_reads` attribute sets
+per-locus expression instead of a uniform `--circ-coverage`.
+
+Convert CIRI-long `collapse.info` into the circRNA catalog GTF:
+
+```bash
+python3 scripts/collapse_info_to_circ_gtf.py \
+  --collapse-info <collapse_info_path> \
+  --out <circ_catalog_gtf> \
+  --min-bsj-reads 3 \
+  --require-canonical-known
+```
+
+| Option | Meaning |
+|---|---|
+| `--collapse-info` | CIRI-long `collapse.info` file (tab-separated, column 6 = BSJ read count) |
+| `--out` | Output circRNA catalog GTF for `ciri-simulator --ciri-long` |
+| `--min-bsj-reads` | Minimum junction-read count to keep a locus (default: keep all) |
+| `--chrom` | Optional chromosome filter (e.g. `chr1` for quick testing) |
+| `--require-canonical-known` | Restrict to canonical AG-GT/AG-GC/AC-AT/AT-AC motifs |
 
 ```bash
 ciri-simulator \
@@ -412,14 +406,14 @@ ciri-simulator \
   -o sim_24g
 ```
 
-| Parameter | Description |
+| Option | Meaning |
 |---|---|
-| `--ciri-long <GTF>` | CIRI-long-derived circ GTF with exon structure and `bsj_reads` attribute |
-| `--bsj-fraction <FLOAT>` | Target BSJ read-pair fraction of total pairs (e.g., 0.01 = 1%); auto-computes per-locus coverage scaling |
-| `--total-size <SIZE>` | Total sequencing output per sample (e.g., `24G` = 24 Gbp); auto-fills linear background |
-| `--multi-isoform-ratio <FLOAT>` | Fraction of loci to expand with synthetic alternative isoforms (0.0–1.0) |
-| `--max-isoforms <N>` | Maximum total isoforms per locus (including major; default 4) |
-| `--allow-novel-loci` | Allow circ loci that match no annotation gene as novel circRNA loci |
-| `--no-shuffle` | Disable output read shuffling (default: shuffled for realistic interleaving) |
+| `--ciri-long <GTF>` | CIRI-long circRNA GTF with exon structure and `bsj_reads` |
+| `--bsj-fraction <FLOAT>` | Target share of read pairs that cross a BSJ (0.01 = 1%). Per-locus coverage is scaled to hit this share |
+| `--total-size <SIZE>` | Total bases per sample (`24G` = 24 Gbp). Linear background is filled in to reach it |
+| `--multi-isoform-ratio <FLOAT>` | Fraction of loci that gain synthetic alternative isoforms (0.0–1.0) |
+| `--max-isoforms <N>` | Maximum isoforms per locus, including the major isoform (default 4) |
+| `--allow-novel-loci` | Keep circRNA loci that match no annotated gene |
+| `--no-shuffle` | Write reads in generation order. By default they are shuffled |
 
-Output: `<prefix>_1.fq.gz` / `<prefix>_2.fq.gz` + `.annotation.gtf` + `.isoforms.tsv` + `.reads.tsv`.
+Output files are the same as a standard simulation run.

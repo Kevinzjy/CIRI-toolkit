@@ -588,7 +588,7 @@ pub(crate) fn advise_dontneed(mmap: &Mmap, offset: usize, len: usize) {
     }
     let page_size = 4096usize;
     let aligned_offset = (offset / page_size) * page_size;
-    let aligned_len = ((offset + len + page_size - 1) / page_size) * page_size - aligned_offset;
+    let aligned_len = (offset + len).div_ceil(page_size) * page_size - aligned_offset;
     unsafe {
         // SAFETY: `aligned_offset` and `aligned_len` are page-aligned within the
         // live mmap, and `madvise` only receives a non-mutating cache hint.
@@ -951,13 +951,11 @@ impl Scan2 {
             self.scan1_ids.insert(p[0].to_string());
             let chr = p[payload_start + 2].to_string();
             let site_infor = p[payload_start + 3..].join("\t");
-            let seen = chr_circ_site_seen
-                .entry(chr.clone())
-                .or_insert_with(HashSet::new);
+            let seen = chr_circ_site_seen.entry(chr.clone()).or_default();
             if seen.insert(site_infor.clone()) {
                 chr_circ_site_insertion
                     .entry(chr)
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(site_infor);
             }
         }
@@ -990,7 +988,7 @@ impl Scan2 {
                         .or_insert(0);
                     self.index1
                         .entry(chr.clone())
-                        .or_insert_with(Vec::new)
+                        .or_default()
                         .push(CandidateBreakpoint {
                             site: site1,
                             order: order_counter,
@@ -998,7 +996,7 @@ impl Scan2 {
                         });
                     self.index2
                         .entry(chr.clone())
-                        .or_insert_with(Vec::new)
+                        .or_default()
                         .push(CandidateBreakpoint {
                             site: site2,
                             order: order_counter,
@@ -1007,11 +1005,11 @@ impl Scan2 {
                     let bucket_size = self.seq_len.max(1);
                     self.site_array1
                         .entry(chr.clone())
-                        .or_insert_with(HashSet::new)
+                        .or_default()
                         .insert(site1 / bucket_size);
                     self.site_array2
                         .entry(chr.clone())
-                        .or_insert_with(HashSet::new)
+                        .or_default()
                         .insert(site2 / bucket_size);
                     order_counter += 1;
                 }
@@ -1108,7 +1106,7 @@ impl Scan2 {
                 .or_insert(0);
             self.index1
                 .entry(candidate.chrom.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(CandidateBreakpoint {
                     site: candidate.start,
                     order: next_order,
@@ -1116,7 +1114,7 @@ impl Scan2 {
                 });
             self.index2
                 .entry(candidate.chrom.clone())
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push(CandidateBreakpoint {
                     site: candidate.end,
                     order: next_order,
@@ -1124,11 +1122,11 @@ impl Scan2 {
                 });
             self.site_array1
                 .entry(candidate.chrom.clone())
-                .or_insert_with(HashSet::new)
+                .or_default()
                 .insert(candidate.start / bucket_size);
             self.site_array2
                 .entry(candidate.chrom.clone())
-                .or_insert_with(HashSet::new)
+                .or_default()
                 .insert(candidate.end / bucket_size);
             next_order += 1;
             added += 1;
@@ -1172,13 +1170,11 @@ impl Scan2 {
             claims.insert(p[0], mate_label);
             let chr = p[payload_start + 2].to_string();
             let site_infor = p[payload_start + 3..].join("\t");
-            let seen = chr_circ_site_seen
-                .entry(chr.clone())
-                .or_insert_with(HashSet::new);
+            let seen = chr_circ_site_seen.entry(chr.clone()).or_default();
             if seen.insert(site_infor.clone()) {
                 chr_circ_site_insertion
                     .entry(chr)
-                    .or_insert_with(Vec::new)
+                    .or_default()
                     .push(site_infor);
             }
         }
@@ -1261,8 +1257,7 @@ impl Scan2 {
             }
             if num2 != num1 && self.site_array1.get(chr).is_some_and(|s| s.contains(&num2)) {
                 let (l2, r2) = Self::bucket_range(list1, num2, bucket_size);
-                for idx in l2..r2 {
-                    let cand = &list1[idx];
+                for cand in list1.iter().take(r2).skip(l2) {
                     if cand.site <= end_tem {
                         if cand.site >= start_tem || style == 10 || style == -1 {
                             out.insert(format!("{}\t{}\t{}", chr, cand.data[0], cand.data[1]));
@@ -1289,8 +1284,7 @@ impl Scan2 {
             }
             if num2 != num1 && self.site_array2.get(chr).is_some_and(|s| s.contains(&num2)) {
                 let (l2, r2) = Self::bucket_range(list2, num2, bucket_size);
-                for idx in l2..r2 {
-                    let cand = &list2[idx];
+                for cand in list2.iter().take(r2).skip(l2) {
                     if cand.site <= end_tem {
                         if cand.site >= start_tem || style == 10 || style == -1 {
                             out.insert(format!("{}\t{}\t{}", chr, cand.data[0], cand.data[1]));
@@ -1593,7 +1587,7 @@ impl Scan2 {
         let profile_ref = profile.as_ref();
         let file_size = std::fs::metadata(sam_file)?.len();
 
-        let pb = ProgressBar::new(file_size as u64);
+        let pb = ProgressBar::new(file_size);
         pb.set_style(ProgressStyle::default_bar().template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {percent:>3}% ({eta}) {msg}")?.progress_chars("#>-"));
         pb.set_message("");
         let shard_out = part_path(output_bsj2, 0);
@@ -2005,9 +1999,9 @@ impl Scan2 {
                     + 11 // tabs
                     + 1 // newline
             };
-            write!(
+            writeln!(
                 writer,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 read_id,
                 stage,
                 mate,
@@ -2110,12 +2104,9 @@ impl Scan2 {
             NonBsjOutwardRetention::Relaxed
         } else if value.eq_ignore_ascii_case("filtered") {
             NonBsjOutwardRetention::Filtered
-        } else if value.eq_ignore_ascii_case("primary")
-            || value.eq_ignore_ascii_case("primary_only")
-            || value.eq_ignore_ascii_case("primary-only")
-        {
-            NonBsjOutwardRetention::PrimaryOnly
         } else {
+            // Explicit primary aliases and unknown values intentionally share
+            // the conservative PrimaryOnly fallback.
             NonBsjOutwardRetention::PrimaryOnly
         }
     }
@@ -2163,7 +2154,7 @@ impl Scan2 {
         }
         let span_start = r1_span.0.min(r2_span.0);
         let span_end = r1_span.1.max(r2_span.1);
-        span_end - span_start + 1 <= NON_BSJ_SEGMENT_MAX_SPAN
+        span_end - span_start < NON_BSJ_SEGMENT_MAX_SPAN
     }
 
     /// Tests supplementary-aware outward geometry for opt-in sidecar retention.
@@ -2205,7 +2196,7 @@ impl Scan2 {
                 }
                 let span_start = left_span.0.min(right_span.0);
                 let span_end = left_span.1.max(right_span.1);
-                if span_end - span_start + 1 <= NON_BSJ_SEGMENT_MAX_SPAN {
+                if span_end - span_start < NON_BSJ_SEGMENT_MAX_SPAN {
                     return true;
                 }
             }
@@ -3940,8 +3931,7 @@ impl Scan2 {
                             && self.site_array1.get(chr).is_some_and(|s| s.contains(&num2))
                         {
                             let (l2, r2) = Self::bucket_range(list, num2, bucket_size);
-                            for idx in l2..r2 {
-                                let cand = &list[idx];
+                            for cand in list.iter().take(r2).skip(l2) {
                                 let bias = cand.site - new_num_site;
                                 if bias <= 6 {
                                     if eval_candidate(cand)? && !trace_all_candidates {
@@ -4129,8 +4119,7 @@ impl Scan2 {
                             && self.site_array2.get(chr).is_some_and(|s| s.contains(&num2))
                         {
                             let (l2, r2) = Self::bucket_range(list, num2, bucket_size);
-                            for idx in l2..r2 {
-                                let cand = &list[idx];
+                            for cand in list.iter().take(r2).skip(l2) {
                                 let bias = cand.site - new_site;
                                 if bias <= 6 {
                                     if eval_candidate(cand)? && !trace_all_candidates {
@@ -4396,8 +4385,7 @@ impl Scan2 {
                             && self.site_array1.get(chr).is_some_and(|s| s.contains(&num2))
                         {
                             let (l2, r2) = Self::bucket_range(list, num2, bucket_size);
-                            for idx in l2..r2 {
-                                let cand = &list[idx];
+                            for cand in list.iter().take(r2).skip(l2) {
                                 let bias = cand.site - new_num_site;
                                 if bias <= 6 {
                                     if eval_candidate(cand)? && !trace_all_candidates {
@@ -4572,8 +4560,7 @@ impl Scan2 {
                             && self.site_array2.get(chr).is_some_and(|s| s.contains(&num2))
                         {
                             let (l2, r2) = Self::bucket_range(list, num2, bucket_size);
-                            for idx in l2..r2 {
-                                let cand = &list[idx];
+                            for cand in list.iter().take(r2).skip(l2) {
                                 let bias = cand.site - new_site;
                                 if bias <= 6 {
                                     if eval_candidate(cand)? && !trace_all_candidates {

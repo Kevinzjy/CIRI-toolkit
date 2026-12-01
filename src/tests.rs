@@ -1,7 +1,7 @@
 //! High-level integration-oriented tests for the public pipeline stages.
 
 #[cfg(test)]
-mod tests {
+mod integration_tests {
     use crate::scan2::Scan2;
     use crate::utils::{
         bsj1_path_for_output, bsj2_path_for_output, fsj_path_for_output, result_path_for_output,

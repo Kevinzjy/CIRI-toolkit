@@ -203,7 +203,6 @@ impl Summary {
     fn update_cigar_counts(cigar: &str, counts: &mut [i32; 3]) {
         let t: String = cigar.chars().filter(|x| x.is_ascii_alphabetic()).collect();
         if t == "M" {
-            return;
         } else if t.find('M') > Some(0) && t.rfind('M') < Some(t.len() - 1) {
             counts[2] += 1;
         } else if t.find('M') == Some(0) {

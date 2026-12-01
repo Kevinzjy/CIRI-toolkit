@@ -8,6 +8,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use clap::Parser;
+use rayon::ThreadPoolBuilder;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -42,46 +43,68 @@ struct Args {
     /// GTF annotation file.
     #[arg(short = 'a', long = "anno")]
     gtf: String,
+
+    /// Number of parallel worker threads (0 = auto).
+    #[arg(short = 't', long = "threads", default_value_t = 0)]
+    threads: usize,
 }
 
 /// Parses arguments, loads reference resources, and runs multi-sample assembly.
 pub fn main() -> Result<()> {
     let run_started = Instant::now();
     let args = Args::parse();
+    if args.threads > 0 {
+        // ciri-assemble uses Rayon for BSJ-locus EM and later output assembly;
+        // configure the global pool before any locus work. Sample ingest stays
+        // serial and is not governed by this pool.
+        ThreadPoolBuilder::new()
+            .num_threads(args.threads)
+            .build_global()?;
+    }
     let samples = read_sample_list(&args.sample_list)?;
     log_stderr(
-        "Inputs",
-        &format!("{} samples from {}", samples.len(), args.sample_list),
+        // Parameter header first (ciri ordering): report the reference
+        // FASTA, annotation GTF and inputs before any run-status line.
+        "Reference FASTA",
+        &args.ref_fasta,
     );
-    // The 3+ GB human genome load is a multi-second fixed cost with no
-    // internal progress surface, so stage INFO lines bracket it instead of
-    // leaving a silent window at startup.
-    let fasta_started = Instant::now();
-    log_stderr("Reference FASTA", &format!("loading {}...", args.ref_fasta));
+    log_stderr("Annotation GTF", &args.gtf);
+    log_stderr("Inputs", &args.sample_list);
+    log_stderr(
+        "Threads",
+        &(if args.threads > 0 {
+            args.threads.to_string()
+        } else {
+            format!("Auto ({})", rayon::current_num_threads())
+        })
+        .to_string(),
+    );
+    // Run status starts here. The 3+ GB human genome load is a multi-second
+    // fixed cost with no internal progress surface, so stage INFO lines
+    // bracket it instead of leaving a silent window at startup.
+    // let fasta_started = Instant::now();
+    log_stderr("Loaging genome", "Building genome index...");
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
-    let total_bp: u64 = fasta
-        .chr_tcga_map
-        .values()
-        .map(|sequence| sequence.len() as u64)
-        .sum();
-    log_stderr(
-        "Reference FASTA",
-        &format!(
-            "loaded {} chr / {} bp in {:.1}s",
-            fasta.chr_tcga_map.len(),
-            total_bp,
-            fasta_started.elapsed().as_secs_f64()
-        ),
-    );
-    let gtf_started = Instant::now();
-    log_stderr("Annotation GTF", &format!("loading {}...", args.gtf));
+    // let total_bp: u64 = fasta
+    //     .chr_tcga_map
+    //     .values()
+    //     .map(|sequence| sequence.len() as u64)
+    //     .sum();
+    // log_stderr(
+    //     "Genome loaded",
+    //     &format!(
+    //         "{} chr / {} bp",
+    //         fasta.chr_tcga_map.len(),
+    //         total_bp
+    //     ),
+    // );
+
+    // let gtf_started = Instant::now();
+    log_stderr("Loading GTF", "Building GTF index...");
     let mut annotation = Annotation::new();
     annotation.read_gtf(&args.gtf)?;
-    log_stderr(
-        "Annotation GTF",
-        &format!("loaded in {:.1}s", gtf_started.elapsed().as_secs_f64()),
-    );
+
     let summary = run_ciri_assemble(CohortAssembleConfig {
         samples,
         out_prefix: &args.out_prefix,
@@ -91,13 +114,26 @@ pub fn main() -> Result<()> {
     // ciri-assemble keeps its logs stderr-only (no `<prefix>.log` yet), but
     // the line format must stay identical to the single-sample `log_info`
     // protocol: timestamp + padded label + message.
-    log_stderr("Output files", &format!("{}.bsj.tsv, {}.ratio.tsv, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv, {}.bedpe, {}.switching.tsv",
+    log_stderr("Isoform output", &format!("{}.bsj.tsv, {}.ratio.tsv, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv, {}.bedpe, {}.switching.tsv",
         args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix));
     log_stderr(
         "Isoform summary",
         &format!(
-            "Assembled {} isoforms from {} circRNAs across {} samples ({} isoform switching events)",
-            summary.isoforms, summary.circ_rnas, summary.samples, summary.switching_circ_rnas
+            "Assembled {} isoforms ({:.1}% full-length) from {} circRNAs loci",
+            summary.isoforms,
+            if summary.isoforms > 0 {
+                summary.full_length_isoforms as f64 / summary.isoforms as f64 * 100.0
+            } else {
+                0.0
+            },
+            summary.circ_rnas,
+        ),
+    );
+    log_stderr(
+        "Isoform summary",
+        &format!(
+            "Identified {} isoform switching events",
+            summary.switching_circ_rnas
         ),
     );
     log_stderr(

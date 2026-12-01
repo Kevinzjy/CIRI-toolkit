@@ -1,12 +1,13 @@
 //! Isoform-level EM quantification over `type=bsj` segment evidence.
 //!
-//! This module is the development core of the isoform quantification main line
-//! (`docs/01` "后续开发主线", design baseline in `docs/07` §12.7): a candidate
-//! isoform set is built first (pseudo-all enumeration; this module consumes the
-//! already-enumerated `<prefix>.isoforms.gtf` candidates), and each sample's
-//! BSJ reads are then assigned to those candidates with a capture-corrected EM.
-//! Single-sample quantification is the n=1 instance of the same protocol; the
-//! cohort integrator will reuse `em_assign` once its switching gate is retired.
+//! This module is the EM math core of the isoform quantification main line
+//! (`docs/01` "后续开发主线", design baseline in `docs/07` §12.7): callers (the
+//! single-sample isoform stage and `ciri-assemble`) build the pseudo-all
+//! candidate set and BSJ observations in memory and hand them to `em_assign`,
+//! which performs the capture-corrected assignment. The former on-disk
+//! re-parse harness (`examples/em_dev.rs` + `em_quantify_prefix`) was removed
+//! on 2026-11-29: EM is fast enough that parameter tuning simply re-runs the
+//! main flow instead of maintaining a second parsing path.
 //!
 //! Observation model: every BSJ read pair belongs to one candidate isoform's
 //! molecule. A pair observed from isoform `i` is compatible with candidate `j`
@@ -22,15 +23,9 @@
 //! initialization (uniform) inside a class that never receives distinguishing
 //! evidence.
 
-use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufWriter, Write};
 
-use crate::ciri_as::{
-    major_contiguous_segment_spans, major_segment_junction_chain, major_segment_row,
-    major_segments_columns, MajorEdge, MajorJunction, MajorSegmentRow, MajorSegmentsColumns,
-    MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH,
-};
+use crate::ciri_as::{MajorEdge, MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH};
 
 /// Fragment-span model shared with the simulator's sampling code.
 ///
@@ -197,6 +192,13 @@ pub(crate) struct EmObservation {
     pub edges: BTreeSet<MajorEdge>,
     /// Contiguous aligned blocks (both mates), used for exclusion tests.
     pub spans: Vec<(i32, i32)>,
+    /// Number of raw BSJ reads collapsed into this exact pattern during
+    /// ingest. Dedup is exact, not approximate: compatibility is invariant
+    /// to span order (`observation_compatible` only runs any/all checks) and
+    /// the EM consumes only integer compatibility-class counts, so a
+    /// collapsed pattern with multiplicity `count` contributes exactly the
+    /// same class totals as `count` separate one-read observations.
+    pub count: u64,
 }
 
 /// Exclusion anchor: a contiguous block must cover at least this many bases on
@@ -240,9 +242,6 @@ pub struct EmLocusResult {
     pub unassigned: usize,
     /// Number of distinct compatibility classes.
     pub classes: usize,
-    /// Compatibility-class debug detail (compatible candidate ids, count),
-    /// only populated when the caller requests it via `with_class_debug`.
-    pub class_detail: Vec<(Vec<String>, u64)>,
 }
 
 /// Runs the capture-corrected EM for one locus.
@@ -260,60 +259,31 @@ pub(crate) fn em_assign(
     max_iter: usize,
     tol: f64,
 ) -> EmLocusResult {
-    em_assign_with_debug(
-        isoform_ids,
-        candidates,
-        observations,
-        params,
-        max_iter,
-        tol,
-        false,
-    )
-}
-
-/// Same as [`em_assign`] with an optional compatibility-class dump for
-/// development diagnostics.
-pub(crate) fn em_assign_with_debug(
-    isoform_ids: &[String],
-    candidates: &[EmCandidate],
-    observations: &[EmObservation],
-    params: &InsertModelParams,
-    max_iter: usize,
-    tol: f64,
-    with_class_debug: bool,
-) -> EmLocusResult {
     let n = candidates.len();
     let capture: Vec<f64> = candidates
         .iter()
         .map(|c| bsj_pair_probability(c.length.max(0) as usize, params))
         .collect();
     // Compatibility classes: identical candidate bitsets share one E-step.
+    // `count` carries the ingest-side pattern multiplicity (batch-1 memory
+    // work): class totals are integer sums, so collapsed BSJ patterns keep
+    // byte-identical EM results while the compatibility pass runs once per
+    // unique pattern instead of once per read.
     let mut classes: BTreeMap<Vec<usize>, u64> = BTreeMap::new();
     let mut unassigned = 0usize;
+    let mut raw_observations = 0usize;
     for observation in observations {
+        raw_observations += observation.count as usize;
         let compatible: Vec<usize> = (0..n)
             .filter(|&i| observation_compatible(observation, &candidates[i]))
             .collect();
         if compatible.is_empty() {
-            unassigned += 1;
+            unassigned += observation.count as usize;
             continue;
         }
-        *classes.entry(compatible).or_insert(0) += 1;
+        *classes.entry(compatible).or_insert(0) += observation.count;
     }
     let class_list: Vec<(Vec<usize>, u64)> = classes.into_iter().collect();
-    let class_detail = if with_class_debug {
-        class_list
-            .iter()
-            .map(|(compatible, count)| {
-                (
-                    compatible.iter().map(|&i| isoform_ids[i].clone()).collect(),
-                    *count,
-                )
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
 
     // Uniform molecule-fraction initialization; equivalence classes without
     // distinguishing evidence keep this prior at the EM fixed point.
@@ -369,289 +339,10 @@ pub(crate) fn em_assign_with_debug(
         isoform_ids: isoform_ids.to_vec(),
         usage,
         expected_reads,
-        observations: observations.len(),
+        observations: raw_observations,
         unassigned,
         classes: class_list.len(),
-        class_detail,
     }
-}
-
-/// One circRNA locus assembled from the isoform GTF (candidates) and the
-/// segments file (BSJ read observations).
-#[derive(Debug, Clone)]
-struct EmLocusInput {
-    gene: String,
-    chrom: String,
-    start: i32,
-    end: i32,
-    strand: char,
-    isoform_ids: Vec<String>,
-    candidates: Vec<EmCandidate>,
-    observations: Vec<EmObservation>,
-}
-
-fn gtf_attribute(fields: &str, key: &str) -> Option<String> {
-    for item in fields.split(';') {
-        let trimmed = item.trim();
-        // Non-matching items must be skipped, not short-circuit the scan:
-        // attribute order places `gene_id` before `transcript_id`.
-        let Some(rest) = trimmed.strip_prefix(key) else {
-            continue;
-        };
-        let value = rest.strip_prefix(' ').unwrap_or(rest).strip_prefix('"')?;
-        return Some(value.trim_end_matches('"').to_string());
-    }
-    None
-}
-
-fn parse_locus_id(id: &str) -> Option<(String, i32, i32)> {
-    let (chrom, span) = id.split_once(':')?;
-    let (start, end) = span.split_once('|')?;
-    Some((chrom.to_string(), start.parse().ok()?, end.parse().ok()?))
-}
-
-/// Reads `<prefix>.isoforms.gtf` and groups candidate exon chains per locus.
-///
-/// Candidates are keyed by the circRNA-row coordinates, which is also the join
-/// key for the `circ_id` column (`chr:start|end`) in the segments file.
-fn load_em_candidates(gtf_path: &str) -> Result<BTreeMap<(String, i32, i32), EmLocusInput>> {
-    let mut loci: BTreeMap<(String, i32, i32), EmLocusInput> = BTreeMap::new();
-    let mut chains: BTreeMap<String, Vec<(String, Vec<(i32, i32)>)>> = BTreeMap::new();
-    for line in std::fs::read_to_string(gtf_path)?.lines() {
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 9 {
-            continue;
-        }
-        let attrs = fields[8];
-        let Some(gene) = gtf_attribute(attrs, "gene_id") else {
-            continue;
-        };
-        match fields[2] {
-            "circRNA" => {
-                let key = (
-                    fields[0].to_string(),
-                    fields[3].parse()?,
-                    fields[4].parse()?,
-                );
-                loci.entry(key).or_insert_with(|| EmLocusInput {
-                    gene: gene.clone(),
-                    chrom: fields[0].to_string(),
-                    start: fields[3].parse().unwrap_or(0),
-                    end: fields[4].parse().unwrap_or(0),
-                    strand: fields[6].chars().next().unwrap_or('+'),
-                    isoform_ids: Vec::new(),
-                    candidates: Vec::new(),
-                    observations: Vec::new(),
-                });
-            }
-            "exon" => {
-                let transcript = gtf_attribute(attrs, "transcript_id")
-                    .with_context(|| format!("exon row without transcript_id: {line}"))?;
-                let per_gene = chains.entry(gene).or_default();
-                match per_gene.iter_mut().find(|(tid, _)| *tid == transcript) {
-                    Some((_, exons)) => exons.push((fields[3].parse()?, fields[4].parse()?)),
-                    None => {
-                        per_gene.push((transcript, vec![(fields[3].parse()?, fields[4].parse()?)]))
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    // Attach chains to loci through the stored gene id.
-    let keys_by_gene: BTreeMap<String, (String, i32, i32)> = loci
-        .iter()
-        .map(|(key, locus)| (locus.gene.as_str(), key.clone()))
-        .map(|(gene, key)| (gene.to_string(), key))
-        .collect();
-    for (gene, transcripts) in chains {
-        let Some(key) = keys_by_gene.get(gene.as_str()) else {
-            continue;
-        };
-        let locus = loci.get_mut(key).expect("locus registered");
-        for (transcript, mut exons) in transcripts {
-            exons.sort();
-            let mut edges = BTreeSet::new();
-            for pair in exons.windows(2) {
-                if pair[0].1 < pair[1].0 {
-                    edges.insert(MajorEdge {
-                        donor_end: pair[0].1,
-                        acceptor_start: pair[1].0,
-                        strand: locus.strand,
-                    });
-                }
-            }
-            let length: i32 = exons.iter().map(|(s, e)| e - s + 1).sum();
-            locus.isoform_ids.push(transcript.clone());
-            locus.candidates.push(EmCandidate {
-                isoform_id: transcript,
-                edges,
-                length,
-            });
-        }
-    }
-    Ok(loci)
-}
-
-/// Parses one segments row into EM observation evidence for a locus.
-///
-/// The geometry helpers take a `CircRecord` for locus bounds; EM only consumes
-/// the span coordinates, so the remaining record fields are placeholders.
-fn observation_from_row(row: &MajorSegmentRow, locus: &EmLocusInput) -> EmObservation {
-    let circ = crate::ciri_as::CircRecord {
-        id: locus_key(&locus.chrom, locus.start, locus.end),
-        chr: locus.chrom.clone(),
-        start: locus.start,
-        end: locus.end,
-        junction_read_count: String::new(),
-        gene_id: locus.gene.clone(),
-        strand: locus.strand.to_string(),
-    };
-    let mut edges = BTreeSet::new();
-    for segments in [row.r1_segments, row.r2_segments] {
-        for junction in major_segment_junction_chain(segments, &circ) {
-            if let MajorJunction::Edge(edge) = junction {
-                edges.insert(edge);
-            }
-        }
-    }
-    let mut spans = Vec::new();
-    for segments in [row.r1_segments, row.r2_segments] {
-        spans.extend(major_contiguous_segment_spans(segments, &circ));
-    }
-    EmObservation { edges, spans }
-}
-
-fn locus_key(chrom: &str, start: i32, end: i32) -> String {
-    format!("{chrom}:{start}|{end}")
-}
-
-/// Quantifies one completed single-sample run: reads `<prefix>.isoforms.gtf`
-/// candidates plus `<prefix>.segments` BSJ observations, runs the EM per
-/// locus, and writes `<prefix>.em_usage.tsv`.
-///
-/// This is the development entry of the quantification main line; it is
-/// intentionally a sidecar so the parity-locked `.out/.bsj/.segments/.isoforms`
-/// contracts stay untouched.
-pub fn em_quantify_prefix(
-    prefix: &str,
-    params: &InsertModelParams,
-    max_iter: usize,
-    tol: f64,
-) -> Result<EmLocusResultSummary> {
-    let gtf_path = format!("{prefix}.isoforms.gtf");
-    let segments_path = format!("{prefix}.segments");
-    let mut loci = load_em_candidates(&gtf_path)?;
-    let segments_file = std::fs::File::open(&segments_path)
-        .with_context(|| format!("open segments {segments_path}"))?;
-    let mut lines = std::io::BufReader::new(segments_file).lines();
-    let header = lines
-        .next()
-        .transpose()?
-        .ok_or_else(|| anyhow::anyhow!("empty segments file: {segments_path}"))?;
-    let columns: MajorSegmentsColumns = major_segments_columns(&header, &segments_path)?;
-    for line in lines {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        let Some(row) = major_segment_row(&cols, columns) else {
-            continue;
-        };
-        if row.type_name != "bsj" {
-            continue;
-        }
-        let Some((chrom, start, end)) = parse_locus_id(row.circ_id) else {
-            continue;
-        };
-        let Some(locus) = loci.get_mut(&(chrom, start, end)) else {
-            continue;
-        };
-        locus.observations.push(observation_from_row(&row, locus));
-    }
-
-    let debug_path = format!("{prefix}.em_debug.tsv");
-    let mut debug =
-        std::fs::File::create(&debug_path).with_context(|| format!("create {debug_path}"))?;
-    writeln!(debug, "circRNA_id\tisoform_ids\tclass_compatible\tcount")?;
-
-    // Dev-entry output stays a sidecar (`<prefix>.em_usage.tsv`): the main
-    // flow writes `<prefix>.isoforms.usage.tsv` itself, so the harness must
-    // never overwrite the user-facing file.
-    let out_path = format!("{prefix}.em_usage.tsv");
-    let writer = std::fs::File::create(&out_path).with_context(|| format!("create {out_path}"))?;
-    let mut writer = BufWriter::new(writer);
-    writeln!(writer, "circRNA_id\tisoform_id\tusage")?;
-    let mut loci_quantified = 0usize;
-    let mut multi_iso_loci = 0usize;
-    let mut na_loci = 0usize;
-    for (_key, locus) in &mut loci {
-        if locus.candidates.is_empty() {
-            continue;
-        }
-        // NA-skip parity with the cohort path (user decision, 2026-11-26): a
-        // locus without BSJ observations has no read evidence, so it is not
-        // quantified against the uniform prior. Single-sample loci should
-        // never hit this branch; the count surfaces the anomaly.
-        if locus.observations.is_empty() {
-            na_loci += 1;
-            continue;
-        }
-        let result = crate::em::em_assign_with_debug(
-            &locus.isoform_ids,
-            &locus.candidates,
-            &locus.observations,
-            params,
-            max_iter,
-            tol,
-            true,
-        );
-        if locus.candidates.len() > 1 {
-            multi_iso_loci += 1;
-        }
-        loci_quantified += 1;
-        let circ_id = locus_key(&locus.chrom, locus.start, locus.end);
-        for (idx, isoform_id) in result.isoform_ids.iter().enumerate() {
-            // Skip zero-usage candidates: they have no BSJ read evidence and
-            // would confuse downstream analysis (only candidates with actual
-            // read support belong in the output).
-            if result.expected_reads[idx] <= 0.0 {
-                continue;
-            }
-            writeln!(writer, "{circ_id}\t{isoform_id}\t{:.4}", result.usage[idx])?;
-        }
-        for (compatible, count) in &result.class_detail {
-            writeln!(
-                debug,
-                "{circ_id}\t{}\t{}\t{}",
-                compatible.join(","),
-                compatible.len(),
-                count
-            )?;
-        }
-    }
-    writer.flush()?;
-    Ok(EmLocusResultSummary {
-        out_path,
-        loci_quantified,
-        multi_iso_loci,
-        em_na_loci: na_loci,
-    })
-}
-
-/// Run summary returned by [`em_quantify_prefix`].
-#[derive(Debug, Clone)]
-pub struct EmLocusResultSummary {
-    /// Sidecar path written.
-    pub out_path: String,
-    /// Loci quantified (with at least one candidate).
-    pub loci_quantified: usize,
-    /// Loci with more than one candidate.
-    pub multi_iso_loci: usize,
-    /// Loci skipped for having no BSJ observations (NA-skip contract);
-    /// theoretically zero for a healthy single-sample run.
-    pub em_na_loci: usize,
 }
 
 #[cfg(test)]
@@ -712,12 +403,14 @@ mod tests {
             observations.push(EmObservation {
                 edges: BTreeSet::from([e1]),
                 spans: Vec::new(),
+                count: 1,
             });
         }
         for _ in 0..n2 {
             observations.push(EmObservation {
                 edges: BTreeSet::from([e2]),
                 spans: Vec::new(),
+                count: 1,
             });
         }
         let result = em_assign(
@@ -748,7 +441,8 @@ mod tests {
         let observations = vec![
             EmObservation {
                 edges: BTreeSet::new(),
-                spans: Vec::new()
+                spans: Vec::new(),
+                count: 1
             };
             50
         ];
@@ -771,16 +465,19 @@ mod tests {
         let missing = EmObservation {
             edges: BTreeSet::from([edge(100, 500)]),
             spans: Vec::new(),
+            count: 1,
         };
         let vetoed = EmObservation {
             edges: BTreeSet::new(),
             spans: vec![(50, 950)],
+            count: 1,
         };
         assert!(!observation_compatible(&missing, &candidate));
         assert!(!observation_compatible(&vetoed, &candidate));
         let compatible = EmObservation {
             edges: BTreeSet::from([shared]),
             spans: vec![(0, 120)],
+            count: 1,
         };
         assert!(observation_compatible(&compatible, &candidate));
     }

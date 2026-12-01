@@ -22,6 +22,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use indicatif::{ProgressBar, ProgressStyle};
+use std::time::Duration;
+
 use super::Lcg64;
 
 /// One bucket's three staging files (uncompressed; flushed at finalize).
@@ -87,9 +90,6 @@ impl PairShuffleSink {
         writer.r2.write_all(r2_record.as_bytes())?;
         writer.truth.write_all(truth_record.as_bytes())?;
         self.pushed += 1;
-        if self.pushed % super::READ_PROGRESS_INTERVAL == 0 {
-            eprintln!("[simulator] staged pairs for shuffle: {}", self.pushed);
-        }
         Ok(())
     }
 
@@ -113,11 +113,21 @@ impl PairShuffleSink {
             bucket.r2.flush()?;
             bucket.truth.flush()?;
         }
+        let pb = ProgressBar::new(self.n_buckets as u64);
+        pb.set_style(
+            ProgressStyle::default_bar()
+                // Exactly the ciri Scan1/Scan2 count-bar template
+                // (pos/len + percent + eta + msg after the bar).
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} buckets {percent:>3}% ({eta}) {msg}")?
+                .progress_chars("#>-"),
+        );
+        // The bar unit is one shuffle bucket: finalize reads each bucket
+        // back and Fisher-Yates shuffles it in memory (96-bucket cap).
+        pb.enable_steady_tick(Duration::from_millis(120));
         let mut bucket: Vec<usize> = (0..self.n_buckets).collect();
         for i in (1..bucket.len()).rev() {
             bucket.swap(i, shuffle_rng.gen_range(i + 1));
         }
-        let mut done = 0usize;
         for k in bucket.iter() {
             let r1_path = self.staging_dir.join(format!("bucket_{k:04}.r1.fq"));
             let r2_path = self.staging_dir.join(format!("bucket_{k:04}.r2.fq"));
@@ -145,14 +155,18 @@ impl PairShuffleSink {
             for path in [&r1_path, &r2_path, &truth_path] {
                 fs::remove_file(path)?;
             }
-            done += 1;
-            if done % 16 == 0 || done == self.n_buckets {
-                eprintln!(
-                    "[simulator] shuffle: wrote {done}/{} buckets ({} triplets staged total)",
-                    self.n_buckets, self.pushed
-                );
-            }
+            pb.inc(1);
         }
+        // Finished style drops percent/eta: the kept bar reads
+        // "96/96 buckets Completed", matching the user's sample format.
+        pb.set_style(
+            ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} buckets {msg}")?
+                .progress_chars("#>-"),
+        );
+        // ciri main-pipeline style: keep the finished bar visible and swap
+        // the message to "Completed" instead of clearing it.
+        pb.finish_with_message("Completed");
         fs::remove_dir(self.staging_dir)?;
         Ok(())
     }

@@ -148,7 +148,7 @@ fn advise_dontneed_aligned(mmap: &Mmap, offset: usize, len: usize) {
     // Page alignment is mandatory for madvise (typically 4096 bytes)
     let page_size = 4096;
     let aligned_offset = (offset / page_size) * page_size;
-    let aligned_len = ((offset + len + page_size - 1) / page_size) * page_size - aligned_offset;
+    let aligned_len = (offset + len).div_ceil(page_size) * page_size - aligned_offset;
 
     unsafe {
         // SAFETY: `aligned_offset` and `aligned_len` are page-aligned within the
@@ -1708,7 +1708,7 @@ impl Scan1 {
         for n in 0..=is_paried {
             let segments = if n == 0 { pair1 } else { pair2 };
             let mate_segments = if n == 0 { pair2 } else { pair1 };
-            let (read_strand, read_seq) = match stand_map.get(&(n as i32)) {
+            let (read_strand, read_seq) = match stand_map.get(&{ n }) {
                 Some((st, seq)) => (*st, seq.as_ref()),
                 None => continue,
             };
@@ -1880,7 +1880,7 @@ impl Scan1 {
                     if identified {
                         let mut s4_ok = 0;
                         if is_paried == 1 {
-                            if let Some((mate_stand, mate_seq)) = stand_map.get(&((1 - n) as i32)) {
+                            if let Some((mate_stand, mate_seq)) = stand_map.get(&{ 1 - n }) {
                                 str4 = if al1_strand != *mate_stand {
                                     mate_seq.to_string()
                                 } else {

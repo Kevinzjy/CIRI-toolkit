@@ -5,6 +5,12 @@
 //! It supports multi-threaded processing, deterministic read assignment, and
 //! parity-oriented optimization against the Java reference implementation.
 
+// Scan1/Scan2 and isoform reconstruction pass explicit contextual views through
+// dense parity helpers. Parameter objects or nested generic types would obscure
+// Java tie-breaking paths and add hot-path conversions without improving safety.
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::type_complexity)]
+
 pub mod annotation;
 pub mod circ_catalog;
 pub mod ciri_as;

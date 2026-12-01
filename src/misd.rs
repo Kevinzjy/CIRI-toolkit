@@ -32,7 +32,7 @@ pub fn misd(old_cigar: &str, seq_length: i32) -> [i32; 4] {
 
     let mut current_val = 0;
     for c in old_cigar.chars() {
-        if c.is_digit(10) {
+        if c.is_ascii_digit() {
             current_val = current_val * 10 + c.to_digit(10).unwrap() as i32;
         } else {
             // Only accept valid CIGAR operations

@@ -1,44 +1,59 @@
 ---
 name: ciri-toolkit-bwa-minibwa-workflow
-description: Use when running CIRI-toolkit on paired-end short-read data aligned with BWA-MEM or minibwa, including command templates, input requirements, expected outputs, and basic result review.
+description: Run CIRI-toolkit on BWA-MEM or minibwa paired-end alignments, including the chr1 simulator smoke test, single-sample runs, the multi-sample two-pass workflow, and an overview of generated outputs.
 ---
 
-# CIRI-toolkit BWA/minibwa User Workflow
+# CIRI-toolkit BWA/minibwa Workflow
 
-Use this skill when helping a user run CIRI-toolkit from paired-end FASTQ data
-aligned by `bwa mem` or `minibwa map`.
+Use this skill when the task involves running CIRI-toolkit on BWA-MEM or
+minibwa paired-end mapper output, including input preparation, smoke testing,
+single-sample and multi-sample runs, and inspecting outputs.
 
-## Before Running
+## Input Requirements
 
-- Prepare paired-end FASTQ files, a reference FASTA, and optionally a GTF
-  annotation.
-- Install `samtools` because the workflow writes BAM and CIRI-toolkit writes an
-  indexed segments BAM for IGV review.
-- Keep the BAM unsorted by coordinate. Do not run `samtools sort` before
-  CIRI-toolkit.
-- Use the same reference FASTA for mapping and for `ciri -r`.
+- Keep BAM/SAM input in read-pair traversal order: use the original `bwa mem`
+  output order or `samtools sort -n`. Coordinate-sorted input is not a valid
+  preprocessing step; CIRI-toolkit depends on consecutive QNAME assembly, and
+  coordinate sorting breaks read groups so BSJ detection will return almost
+  nothing.
 
-## Choose A Mapper
+## Mapper Commands
 
-Use BWA-MEM when you want the conservative, widely used alignment route:
+Use BWA-MEM as the default alignment path:
 
 ```bash
 bwa mem -t <threads> -T 19 <ref.fa> <R1.fq.gz> <R2.fq.gz> \
-  | samtools view -bS -@ <threads> -o <sample>.bam -
+  > <sample>.sam
+samtools view -bS -@ <threads> -o <sample>.bam <sample>.sam
 ```
 
-Use minibwa when you want a faster BWA-compatible route:
+Use minibwa as the faster alternative:
 
 ```bash
 minibwa map -t <threads> -x sr --adap=no -m19 -s19 <ref.fa> <R1.fq.gz> <R2.fq.gz> \
-  | samtools view -bS -@ <threads> -o <sample>.bam -
+  > <sample>.sam
+samtools view -bS -@ <threads> -o <sample>.bam <sample>.sam
 ```
 
-Use one mapper consistently across samples unless the goal is to compare mappers.
+Do not add `-Y` to the minibwa command. When running multiple samples, use
+the same mapper for all samples.
 
-## Run CIRI-toolkit
+## Quick Start (chr1 Smoke Test)
 
-With annotation:
+The chr1 fixture (`tests/chr1/chr1.fa`, `tests/chr1/chr1.gtf`,
+`tests/chr1/ciri-long.gtf`) ships in the release attachment
+`test_data.tar.gz`; `tests/00_prep.sh` rebuilds the BWA-MEM and minibwa
+indexes on a fresh machine. The end-to-end smoke test is:
+
+```bash
+tests/00_prep.sh
+tests/01_pipeline.sh   # simulator -> bwa/minibwa -> ciri -> merge -> assemble
+```
+
+Test outputs are written under `tests/run/`; remove them with
+`rm -rf tests/run`.
+
+## Single-Sample Run
 
 ```bash
 ciri \
@@ -46,58 +61,23 @@ ciri \
   -o <prefix> \
   -r <ref.fa> \
   -a <annotation.gtf> \
-  -t <threads>
+  -t <threads> \
+  -s 0
 ```
 
-Without annotation:
+A successful run generates:
 
-```bash
-ciri \
-  -i <sample>.bam \
-  -o <prefix> \
-  -r <ref.fa> \
-  -t <threads>
-```
+- `<prefix>.out`
+- `<prefix>.bsj`
+- `<prefix>.bedpe` (BSJ-only arcs in the isoform stage)
+- `<prefix>.segments`
+- `<prefix>.segments.bam` and `<prefix>.segments.bam.bai`
+- `<prefix>.isoforms.gtf`
+- `<prefix>.isoforms.all.fa`
+- `<prefix>.isoforms.mature.fa`
+- `<prefix>.isoforms.usage.tsv`
 
-CIRI-toolkit defaults are intended to keep candidates for downstream segments
-and isoform reconstruction. If the user asks for stricter CIRI3-style filtering,
-run:
-
-```bash
-ciri -i <sample>.bam -o <prefix> -r <ref.fa> -a <annotation.gtf> \
-  -t <threads> -s 2 --min-span 140
-```
-
-## Expected Outputs
-
-A normal run writes:
-
-- `<prefix>.out`: circRNA result table
-- `<prefix>.bsj`: BSJ evidence table
-- `<prefix>.bedpe`: BSJ anchor track for IGV
-- `<prefix>.segments`: read-level segment evidence
-- `<prefix>.segments.bam` and `<prefix>.segments.bam.bai`: IGV review BAM
-- `<prefix>.isoforms.gtf`: reconstructed major isoform structures
-- `<prefix>.isoforms.fa`: high-confidence isoform sequences
-- `<prefix>.log`: run log
-
-Use `--continue` only when `<prefix>.out` and `<prefix>.segments` already exist
-and the user wants to rebuild isoform outputs without rerunning the full BAM
-scan.
-
-## Basic Checks
-
-- Confirm `<prefix>.log` ends without an error.
-- Confirm `<prefix>.out` is non-empty when circRNAs are expected.
-- Load `<prefix>.bedpe` and `<prefix>.segments.bam` in IGV for manual review of
-  BSJ anchors and read-level segment structure.
-- If no circRNA is detected, CIRI-toolkit may still finish successfully with
-  header-only or empty outputs.
-
-## Multi-Sample Use
-
-For a shared circRNA catalog, run first-pass detection per sample, merge the
-catalog, then run second-pass analysis:
+## Multi-Sample Two-Pass Workflow
 
 ```bash
 ciri -i <sample1>.bam -o <sample1>.first -r <ref.fa> -a <annotation.gtf> \
@@ -105,15 +85,21 @@ ciri -i <sample1>.bam -o <sample1>.first -r <ref.fa> -a <annotation.gtf> \
 ciri -i <sample2>.bam -o <sample2>.first -r <ref.fa> -a <annotation.gtf> \
   -t <threads> --1st-pass
 
-ciri-merge -o <catalog_prefix> <sample1>.first.out <sample2>.first.out
+ciri-merge -i <sample1>.first.out <sample2>.first.out -o cohort.bed
 
 ciri -i <sample1>.bam -o <sample1>.second -r <ref.fa> -a <annotation.gtf> \
-  -t <threads> --2nd-pass --circ <catalog_prefix>.circ.bed
+  -t <threads> --2nd-pass --circ cohort.bed
 ciri -i <sample2>.bam -o <sample2>.second -r <ref.fa> -a <annotation.gtf> \
-  -t <threads> --2nd-pass --circ <catalog_prefix>.circ.bed
+  -t <threads> --2nd-pass --circ cohort.bed
 
-ciri-assemble -o <assemble_prefix> \
-  <sample1>.second.out <sample1>.second.segments \
-  <sample2>.second.out <sample2>.second.segments
+printf "sample1\t<sample1>.second\nsample2\t<sample2>.second\n" > sample_list.tsv
+ciri-assemble -i sample_list.tsv -o merged -r <ref.fa> -a <annotation.gtf> -t <threads>
 ```
 
+- `sample_list.tsv` is headerless with `sample_id<TAB>prefix`;
+  `ciri-assemble` derives `<prefix>.out` and `<prefix>.segments` from the
+  prefix column.
+- `-t 0` selects the automatic thread count.
+- `ciri-assemble` writes the cohort matrices `<merged>.bsj.tsv`,
+  `<merged>.ratio.tsv`, `<merged>.usage.tsv`, and `<merged>.switching.tsv`
+  under the merged output prefix.

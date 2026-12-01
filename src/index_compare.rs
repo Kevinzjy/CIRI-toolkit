@@ -88,11 +88,10 @@ impl IndexCompare {
         ];
         let strand_index = ["-", "+"];
 
-        for i in 0..=7 {
+        for (i, &target) in bibases_mut[0].iter().enumerate() {
             let mut pre_index: i32 = -1;
             let strand = i % 2; // Alternates between '-' (even i) and '+' (odd i) strands in this array.
             loop {
-                let target = bibases_mut[0][i];
                 let search_start = (pre_index + 1) as usize;
                 if search_start >= up_s1.len() {
                     break;

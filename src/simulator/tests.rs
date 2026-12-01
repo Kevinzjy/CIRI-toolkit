@@ -15,6 +15,7 @@ const USAGE_HEADER: &str =
 
 fn base_args() -> SimulateArgs {
     SimulateArgs {
+        threads: 0,
         ref_fasta: "unused.fa".to_string(),
         gtf: "unused.gtf".to_string(),
         out_prefixes: vec!["unused".to_string()],
@@ -169,6 +170,7 @@ fn simulator_output_contract_is_stable() {
     let (ref_fasta, gtf) = write_simulator_contract_fixture(temp_dir.path());
 
     let summary = run(SimulateArgs {
+        threads: 0,
         ref_fasta: ref_fasta.to_string_lossy().into_owned(),
         gtf: gtf.to_string_lossy().into_owned(),
         out_prefixes: vec![prefix.to_string_lossy().into_owned()],
@@ -308,6 +310,7 @@ fn multi_sample_simulator_emits_isoform_switching_truth() {
     let (ref_fasta, gtf) = write_simulator_contract_fixture(temp_dir.path());
 
     let summary = run(SimulateArgs {
+        threads: 0,
         ref_fasta: ref_fasta.to_string_lossy().into_owned(),
         gtf: gtf.to_string_lossy().into_owned(),
         out_prefixes: vec![
@@ -366,6 +369,7 @@ fn multi_sample_switching_event_clamps_to_available_two_isoform_circs() {
     let (ref_fasta, gtf) = write_simulator_contract_fixture(temp_dir.path());
 
     run(SimulateArgs {
+        threads: 0,
         ref_fasta: ref_fasta.to_string_lossy().into_owned(),
         gtf: gtf.to_string_lossy().into_owned(),
         out_prefixes: vec![
@@ -645,10 +649,10 @@ fn ciri_long_mode_reconciles_genes_and_flags_circ_only_exons() {
     let isoforms = read_tsv(&prefix.with_extension("isoforms.tsv"), ISOFORM_HEADER);
     let reads = read_tsv(&prefix.with_extension("reads.tsv"), READS_HEADER);
     let mut output_files: Vec<String> = fs::read_dir(&output_dir)
-        .expect("read circ-anno output directory")
+        .expect("read ciri-long output directory")
         .map(|entry| {
             entry
-                .expect("read circ-anno output entry")
+                .expect("read ciri-long output entry")
                 .file_name()
                 .to_string_lossy()
                 .into_owned()

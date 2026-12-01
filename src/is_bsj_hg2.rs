@@ -518,7 +518,7 @@ impl IsBSJHg2 {
             } else {
                 java_substring(chr_taga, 0, site1_new - 1)
             }
-        } else if site1_new >= self.linear_range_size_min + 1 {
+        } else if site1_new > self.linear_range_size_min {
             java_substring(
                 chr_taga,
                 site1_new - self.linear_range_size_min - 1,
@@ -1139,12 +1139,10 @@ impl IsBSJHg2 {
             } else {
                 return 1;
             }
-        } else {
-            if miss_count[1] * 4 > trial * 3 && pre_judge == "0" {
-                return -2;
-            } else if miss_count[2] > 5 || miss_count[1] * 2 > trial {
-                return -1;
-            }
+        } else if miss_count[1] * 4 > trial * 3 && pre_judge == "0" {
+            return -2;
+        } else if miss_count[2] > 5 || miss_count[1] * 2 > trial {
+            return -1;
         }
         1
     }
@@ -1248,7 +1246,7 @@ impl IsBSJHg2 {
             end_key.push_str(chr);
             end_key.push('\t');
             let _ = write!(&mut end_key, "{}", tmp_site2 + i);
-            if !index_strand_map.contains_key(&i) {
+            if let std::collections::btree_map::Entry::Vacant(e) = index_strand_map.entry(i) {
                 if let (Some(gene_start), Some(gene_end)) = (
                     chr_exon_start_map.get(&start_key),
                     chr_exon_end_map.get(&end_key),
@@ -1257,16 +1255,13 @@ impl IsBSJHg2 {
                         let mut parts = gene_start.split('\t');
                         let _ = parts.next();
                         let strand = parts.next().unwrap_or("");
-                        index_strand_map.insert(
+                        e.insert(format!(
+                            "{}\t{}\t{}\t{}",
                             i,
-                            format!(
-                                "{}\t{}\t{}\t{}",
-                                i,
-                                strand,
-                                java_substring(chr_taga, tmp_site1 + i - 3, tmp_site1 + i - 1),
-                                java_substring(chr_taga, tmp_site2 + i, tmp_site2 + i + 2)
-                            ),
-                        );
+                            strand,
+                            java_substring(chr_taga, tmp_site1 + i - 3, tmp_site1 + i - 1),
+                            java_substring(chr_taga, tmp_site2 + i, tmp_site2 + i + 2)
+                        ));
                     }
                 }
             }
@@ -1331,7 +1326,7 @@ impl IsBSJHg2 {
                     str_new[1].len() as i32,
                 );
                 let circ_range_seq = if site1_new - 3 < 0 && site2_new + 2 > chr_taga_len {
-                    &chr_taga[..]
+                    chr_taga
                 } else if site1_new - 3 < 0 {
                     java_substring(chr_taga, 0, site2_new + 2)
                 } else if site2_new + 2 > chr_taga_len {
@@ -1417,7 +1412,7 @@ impl IsBSJHg2 {
                                     java_substring(chr_taga, 0, site1_new - 1)
                                 }
                             } else if circ_line_arr[0] == "1" {
-                                if site1_new >= self.linear_range_size_min + 1 {
+                                if site1_new > self.linear_range_size_min {
                                     java_substring(
                                         chr_taga,
                                         site1_new - self.linear_range_size_min - 1,
@@ -1438,16 +1433,14 @@ impl IsBSJHg2 {
                                         2 * site2_new - site1_new + 5,
                                     )
                                 }
+                            } else if site2_new + self.linear_range_size_min > chr_taga_len {
+                                java_substring(chr_taga, site2_new, chr_taga_len)
                             } else {
-                                if site2_new + self.linear_range_size_min > chr_taga_len {
-                                    java_substring(chr_taga, site2_new, chr_taga_len)
-                                } else {
-                                    java_substring(
-                                        chr_taga,
-                                        site2_new,
-                                        site2_new + self.linear_range_size_min,
-                                    )
-                                }
+                                java_substring(
+                                    chr_taga,
+                                    site2_new,
+                                    site2_new + self.linear_range_size_min,
+                                )
                             };
                             let circ3_started = scan1_profile_enabled().then(Instant::now);
                             tag = self.is_in_circ_rna_3(
@@ -1530,7 +1523,7 @@ impl IsBSJHg2 {
         let quant = circ_line_arr[12].parse::<i32>().unwrap_or(0);
         let chr_taga_len = chr_taga.len() as i32;
         let circ_range_seq = if start_site - 3 < 0 && end_site + 2 > chr_taga_len {
-            &chr_taga[..]
+            chr_taga
         } else if start_site - 3 < 0 {
             java_substring(chr_taga, 0, end_site + 2)
         } else if end_site + 2 > chr_taga_len {
@@ -1574,7 +1567,7 @@ impl IsBSJHg2 {
                         } else {
                             linear_range = java_substring(chr_taga, 0, start_site - 1);
                         }
-                    } else if start_site - 1 >= self.linear_range_size_min {
+                    } else if start_site > self.linear_range_size_min {
                         linear_range = java_substring(
                             chr_taga,
                             start_site - self.linear_range_size_min - 1,

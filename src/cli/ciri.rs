@@ -269,14 +269,14 @@ fn write_and_log_segments_bam(
         input_path,
         threads,
     )?;
-    log_info(log_writer, "Output segments BAM", &bam_path)?;
+    log_info(log_writer, "Segments BAM", &bam_path)?;
     Ok(())
 }
 
 /// Formats the isoform stage summary for the CLI run log.
 fn format_isoform_summary(summary: IsoformRunSummary) -> String {
     format!(
-        "Assembled {} high-confidence isoforms from {} circRNAs",
+        "Assembled {} mature circRNA isoforms ({} loci)",
         summary.fasta_isoforms, summary.fasta_circ_rnas,
     )
 }
@@ -1429,7 +1429,7 @@ pub fn main() -> Result<()> {
             )?;
             log_info(
                 &mut log_writer,
-                "Output isoform files",
+                "Isoform output",
                 &format!(
                     "{}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv",
                     args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
@@ -1437,10 +1437,8 @@ pub fn main() -> Result<()> {
             )?;
             {
                 let mut msg = format!(
-                    "quantified {} loci ({} multi-isoform) -> {}.isoforms.usage.tsv",
-                    isoform_summary.em_loci_quantified,
-                    isoform_summary.em_multi_iso_loci,
-                    args.out_prefix
+                    "Quantified {} loci ({} multi-isoform)",
+                    isoform_summary.em_loci_quantified, isoform_summary.em_multi_iso_loci
                 );
                 // NA-skip anomaly check (2026-11-26 contract): a single-sample
                 // locus always carries this sample's own Summary BSJ, so a
@@ -1452,7 +1450,7 @@ pub fn main() -> Result<()> {
                         isoform_summary.em_na_loci
                     ));
                 }
-                log_info(&mut log_writer, "EM usage", &msg)?;
+                log_info(&mut log_writer, "EM quantification", &msg)?;
             }
             log_info(
                 &mut log_writer,
@@ -1528,9 +1526,6 @@ pub fn main() -> Result<()> {
         "Generating candidate BSJ index...",
     )?;
     let scan2_seq_len = (scan1.read_len - 12).max(1);
-    // Scan1 is no longer needed once its output file and derived read length have
-    // been materialized, so drop it before Scan2 to keep whole-genome RSS lower.
-    drop(scan1);
     let mut scan2 = Scan2::new(args.min_mapq, args.linear_range_size_min, scan2_seq_len);
     scan2.set_mem_limit(mem_limit);
     scan2.build_index(&bsj1_output)?;
@@ -1674,7 +1669,7 @@ pub fn main() -> Result<()> {
     )?;
     log_info(
         &mut log_writer,
-        "Processing segments",
+        "Building segments",
         "Generating read-level junction paths...",
     )?;
     let mut segment_progress_log =
@@ -1700,7 +1695,7 @@ pub fn main() -> Result<()> {
     let segment_summary = segment_summary_result?;
     log_info(
         &mut log_writer,
-        "Output segments file",
+        "Output segments",
         &format!("{}.segments", args.out_prefix),
     )?;
     write_and_log_segments_bam(
@@ -1760,7 +1755,7 @@ pub fn main() -> Result<()> {
     )?;
     log_info(
         &mut log_writer,
-        "Reconstructing isoforms",
+        "Building isoforms",
         "Calling circRNA isoforms from splice graphs...",
     )?;
     let isoform_summary = rebuild_major_isoforms_from_segments(
@@ -1773,7 +1768,7 @@ pub fn main() -> Result<()> {
     )?;
     log_info(
         &mut log_writer,
-        "Output isoform files",
+        "Isoform output",
         &format!(
             "{}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.isoforms.usage.tsv",
             args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
@@ -1781,8 +1776,8 @@ pub fn main() -> Result<()> {
     )?;
     {
         let mut msg = format!(
-            "quantified {} loci ({} multi-isoform) -> {}.isoforms.usage.tsv",
-            isoform_summary.em_loci_quantified, isoform_summary.em_multi_iso_loci, args.out_prefix
+            "Quantified {} circRNA loci ({} multi-isoform)",
+            isoform_summary.em_loci_quantified, isoform_summary.em_multi_iso_loci
         );
         // Same NA-skip anomaly note as the --continue path above.
         if isoform_summary.em_na_loci > 0 {
@@ -1791,7 +1786,7 @@ pub fn main() -> Result<()> {
                 isoform_summary.em_na_loci
             ));
         }
-        log_info(&mut log_writer, "EM usage", &msg)?;
+        log_info(&mut log_writer, "EM quantification", &msg)?;
     }
     log_info(
         &mut log_writer,

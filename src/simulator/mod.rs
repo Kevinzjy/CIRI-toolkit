@@ -13,6 +13,7 @@ mod shuffle;
 use crate::fasta::FastaReader;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::f64::consts::TAU;
@@ -162,7 +163,7 @@ pub struct SimulateArgs {
 
     /// Per-unique-exon probability of marking an exon coordinate circRNA-exclusive.
     ///
-    /// Ignored when `--circ-anno` is set; that mode derives exon truth flags
+    /// Ignored when `--ciri-long` is set; that mode derives exon truth flags
     /// from actual overlap with the linear annotation instead of randomness.
     #[arg(long = "exon-exclusive-rate", default_value_t = 0.25)]
     pub exon_exclusive_rate: f64,
@@ -187,7 +188,7 @@ pub struct SimulateArgs {
 
     /// Expand N randomly selected loci with synthetic alternative isoforms.
     ///
-    /// `--circ-anno` mode only. Each selected locus gains 1..`--max-extra-isoforms`
+    /// `--ciri-long` mode only. Each selected locus gains 1..`--max-extra-isoforms`
     /// extra chains built by exon skipping from its longest input chain, with the
     /// exact per-locus count and skip positions chosen by `--seed`. Synthetic
     /// chains share the BSJ boundaries, so truth multi-isoform loci all keep one
@@ -246,6 +247,10 @@ pub struct SimulateArgs {
     /// reads after) for debugging.
     #[arg(long = "no-shuffle", default_value_t = false)]
     pub no_shuffle: bool,
+
+    /// Number of parallel generation worker threads (0 = auto)
+    #[arg(short = 't', long = "threads", default_value_t = 0)]
+    pub threads: usize,
 }
 
 impl SimulateArgs {
@@ -266,8 +271,6 @@ impl SimulateArgs {
         }
     }
 }
-
-/// User-facing summary returned by one simulator run.
 
 /// User-facing summary returned by one simulator run.
 ///
@@ -424,27 +427,27 @@ struct SimIsoform {
     bsj_read_pair_count: usize,
 }
 
-/// One circular locus parsed from a `--circ-anno` GTF before gene reconciliation.
+/// One circular locus parsed from a `--ciri-long` GTF before gene reconciliation.
 ///
 /// `gene_id` preserves the external circ locus identity (the collapse.info
 /// converter uses the CIRI-long `circ_id`). Host-gene resolution is done later
 /// by exon-coordinate overlap against `--anno` because cross-source GTFs cannot
 /// be joined by identifier.
 #[derive(Clone, Debug)]
-struct CircAnnoLocus {
+struct CircCatalogLocus {
     gene_id: String,
     chrom: String,
     strand: char,
-    isoforms: Vec<CircAnnoIsoform>,
+    isoforms: Vec<CircCatalogIsoform>,
 }
 
-/// One circular isoform transcript from a `--circ-anno` GTF.
+/// One circular isoform transcript from a `--ciri-long` GTF.
 ///
 /// `exons` stays genomic ascending and non-overlapping; strand orientation is
 /// applied only when the transcript-oriented sequence and source map are built,
 /// matching the default sampling mode's chain representation.
 #[derive(Clone, Debug)]
-struct CircAnnoIsoform {
+struct CircCatalogIsoform {
     transcript_id: String,
     exons: Vec<(usize, usize)>,
 }
@@ -507,6 +510,71 @@ struct SegmentToken {
 #[derive(Clone, Debug)]
 struct Lcg64 {
     state: u64,
+}
+
+// RNG v2 contract (2026-11-29): generation randomness lives in per-locus /
+// per-linear-task salted streams instead of one sequential stream, so loci
+// can be simulated in parallel across threads AND across all samples at once.
+// The upstream stream (annotation exclusive-exon sampling, circ sampling,
+// usage profiles, budget solve) is unchanged and stays sequential. Same seed
+// still reproduces byte-identical output at any thread count, but the read
+// realization differs from pre-v2 binaries (fixtures generated before this
+// change are not reproducible with the new mapping).
+const LOCUS_STREAM_SALT: u64 = 0x5BD1_E995_5A5A_DEAD;
+const LINEAR_TASK_SALT: u64 = 0xC3C3_3C3C_ABCD_EF01;
+const LINEAR_COVERAGE_SALT: u64 = 0xE7E7_7E7E_9ABC_DEF0;
+const TASK_PAIRS: usize = 8_000;
+
+/// Derives the content-stream seed for one parallel generation task.
+///
+/// Task index mixes in via a golden-ratio multiplier and the sample index via
+/// a rotation so locus/sample/task combinations land on distinct LCG states;
+/// the LCG advancement decorrelates nearby seeds anyway.
+fn stream_seed(seed: u64, salt: u64, task_idx: usize, sample_idx: usize) -> u64 {
+    seed ^ salt
+        ^ (task_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (sample_idx as u64).rotate_left(1)
+}
+
+/// Timestamp prefix matching the ciri pipeline log format.
+fn now_ts() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// One bare INFO phase line: `<ts> [INFO] <message>`.
+fn log_info(msg: &str) {
+    eprintln!("{} [INFO] {}", now_ts(), msg);
+}
+
+/// One INFO key/value line with the ciri-style 18-char label column.
+fn log_kv(label: &str, value: &str) {
+    eprintln!("{} [INFO] {:<17}: {}", now_ts(), label, value);
+}
+
+fn log_warn(msg: &str) {
+    eprintln!("{} [WARNING] {}", now_ts(), msg);
+}
+
+/// Per-sample emit state owned across the parallel generation phases.
+///
+/// Writers, the salted shuffle stream, and the spill sink live here so locus
+/// tasks can target every sample simultaneously; `circs` is the per-sample
+/// clone that accumulates post-generation counters for the truth tables.
+struct SampleEmit {
+    sample_idx: usize,
+    prefix: String,
+    circs: Vec<SimCirc>,
+    r1_tmp_path: PathBuf,
+    r2_tmp_path: PathBuf,
+    r1_gz_path: PathBuf,
+    r2_gz_path: PathBuf,
+    r1_writer: BufWriter<File>,
+    r2_writer: BufWriter<File>,
+    read_truth: BufWriter<File>,
+    shuffle_rng: Lcg64,
+    sink: shuffle::PairShuffleSink,
+    next_read_index: usize,
+    linear_emitted: usize,
 }
 
 impl Lcg64 {
@@ -646,7 +714,7 @@ fn read_annotation_model(
     }
 
     let mut exclusive_exons = BTreeSet::new();
-    // Rate 0 is used by `--circ-anno` mode; skipping the draw loop keeps that
+    // Rate 0 is used by `--ciri-long` mode; skipping the draw loop keeps that
     // mode free of pointless RNG consumption and avoids the pathological
     // gen_f64()==0.0 case marking an exon exclusive.
     if exon_exclusive_rate > 0.0 {
@@ -766,12 +834,12 @@ fn write_linear_annotation(model: &AnnotationModel, prefix: &str) -> Result<()> 
 /// keyed by `gene_id`. The map is the CIRI-long expression evidence used for
 /// per-locus depth weighting; loci missing from it fall back to uniform
 /// `--circ-coverage` in `build_circs_from_annotation`.
-fn read_circ_annotation_model(
+fn read_circ_catalog_model(
     circ_gtf: &str,
     reference: &HashMap<String, String>,
     chrom_filter: Option<&str>,
     read_len: usize,
-) -> Result<(Vec<CircAnnoLocus>, HashMap<String, u64>)> {
+) -> Result<(Vec<CircCatalogLocus>, HashMap<String, u64>)> {
     let file = File::open(circ_gtf).with_context(|| format!("cannot open circ GTF: {circ_gtf}"))?;
     let reader = BufReader::new(file);
     // (gene_id, transcript_id) -> (chrom, strand, raw exon coords)
@@ -843,10 +911,10 @@ fn read_circ_annotation_model(
         entry.2.push((start, end));
     }
 
-    let mut loci: Vec<Option<CircAnnoLocus>> = locus_order
+    let mut loci: Vec<Option<CircCatalogLocus>> = locus_order
         .iter()
         .map(|gene_id| {
-            Some(CircAnnoLocus {
+            Some(CircCatalogLocus {
                 gene_id: gene_id.clone(),
                 chrom: String::new(),
                 strand: '+',
@@ -916,7 +984,7 @@ fn read_circ_annotation_model(
             skipped_short_isoforms += 1;
             continue;
         }
-        locus.isoforms.push(CircAnnoIsoform {
+        locus.isoforms.push(CircCatalogIsoform {
             transcript_id,
             exons,
         });
@@ -930,12 +998,14 @@ fn read_circ_annotation_model(
         built.push(locus);
     }
     if skipped_short_isoforms > 0 || dropped_loci > 0 {
-        eprintln!(
+        // Dropped loci/isoforms silently reduce the catalog; surface this as
+        // a warning so users notice catalog losses instead of a bare stat.
+        log_warn(&format!(
             "Loaded {} circ loci from {circ_gtf} ({} isoforms shorter than --read-len dropped, {} loci dropped)",
             built.len(),
             skipped_short_isoforms,
             dropped_loci
-        );
+        ));
     }
     Ok((built, locus_bsj_reads_map))
 }
@@ -1336,7 +1406,7 @@ fn select_fastq_compressor() -> Result<FastqCompressor> {
         executable_exists("gzip"),
     )?;
     if compressor == FastqCompressor::Gzip {
-        eprintln!("pigz not found; falling back to gzip for simulator FASTQ compression");
+        log_warn("pigz not found; falling back to gzip for simulator FASTQ compression");
     }
     Ok(compressor)
 }
@@ -1641,7 +1711,7 @@ fn merged_overlap_bases(a: &[(usize, usize)], b: &[(usize, usize)]) -> usize {
 /// overlap; ties resolve to the lexicographically smallest gene id so results
 /// stay deterministic when overlapping genes share the locus.
 fn match_circ_locus_gene(
-    locus: &CircAnnoLocus,
+    locus: &CircCatalogLocus,
     gene_index: &HashMap<(String, char), Vec<GeneIntervals>>,
 ) -> Option<(String, usize)> {
     let genes = gene_index.get(&(locus.chrom.clone(), locus.strand))?;
@@ -1700,7 +1770,7 @@ fn match_circ_locus_gene(
 /// variant keeps the same BSJ as the base structure). Deterministic under
 /// `--seed`; variants must be chain-distinct and at least `min_len` bp.
 fn expand_locus_isoforms(
-    locus: &mut CircAnnoLocus,
+    locus: &mut CircCatalogLocus,
     max_extra: usize,
     min_len: usize,
     rng: &mut Lcg64,
@@ -1742,7 +1812,7 @@ fn expand_locus_isoforms(
             continue;
         }
         existing.insert(variant.clone());
-        locus.isoforms.push(CircAnnoIsoform {
+        locus.isoforms.push(CircCatalogIsoform {
             transcript_id: format!("{}.syn{}", locus.gene_id, added + 1),
             exons: variant,
         });
@@ -1751,7 +1821,7 @@ fn expand_locus_isoforms(
 }
 
 fn build_circs_from_annotation(
-    mut loci: Vec<CircAnnoLocus>,
+    mut loci: Vec<CircCatalogLocus>,
     bsj_by_locus: &HashMap<String, u64>,
     annotation: &AnnotationModel,
     reference: &HashMap<String, String>,
@@ -1779,11 +1849,16 @@ fn build_circs_from_annotation(
         );
     }
     let matched_count = loci.len() - unmatched.len();
-    eprintln!(
-        "Reconciled {} circ loci against --anno: {} matched genes, {} circ-only",
-        loci.len(),
-        matched_count,
-        unmatched.len()
+    // kv-style plan lines keep the label within the shared 17-char column so
+    // calibration output lines up with the startup parameter block.
+    log_kv(
+        "CIRI-long GTF",
+        &format!(
+            "Loaded {} circRNAs ({} genic, {} intergenic)",
+            loci.len(),
+            matched_count,
+            unmatched.len()
+        ),
     );
 
     // Multi-isoform expansion: synthetically enrich selected loci with exon
@@ -1813,9 +1888,12 @@ fn build_circs_from_annotation(
             }
         }
         let expanded = loci.iter().filter(|l| l.isoforms.len() >= 2).count();
-        eprintln!(
-            "Multi-isoform expansion: {} loci selected, {} loci now carry >=2 isoforms",
-            n_select, expanded
+        log_kv(
+            "Isoform expansion",
+            &format!(
+                "simulated extra isoforms for {} loci, now total {} loci with >=2 isoforms",
+                n_select, expanded
+            ),
         );
     }
 
@@ -1859,11 +1937,14 @@ fn build_circs_from_annotation(
                 );
             }
             let scale = fraction * total_target_pairs / unit_bsj_pairs;
-            eprintln!(
-                "BSJ fraction calibration: depth scale {:.6} targets {:.2}% of {} total pairs",
-                scale,
-                fraction * 100.0,
-                total_target_pairs as u64
+            log_kv(
+                "BSJ fraction",
+                &format!(
+                    "simulating {:.2}% BSJ pairs ({} total pairs, scaling factor {:.6})",
+                    fraction * 100.0,
+                    total_target_pairs as u64,
+                    scale
+                ),
             );
             scale
         }
@@ -1961,11 +2042,23 @@ fn build_circs_from_annotation(
             circ.read_pair_count as f64 * bsj_pair_probability(longest, args.read_len, args)
         })
         .sum();
-    eprintln!(
-        "Planned {} circular read pairs across {} loci; planned BSJ pairs ~{}",
-        planned_circ_pairs,
-        circs.len(),
-        planned_bsj_pairs as u64
+    // The BSJ share answers "how much of the circular plan yields BSJ
+    // evidence"; it is the theoretical ceiling for the post-run BSJ feature
+    // fraction and comes from the same insert model as the calibration.
+    let bsj_share = if planned_circ_pairs > 0 {
+        planned_bsj_pairs / planned_circ_pairs as f64 * 100.0
+    } else {
+        0.0
+    };
+    log_kv(
+        "circRNA reads",
+        &format!(
+            "planned {} circRNA-derived read pairs across {} loci, ~{} ({:.1}%) BSJ pairs",
+            planned_circ_pairs,
+            circs.len(),
+            planned_bsj_pairs as u64,
+            bsj_share
+        ),
     );
     Ok(circs)
 }
@@ -1975,7 +2068,7 @@ fn build_circs_from_annotation(
 /// Planning (pair counts and the `--bsj-fraction` solve) follows the longest
 /// isoform so multi-isoform loci keep the same circRNA-level coverage meaning
 /// as the default window-based model.
-fn locus_longest_isoform_len(locus: &CircAnnoLocus) -> usize {
+fn locus_longest_isoform_len(locus: &CircCatalogLocus) -> usize {
     locus
         .isoforms
         .iter()
@@ -2051,117 +2144,155 @@ fn choose_isoform_for_pair(
     usage.weights.len().saturating_sub(1)
 }
 
-/// Emits ordinary paired-end reads from circular isoforms and records read truth.
-fn write_circular_reads(
-    circs: &mut [SimCirc],
-    usage_profile: Option<&SampleUsageProfile>,
-    args: &SimulateArgs,
-    rng: &mut Lcg64,
-    shuffle_rng: &mut Lcg64,
-    sink: &mut shuffle::PairShuffleSink,
-    next_read_index: &mut usize,
-) -> Result<()> {
-    let qual = "I".repeat(args.read_len);
-    let started = Instant::now();
-    for (circ_idx, circ) in circs.iter_mut().enumerate() {
-        let circ_usage = usage_profile.and_then(|profile| profile.by_circ.get(circ_idx));
-        for pair_idx in 0..circ.read_pair_count {
-            let iso_idx = choose_isoform_for_pair(circ, circ_usage, pair_idx, rng);
-            let iso = &mut circ.isoforms[iso_idx];
-            let seq_len = iso.seq.len();
-            let source_map = source_map_for_exons(&iso.exon_chain, circ.strand);
-            let insert_len = sample_circular_insert_len(seq_len, args, rng);
-            let r1_start = rng.gen_range(seq_len);
-            let r2_start = (r1_start + insert_len.saturating_sub(args.read_len)) % seq_len;
-            let r1_template = circular_slice(&iso.seq, r1_start, args.read_len);
-            let r2_template = circular_slice(&iso.seq, r2_start, args.read_len);
-            let r1_seq = mutate_read(&r1_template, args.error_rate, rng);
-            let r2_seq = mutate_read(&revcomp(&r2_template), args.error_rate, rng);
-            let r1_segments =
-                format_segments(&source_map, circ.strand, r1_start, args.read_len, true);
-            let r2_segments =
-                format_segments(&source_map, circ.strand, r2_start, args.read_len, true);
-            let is_bsj = r1_segments.is_bsj || r2_segments.is_bsj;
-            let pair_crosses_boundary = crosses_boundary(r1_start, insert_len, seq_len);
-            // Simulator truth is restricted to read-level observable evidence.
-            // A read crossing the BSJ is already `bsj`; there is no separate
-            // truth-side `backward` bucket. Non-BSJ circular-origin fragments
-            // become `outward` only when their pair orientation is observable.
-            let is_outward = !is_bsj
-                && pair_crosses_boundary
-                && is_outward_facing_truth(
-                    &source_map,
-                    circ.strand,
-                    r1_start,
-                    r2_start,
-                    args.read_len,
-                );
-            let is_circular = is_bsj || is_outward;
-            let truth_type = if is_bsj {
-                "bsj"
-            } else if is_outward {
-                "outward"
-            } else {
-                "forward"
-            };
-            let read_id = format!("sim:{}", *next_read_index);
-            let metadata = format!(
-                "read_kind=circ circ_id={} isoform_id={} insert_len={}",
-                circ.circ_id, iso.isoform_id, insert_len
-            );
-            let r1_record = fastq_record(&format!("{read_id}/1"), &r1_seq, &qual, &metadata);
-            let r2_record = fastq_record(&format!("{read_id}/2"), &r2_seq, &qual, &metadata);
-            let truth_record = format!(
-                "{read_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{truth_type}\n",
-                circ.circ_id,
-                circ.chrom,
-                circ.start,
-                circ.end,
-                circ.strand,
-                iso.isoform_id,
-                usize::from(is_circular),
-                usize::from(is_bsj),
-                r1_segments.text,
-                usize::from(r1_segments.is_bsj),
-                r2_segments.text,
-                usize::from(r2_segments.is_bsj)
-            );
-            sink.push(&r1_record, &r2_record, &truth_record, shuffle_rng)?;
-            iso.read_pair_count += 1;
-            if is_bsj {
-                iso.bsj_read_pair_count += 1;
-                circ.bsj_read_pair_count += 1;
-                circ.bsj_read_count +=
-                    usize::from(r1_segments.is_bsj) + usize::from(r2_segments.is_bsj);
-            }
-            *next_read_index += 1;
-            if (*next_read_index - 1) % READ_PROGRESS_INTERVAL == 0 {
-                eprintln!(
-                    "[simulator] circular reads: {} pairs ({:.1}s)",
-                    *next_read_index - 1,
-                    started.elapsed().as_secs_f64()
-                );
-            }
-        }
-    }
-    Ok(())
+/// One staged read triplet ready for [`shuffle::PairShuffleSink::push`].
+struct StagedTriplet {
+    r1: String,
+    r2: String,
+    truth: String,
 }
 
-/// Emits linear background reads from the filtered annotation.
-fn write_linear_reads(
-    transcripts: &[Transcript],
-    reference: &HashMap<String, String>,
+/// Per-locus, per-sample counter deltas from parallel circular generation.
+///
+/// The serial applier folds these into the per-sample `SimCirc` clone so
+/// `write_isoform_truth` and the run summary keep seeing exactly the counters
+/// the old sequential generator maintained.
+struct CircLocusCounts {
+    iso_pairs: Vec<usize>,
+    iso_bsj_pairs: Vec<usize>,
+    circ_bsj_pairs: usize,
+    circ_bsj_reads: usize,
+}
+
+/// Generates one circular locus sub-task (a bounded pair range) for ONE sample.
+///
+/// Parallel unit of the RNG v2 contract: `rng` is a salted per-locus stream
+/// (`stream_seed`), so tasks are independent across threads and across
+/// samples, and every sample of one locus runs inside the same task to keep
+/// switching usage profiles paired. Read ids are pre-assigned from
+/// `read_id_base + pair_idx` (planned counts are known upstream), so no
+/// shared counter exists. Pure function — counter deltas are returned for the
+/// serial applier instead of mutating `circ`. Isoform source maps are built
+/// once per locus task; the old sequential generator rebuilt them per pair,
+/// which profiling showed dominated generation time.
+fn generate_circular_locus(
+    circ: &SimCirc,
+    usage: Option<&SampleCircUsage>,
     args: &SimulateArgs,
-    sampled_linear_coverage: f64,
+    pair_offset: usize,
+    pair_len: usize,
+    read_id_base: usize,
     rng: &mut Lcg64,
-    shuffle_rng: &mut Lcg64,
-    sink: &mut shuffle::PairShuffleSink,
-    next_read_index: &mut usize,
-) -> Result<()> {
-    let target_pairs = linear_pair_target(transcripts, args, sampled_linear_coverage);
-    if target_pairs == 0 {
-        return Ok(());
+) -> (Vec<StagedTriplet>, CircLocusCounts) {
+    let qual = "I".repeat(args.read_len);
+    let source_maps: Vec<Vec<SourceBase>> = circ
+        .isoforms
+        .iter()
+        .map(|iso| source_map_for_exons(&iso.exon_chain, circ.strand))
+        .collect();
+    let mut triplets = Vec::with_capacity(pair_len);
+    let mut counts = CircLocusCounts {
+        iso_pairs: vec![0; circ.isoforms.len()],
+        iso_bsj_pairs: vec![0; circ.isoforms.len()],
+        circ_bsj_pairs: 0,
+        circ_bsj_reads: 0,
+    };
+    for local_idx in 0..pair_len {
+        let pair_idx = pair_offset + local_idx;
+        let iso_idx = choose_isoform_for_pair(circ, usage, pair_idx, rng);
+        let iso = &circ.isoforms[iso_idx];
+        let seq_len = iso.seq.len();
+        let source_map = &source_maps[iso_idx];
+        let insert_len = sample_circular_insert_len(seq_len, args, rng);
+        let r1_start = rng.gen_range(seq_len);
+        let r2_start = (r1_start + insert_len.saturating_sub(args.read_len)) % seq_len;
+        let r1_template = circular_slice(&iso.seq, r1_start, args.read_len);
+        let r2_template = circular_slice(&iso.seq, r2_start, args.read_len);
+        let r1_seq = mutate_read(&r1_template, args.error_rate, rng);
+        let r2_seq = mutate_read(&revcomp(&r2_template), args.error_rate, rng);
+        let r1_segments = format_segments(source_map, circ.strand, r1_start, args.read_len, true);
+        let r2_segments = format_segments(source_map, circ.strand, r2_start, args.read_len, true);
+        let is_bsj = r1_segments.is_bsj || r2_segments.is_bsj;
+        let pair_crosses_boundary = crosses_boundary(r1_start, insert_len, seq_len);
+        // Simulator truth is restricted to read-level observable evidence.
+        // A read crossing the BSJ is already `bsj`; there is no separate
+        // truth-side `backward` bucket. Non-BSJ circular-origin fragments
+        // become `outward` only when their pair orientation is observable.
+        let is_outward = !is_bsj
+            && pair_crosses_boundary
+            && is_outward_facing_truth(source_map, circ.strand, r1_start, r2_start, args.read_len);
+        let is_circular = is_bsj || is_outward;
+        let truth_type = if is_bsj {
+            "bsj"
+        } else if is_outward {
+            "outward"
+        } else {
+            "forward"
+        };
+        let read_id = format!("sim:{}", read_id_base + local_idx);
+        let metadata = format!(
+            "read_kind=circ circ_id={} isoform_id={} insert_len={}",
+            circ.circ_id, iso.isoform_id, insert_len
+        );
+        let r1_record = fastq_record(&format!("{read_id}/1"), &r1_seq, &qual, &metadata);
+        let r2_record = fastq_record(&format!("{read_id}/2"), &r2_seq, &qual, &metadata);
+        let truth_record = format!(
+            "{read_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{truth_type}\n",
+            circ.circ_id,
+            circ.chrom,
+            circ.start,
+            circ.end,
+            circ.strand,
+            iso.isoform_id,
+            usize::from(is_circular),
+            usize::from(is_bsj),
+            r1_segments.text,
+            usize::from(r1_segments.is_bsj),
+            r2_segments.text,
+            usize::from(r2_segments.is_bsj)
+        );
+        triplets.push(StagedTriplet {
+            r1: r1_record,
+            r2: r2_record,
+            truth: truth_record,
+        });
+        counts.iso_pairs[iso_idx] += 1;
+        if is_bsj {
+            counts.iso_bsj_pairs[iso_idx] += 1;
+            counts.circ_bsj_pairs += 1;
+            counts.circ_bsj_reads +=
+                usize::from(r1_segments.is_bsj) + usize::from(r2_segments.is_bsj);
+        }
     }
+    (triplets, counts)
+}
+
+/// Folds one parallel locus task's counter deltas into a per-sample circ clone.
+fn apply_circ_locus_counts(circ: &mut SimCirc, counts: &CircLocusCounts) {
+    for (iso, &pairs) in circ.isoforms.iter_mut().zip(&counts.iso_pairs) {
+        iso.read_pair_count += pairs;
+    }
+    for (iso, &pairs) in circ.isoforms.iter_mut().zip(&counts.iso_bsj_pairs) {
+        iso.bsj_read_pair_count += pairs;
+    }
+    circ.bsj_read_pair_count += counts.circ_bsj_pairs;
+    circ.bsj_read_count += counts.circ_bsj_reads;
+}
+
+/// Shared read-only caches for parallel linear chunk generation.
+///
+/// Hoisted out of the per-pair loop: the old sequential generator rebuilt
+/// these per sample, and per-chunk clones would multiply the annotation's
+/// exon bases by the worker count. Chunks share these read-only caches.
+struct LinearChunkCaches<'a> {
+    usable: Vec<&'a Transcript>,
+    sequences: Vec<String>,
+    source_maps: Vec<Vec<SourceBase>>,
+}
+
+fn build_linear_chunk_caches<'a>(
+    transcripts: &'a [Transcript],
+    reference: &HashMap<String, String>,
+) -> Result<LinearChunkCaches<'a>> {
     let usable: Vec<&Transcript> = transcripts
         .iter()
         .filter(|tx| tx.exons.len() >= 2)
@@ -2169,30 +2300,49 @@ fn write_linear_reads(
     if usable.is_empty() {
         bail!("no usable transcripts for linear read simulation");
     }
-    let qual = "I".repeat(args.read_len);
-    let started = Instant::now();
-    // Streaming linear reads re-pick a transcript per attempt. Without these
-    // caches every attempt rebuilds the transcript sequence and segment map,
-    // which dominates 10^8-pair fixtures. Memory stays bounded: sequences sum
-    // to the annotation's exon bases and maps to its exon records.
-    let tx_sequences: Vec<String> = usable
+    let sequences = usable
         .iter()
         .map(|tx| isoform_sequence(reference, &tx.chrom, tx.strand, &tx.exons))
         .collect::<Result<Vec<_>>>()?;
-    let tx_source_maps: Vec<Vec<SourceBase>> = usable
+    let source_maps = usable
         .iter()
         .map(|tx| source_map_for_exons(&tx.exons, tx.strand))
         .collect();
+    Ok(LinearChunkCaches {
+        usable,
+        sequences,
+        source_maps,
+    })
+}
+
+/// Generates one bounded linear chunk for ONE sample.
+///
+/// Parallel unit of the RNG v2 linear phase: transcript selection per attempt
+/// stays the first rng draw (same rule as the old sequential loop), so a
+/// salted per-chunk stream keeps the sampling distribution over an
+/// independent realization. Read ids run `read_id_base .. +emitted`; a chunk
+/// may emit fewer than `chunk_target` pairs after its rejection-sampling
+/// attempt cap — the caller sums emitted counts across chunks and keeps the
+/// global shortfall bail, so id blocks stay unique even with gaps.
+fn generate_linear_chunk(
+    caches: &LinearChunkCaches,
+    args: &SimulateArgs,
+    read_id_base: usize,
+    chunk_target: usize,
+    rng: &mut Lcg64,
+) -> Vec<StagedTriplet> {
+    let qual = "I".repeat(args.read_len);
+    let mut triplets = Vec::with_capacity(chunk_target);
     let mut emitted = 0usize;
     let mut attempts = 0usize;
-    while emitted < target_pairs && attempts < target_pairs * 30 {
+    while emitted < chunk_target && attempts < chunk_target * 30 {
         attempts += 1;
         // Transcript selection must stay the first rng draw of the attempt so
-        // cached sequences do not change any sampling result.
-        let tx_idx = rng.gen_range(usable.len());
-        let tx = usable[tx_idx];
-        let tx_seq = &tx_sequences[tx_idx];
-        let source_map = &tx_source_maps[tx_idx];
+        // shared caches do not change any sampling result.
+        let tx_idx = rng.gen_range(caches.usable.len());
+        let tx = caches.usable[tx_idx];
+        let tx_seq = &caches.sequences[tx_idx];
+        let source_map = &caches.source_maps[tx_idx];
         let insert_len = sample_insert_len(args, rng);
         if tx_seq.len() <= insert_len || insert_len < args.read_len {
             continue;
@@ -2207,9 +2357,9 @@ fn write_linear_reads(
         };
         let r1_seq = mutate_read(r1_template, args.error_rate, rng);
         let r2_seq = mutate_read(&revcomp(r2_template), args.error_rate, rng);
-        let r1_segments = format_segments(&source_map, tx.strand, start, args.read_len, false);
-        let r2_segments = format_segments(&source_map, tx.strand, r2_start, args.read_len, false);
-        let read_id = format!("sim:{}", *next_read_index);
+        let r1_segments = format_segments(source_map, tx.strand, start, args.read_len, false);
+        let r2_segments = format_segments(source_map, tx.strand, r2_start, args.read_len, false);
+        let read_id = format!("sim:{}", read_id_base + emitted);
         let metadata = format!(
             "read_kind=linear gene_id={} transcript_id={} insert_len={}",
             tx.gene_id, tx.transcript_id, insert_len
@@ -2220,24 +2370,15 @@ fn write_linear_reads(
             "{read_id}\tNA\t{}\tNA\tNA\t{}\tNA\t0\t0\t{}\t0\t{}\t0\tforward\n",
             tx.chrom, tx.strand, r1_segments.text, r2_segments.text
         );
-        sink.push(&r1_record, &r2_record, &truth_record, shuffle_rng)?;
-        *next_read_index += 1;
+        triplets.push(StagedTriplet {
+            r1: r1_record,
+            r2: r2_record,
+            truth: truth_record,
+        });
         emitted += 1;
-        if emitted % READ_PROGRESS_INTERVAL == 0 {
-            eprintln!(
-                "[simulator] linear reads: {emitted} pairs ({:.1}s)",
-                started.elapsed().as_secs_f64()
-            );
-        }
     }
-    if emitted < target_pairs {
-        bail!(
-            "only emitted {emitted} linear read pairs after {attempts} attempts; try reducing --insert-len or --linear-coverage"
-        );
-    }
-    Ok(())
+    triplets
 }
-
 /// Writes the circRNA/isoform truth table after read counts are known.
 fn write_isoform_truth(circs: &[SimCirc], prefix: &str) -> Result<()> {
     let mut writer = BufWriter::new(File::create(prefixed_path(prefix, ".isoforms.tsv"))?);
@@ -2483,7 +2624,7 @@ fn validate_args(args: &SimulateArgs) -> Result<()> {
             bail!("--bsj-fraction must be in (0, 1], got {fraction}");
         }
         if args.ciri_long.is_none() {
-            bail!("--bsj-fraction requires --ciri-long mode: per-locus expression weighting is only defined for CIRI-long catalogs");
+            bail!("--bsj-fraction requires --ciri-long mode: per-locus expression weighting is only defined for CIRI-long GTFs");
         }
         if args.total_size_gbp() <= 0.0 {
             bail!("--bsj-fraction requires --total-size so the total pair budget is fixed");
@@ -2508,6 +2649,17 @@ fn validate_args(args: &SimulateArgs) -> Result<()> {
 /// shelling out to a subprocess.
 pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
     validate_args(&args)?;
+    log_kv("Reference FASTA", &args.ref_fasta);
+    log_kv("Annotation GTF", &args.gtf);
+    log_kv("Output sample", &args.out_prefixes.join(" "));
+    if let Some(catalog) = &args.ciri_long {
+        log_kv("CIRI-long GTF", catalog);
+    } else {
+        log_kv("circRNA number", &args.circ_count.to_string());
+    }
+    log_kv("circRNA coverage", &format!("{}", args.circ_coverage));
+    log_kv("Linear coverage", &format!("{}", args.linear_coverage));
+    log_kv("Switching events", &args.switching_event.to_string());
     let fastq_compressor = select_fastq_compressor()?;
     for prefix in &args.out_prefixes {
         if let Some(parent) = Path::new(prefix).parent() {
@@ -2520,7 +2672,7 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
     let mut rng = Lcg64::new(args.seed);
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
-    // `--circ-anno` mode keeps the full linear annotation intact: no random
+    // `--ciri-long` mode keeps the full linear annotation intact: no random
     // exclusive-exon deletion, so `.annotation.gtf` is the pruned `--anno` and
     // shared circ/linear exon coverage stays realistic.
     let exclusive_rate = if args.ciri_long.is_some() {
@@ -2538,7 +2690,7 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
     }
 
     let circs = if let Some(circ_gtf) = &args.ciri_long {
-        let (loci, locus_bsj_reads) = read_circ_annotation_model(
+        let (loci, locus_bsj_reads) = read_circ_catalog_model(
             circ_gtf,
             &fasta.chr_tcga_map,
             args.chrom.as_deref(),
@@ -2628,32 +2780,59 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
         }
         let coverage =
             linear_pairs_needed as f64 * (2.0 * args.read_len as f64) / exon_bases as f64;
-        eprintln!(
-            "Auto linear coverage {coverage:.4} to reach {:.1} Gbp: {} total pairs = {} circular + {} linear",
-            args.total_size_gbp(), total_target_pairs, circ_pairs, linear_pairs_needed
+        log_kv(
+            "Linear coverage",
+            &format!(
+                "rescaled to {coverage:.4}x coverage to reach {:.1} Gbp ({} total: {} circular + {} linear)",
+                args.total_size_gbp(),
+                total_target_pairs,
+                circ_pairs,
+                linear_pairs_needed
+            ),
         );
         Some(coverage)
     } else {
         None
     };
 
-    let mut sample_circs = Vec::with_capacity(args.out_prefixes.len());
+    // RNG v2 generation: per-sample emit state is created upfront, then
+    // circular loci run in parallel (each locus task emits ALL samples so
+    // switching usage profiles stay paired per locus), linear chunks run in
+    // parallel per sample, and finalize/compress stay serial per sample.
+    // Thread count never changes output bytes: task boundaries and the
+    // serial push order are fixed formulas, and each task owns a salted
+    // content stream (see the RNG v2 contract note above).
+    let sample_count = args.out_prefixes.len();
+    let threads = if args.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        args.threads.max(1)
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .context("build simulator thread pool")?;
+    let circ_pair_total: usize = circs.iter().map(|circ| circ.read_pair_count).sum();
+
+    let mut sample_circs = Vec::with_capacity(sample_count);
     let mut total_read_pairs = 0usize;
     let mut circ_read_pairs = 0usize;
     let mut linear_read_pairs = 0usize;
     let mut bsj_read_pairs = 0usize;
     let mut bsj_reads = 0usize;
+
+    let mut sample_states: Vec<SampleEmit> = Vec::with_capacity(sample_count);
     for (sample_idx, prefix) in args.out_prefixes.iter().enumerate() {
         write_linear_annotation(&annotation, prefix)?;
-        let mut circs_for_sample = circs.clone();
-        let profile = usage_profiles.get(sample_idx);
         let r1_tmp_path = prefixed_path(prefix, "_1.fq.tmp");
         let r2_tmp_path = prefixed_path(prefix, "_2.fq.tmp");
         let r1_gz_path = prefixed_path(prefix, "_1.fq.gz");
         let r2_gz_path = prefixed_path(prefix, "_2.fq.gz");
-        let mut r1_writer =
+        let r1_writer =
             BufWriter::with_capacity(STREAM_WRITE_BUFFER_BYTES, File::create(&r1_tmp_path)?);
-        let mut r2_writer =
+        let r2_writer =
             BufWriter::with_capacity(STREAM_WRITE_BUFFER_BYTES, File::create(&r2_tmp_path)?);
         let mut read_truth = BufWriter::with_capacity(
             STREAM_WRITE_BUFFER_BYTES,
@@ -2663,84 +2842,250 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
             read_truth,
             "read_id\tcirc_id\tchrom\tstart\tend\tstrand\tisoform_id\tis_circular\tis_bsj\tr1_segments\tr1_is_bsj\tr2_segments\tr2_is_bsj\ttype"
         )?;
-
-        let mut next_read_index = 1usize;
         // Deterministic output shuffling: a dedicated salted RNG reorders the
         // emitted triplets without touching the content sampling stream, so
         // BSJ reads are interleaved like a real library instead of clustering
         // at the file head (side-thread finding on the 24G run).
-        let mut shuffle_rng = Lcg64::new(args.seed ^ SHUFFLE_RNG_SALT ^ (sample_idx as u64));
+        let shuffle_rng = Lcg64::new(args.seed ^ SHUFFLE_RNG_SALT ^ (sample_idx as u64));
         // Scale buckets to the planned output: ~25k pairs per bucket keeps
         // finalize memory modest while the floor avoids an all-but-empty
         // staging fan-out on tiny fixtures and the cap keeps fds bounded even
         // when several simulator runs execute in parallel (cargo test).
-        let circ_pairs_planned: usize = circs.iter().map(|circ| circ.read_pair_count).sum();
-        let shuffle_buckets = (circ_pairs_planned / 25_000).clamp(8, SHUFFLE_BUCKETS);
-        let mut sink =
+        let shuffle_buckets = (circ_pair_total / 25_000).clamp(8, SHUFFLE_BUCKETS);
+        let sink =
             shuffle::PairShuffleSink::new(&prefixed_path(prefix, ".shuffle_tmp"), shuffle_buckets)?;
-        eprintln!("[simulator] streaming circular reads");
-        write_circular_reads(
-            &mut circs_for_sample,
-            profile,
-            &args,
-            &mut rng,
-            &mut shuffle_rng,
-            &mut sink,
-            &mut next_read_index,
-        )?;
-        eprintln!("[simulator] circular reads done; streaming linear background");
+        sample_states.push(SampleEmit {
+            sample_idx,
+            prefix: prefix.clone(),
+            circs: circs.clone(),
+            r1_tmp_path,
+            r2_tmp_path,
+            r1_gz_path,
+            r2_gz_path,
+            r1_writer,
+            r2_writer,
+            read_truth,
+            shuffle_rng,
+            sink,
+            next_read_index: 1,
+            linear_emitted: 0,
+        });
+    }
+
+    let started = Instant::now();
+    log_info("Generating circular reads...");
+    // Fixed circular task grid: (circ locus, pair offset, pair length). Task
+    // boundaries come from planned pair counts only, so any thread count
+    // produces the same id blocks and the same push order.
+    let mut circ_tasks: Vec<(usize, usize, usize)> = Vec::new();
+    for (ci, circ) in circs.iter().enumerate() {
+        let mut off = 0usize;
+        while off < circ.read_pair_count {
+            let len = TASK_PAIRS.min(circ.read_pair_count - off);
+            circ_tasks.push((ci, off, len));
+            off += len;
+        }
+    }
+    let mut circ_task_bases = Vec::with_capacity(circ_tasks.len());
+    {
+        let mut acc = 1usize;
+        for (_, _, len) in &circ_tasks {
+            circ_task_bases.push(acc);
+            acc += len;
+        }
+    }
+    let circ_wave = (threads * 4).clamp(32, 2048);
+    for wave_lo in (0..circ_tasks.len()).step_by(circ_wave) {
+        let wave_hi = (wave_lo + circ_wave).min(circ_tasks.len());
+        // Rayon collects the wave's results in fixed task order; the serial
+        // push below keeps the `?`-propagated sink writes outside the install
+        // closure, whose return type is `()`.
+        let wave_results: Vec<(Vec<Vec<StagedTriplet>>, Vec<CircLocusCounts>)> =
+            pool.install(|| {
+                circ_tasks[wave_lo..wave_hi]
+                    .par_iter()
+                    .enumerate()
+                    .map(|(wi, &(ci, off, len))| {
+                        let circ = &circs[ci];
+                        let mut per_sample = Vec::with_capacity(sample_count);
+                        let mut counts = Vec::with_capacity(sample_count);
+                        for sample_idx in 0..sample_count {
+                            let mut rng = Lcg64::new(stream_seed(
+                                args.seed,
+                                LOCUS_STREAM_SALT,
+                                ci,
+                                sample_idx,
+                            ));
+                            let usage = usage_profiles
+                                .get(sample_idx)
+                                .and_then(|profile| profile.by_circ.get(ci));
+                            let (triplets, counts_s) = generate_circular_locus(
+                                circ,
+                                usage,
+                                &args,
+                                off,
+                                len,
+                                circ_task_bases[wave_lo + wi],
+                                &mut rng,
+                            );
+                            per_sample.push(triplets);
+                            counts.push(counts_s);
+                        }
+                        (per_sample, counts)
+                    })
+                    .collect()
+            });
+        // Serial push in fixed task order: the shuffle-bucket assignment
+        // stream and the per-sample truth order stay deterministic no matter
+        // how the wave was scheduled.
+        for (wi, (per_sample, counts)) in wave_results.into_iter().enumerate() {
+            let (ci, _, len) = circ_tasks[wave_lo + wi];
+            for (sample_idx, triplets) in per_sample.into_iter().enumerate() {
+                let state = &mut sample_states[sample_idx];
+                for triplet in &triplets {
+                    state.sink.push(
+                        &triplet.r1,
+                        &triplet.r2,
+                        &triplet.truth,
+                        &mut state.shuffle_rng,
+                    )?;
+                }
+                apply_circ_locus_counts(&mut state.circs[ci], &counts[sample_idx]);
+                state.next_read_index += len;
+            }
+            let staged = sample_states[0].next_read_index - 1;
+            if staged / READ_PROGRESS_INTERVAL != (staged - len) / READ_PROGRESS_INTERVAL {
+                log_info(&format!(
+                    "circular reads: {} pairs ({:.1}s)",
+                    staged,
+                    started.elapsed().as_secs_f64()
+                ));
+            }
+        }
+    }
+    log_info("Generating linear reads...");
+
+    // Shared read-only transcript caches: built once and reused by every
+    // sample and chunk (the old generator rebuilt them per sample).
+    let linear_caches =
+        build_linear_chunk_caches(&annotation.linear_transcripts, &fasta.chr_tcga_map)?;
+    let linear_wave = threads.max(1);
+    let started_linear = Instant::now();
+    for state in sample_states.iter_mut() {
         // Auto mode reuses one deterministic solved coverage for every sample
-        // so each sample lands on the same pair budget; manual mode keeps the
-        // original Gaussian-sampled per-sample variability.
+        // so each sample lands on the same pair budget; manual mode keeps
+        // per-sample variability via a salted coverage stream (RNG v2: no
+        // shared sequential stream exists anymore).
+        let mut cov_rng = Lcg64::new(stream_seed(
+            args.seed,
+            LINEAR_COVERAGE_SALT,
+            0,
+            state.sample_idx,
+        ));
         let sampled_linear_coverage = match auto_linear_coverage {
             Some(coverage) => coverage,
-            None => sample_coverage(args.linear_coverage, args.scale, &mut rng),
+            None => sample_coverage(args.linear_coverage, args.scale, &mut cov_rng),
         };
-        write_linear_reads(
+        let target_pairs = linear_pair_target(
             &annotation.linear_transcripts,
-            &fasta.chr_tcga_map,
             &args,
             sampled_linear_coverage,
-            &mut rng,
-            &mut shuffle_rng,
-            &mut sink,
-            &mut next_read_index,
+        );
+        if target_pairs == 0 {
+            continue;
+        }
+        let n_tasks = target_pairs.div_ceil(TASK_PAIRS);
+        let mut total_linear_emitted = 0usize;
+        for wave_lo in (0..n_tasks).step_by(linear_wave) {
+            let wave_hi = (wave_lo + linear_wave).min(n_tasks);
+            let wave_results: Vec<Vec<StagedTriplet>> = pool.install(|| {
+                (wave_lo..wave_hi)
+                    .into_par_iter()
+                    .map(|ti| {
+                        let chunk_target = TASK_PAIRS.min(target_pairs - ti * TASK_PAIRS);
+                        let mut rng = Lcg64::new(stream_seed(
+                            args.seed,
+                            LINEAR_TASK_SALT,
+                            ti,
+                            state.sample_idx,
+                        ));
+                        generate_linear_chunk(
+                            &linear_caches,
+                            &args,
+                            circ_pair_total + 1 + ti * TASK_PAIRS,
+                            chunk_target,
+                            &mut rng,
+                        )
+                    })
+                    .collect()
+            });
+            // Serial push in fixed task order (see circ phase note).
+            for triplets in wave_results {
+                for triplet in &triplets {
+                    state.sink.push(
+                        &triplet.r1,
+                        &triplet.r2,
+                        &triplet.truth,
+                        &mut state.shuffle_rng,
+                    )?;
+                }
+                state.next_read_index += triplets.len();
+                total_linear_emitted += triplets.len();
+                state.linear_emitted += triplets.len();
+                if state.linear_emitted % READ_PROGRESS_INTERVAL == 0 {
+                    log_info(&format!(
+                        "linear reads: {} pairs ({:.1}s)",
+                        state.linear_emitted,
+                        started_linear.elapsed().as_secs_f64()
+                    ));
+                }
+            }
+        }
+        if total_linear_emitted < target_pairs {
+            bail!(
+                "only emitted {total_linear_emitted} linear read pairs after rejection-sampling attempt caps; try reducing --insert-len or --linear-coverage"
+            );
+        }
+    }
+    for mut state in sample_states.into_iter() {
+        // One finalize + compress pass per sample; generation phases above
+        // already fanned out across samples, so the shuffle bar carries the
+        // sample prefix to keep the per-sample rounds obvious.
+        log_info(&format!("Shuffling {}", state.prefix));
+        state.sink.finalize(
+            &mut state.r1_writer,
+            &mut state.r2_writer,
+            &mut state.read_truth,
+            &mut state.shuffle_rng,
         )?;
-        eprintln!("[simulator] read generation done; shuffling read order");
-        sink.finalize(
-            &mut r1_writer,
-            &mut r2_writer,
-            &mut read_truth,
-            &mut shuffle_rng,
-        )?;
-        eprintln!("[simulator] read generation done; compressing FASTQ");
-        r1_writer.flush()?;
-        r2_writer.flush()?;
-        read_truth.flush()?;
-        drop(r1_writer);
-        drop(r2_writer);
-        drop(read_truth);
-        compress_fastq_to_gz(&r1_tmp_path, &r1_gz_path, fastq_compressor)?;
-        compress_fastq_to_gz(&r2_tmp_path, &r2_gz_path, fastq_compressor)?;
-        write_isoform_truth(&circs_for_sample, prefix)?;
+        log_info(&format!("Compressing {}", state.prefix));
+        state.r1_writer.flush()?;
+        state.r2_writer.flush()?;
+        state.read_truth.flush()?;
+        drop(state.r1_writer);
+        drop(state.r2_writer);
+        drop(state.read_truth);
+        compress_fastq_to_gz(&state.r1_tmp_path, &state.r1_gz_path, fastq_compressor)?;
+        compress_fastq_to_gz(&state.r2_tmp_path, &state.r2_gz_path, fastq_compressor)?;
+        write_isoform_truth(&state.circs, &state.prefix)?;
 
-        let sample_total_read_pairs = next_read_index - 1;
-        let sample_circ_read_pairs: usize = circs_for_sample
-            .iter()
-            .map(|circ| circ.read_pair_count)
-            .sum();
+        let sample_total_read_pairs = state.next_read_index - 1;
+        let sample_circ_read_pairs: usize =
+            state.circs.iter().map(|circ| circ.read_pair_count).sum();
         total_read_pairs += sample_total_read_pairs;
         circ_read_pairs += sample_circ_read_pairs;
         linear_read_pairs += sample_total_read_pairs.saturating_sub(sample_circ_read_pairs);
-        bsj_read_pairs += circs_for_sample
+        bsj_read_pairs += state
+            .circs
             .iter()
             .map(|circ| circ.bsj_read_pair_count)
             .sum::<usize>();
-        bsj_reads += circs_for_sample
+        bsj_reads += state
+            .circs
             .iter()
             .map(|circ| circ.bsj_read_count)
             .sum::<usize>();
-        sample_circs.push(circs_for_sample);
+        sample_circs.push(state.circs);
     }
     if args.out_prefixes.len() > 1 {
         write_sample_usage_truths(&sample_circs, &usage_profiles)?;
@@ -2768,12 +3113,12 @@ pub fn run(args: SimulateArgs) -> Result<SimulationSummary> {
             let achieved = summary.bsj_read_pairs as f64 / summary.total_read_pairs as f64;
             let deviation = (achieved - fraction).abs() / fraction;
             if deviation > 0.25 {
-                eprintln!(
-                    "[simulator] WARNING: achieved BSJ fraction {:.4} deviates {:.0}% from the --bsj-fraction target {:.4}",
+                log_warn(&format!(
+                    "achieved BSJ fraction {:.4} deviates {:.0}% from the --bsj-fraction target {:.4}",
                     achieved,
                     deviation * 100.0,
                     fraction
-                );
+                ));
             }
         }
     }

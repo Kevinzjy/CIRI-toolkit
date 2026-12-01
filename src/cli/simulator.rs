@@ -15,6 +15,9 @@ use crate::simulator::{run, SimulateArgs};
 /// while the binary exposes the same argument contract to development scripts.
 pub fn main() -> Result<()> {
     let summary = run(SimulateArgs::parse())?;
-    eprintln!("{summary}");
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    for line in summary.to_string().lines() {
+        eprintln!("{} [INFO] {}", now, line);
+    }
     Ok(())
 }
