@@ -26,6 +26,13 @@
 //!   measured but EM assigned no reads. Explicit zeros are therefore
 //!   meaningful - downstream code must not call `eliminate_zeros()`.
 //!
+//! Schema handshake: `.zattrs` carries `"schema": "ciri.matrix"` and an
+//! integer `"schema_version"` (`MATRIX_SCHEMA` / `MATRIX_SCHEMA_VERSION`).
+//! `scripts/ciri_matrix_zarr_load.py` rejects any other value before it
+//! reads a matrix, which is what makes a later incompatible layout change
+//! safe to ship: bump the integer and older readers stop with one clear
+//! message instead of misreading the arrays.
+//!
 //! Memory bounds: every array is appended in fixed-size chunk buffers
 //! (`DATA_CHUNK_ENTRIES` / `INDPTR_CHUNK_ROWS`); the only caller-side working
 //! set is the per-row-block CSR reorder buffer in `ciri_as.rs`, which is
@@ -324,16 +331,17 @@ pub(crate) struct MatrixZarrStore {
 
 impl MatrixZarrStore {
     /// Creates the store directory and its static group metadata
-    /// (`.zgroup` + `.zattrs`). The caller must have removed any stale store
-    /// first so rerun semantics match the `File::create` overwrite behavior of
-    /// the TSV writers.
+    /// (`.zgroup` + `.zattrs`). Callers pass a fresh staging directory (see
+    /// `utils::StagedOutputDir`) so stale chunk files from an earlier run can
+    /// never mix with the new store and failed reruns leave the previous store
+    /// untouched.
     pub(crate) fn create(path: &Path) -> Result<Self> {
         fs::create_dir_all(path)?;
         fs::write(
             path.join(".zgroup"),
             format!("{{\"zarr_format\":{ZARR_FORMAT_V2}}}"),
         )?;
-        fs::write(path.join(".zattrs"), MATRIX_STORE_ZATTRS)?;
+        fs::write(path.join(".zattrs"), matrix_store_zattrs())?;
         Ok(Self {
             root: path.to_path_buf(),
         })
@@ -345,12 +353,33 @@ impl MatrixZarrStore {
     }
 }
 
-/// Store-level documentation written verbatim into `.zattrs`. This is the
-/// machine-readable copy of the user-approved matrix contract (2026-12-01);
-/// keep it in sync with docs/07 and the module docs above.
-const MATRIX_STORE_ZATTRS: &str = r#"{
-  "schema": "ciri.matrix",
-  "schema_version": 1,
+/// Machine-readable name of the store contract, written to `.zattrs` as
+/// `"schema"`. Readers reject a store whose schema differs, so this string is
+/// a public identifier: it is deliberately not derived from the crate name
+/// or version and must not change for an existing store layout.
+pub(crate) const MATRIX_SCHEMA: &str = "ciri.matrix";
+
+/// Version of the `MATRIX_SCHEMA` contract, written to `.zattrs` as
+/// `"schema_version"`.
+///
+/// The integer only moves when a change breaks a reader written against the
+/// previous version: a renamed or retyped array, a different CSR layout,
+/// new absent-cell semantics, or a new row order. Additive metadata (a new
+/// documentation key, an extra optional matrix group) keeps the version so
+/// stores from adjacent releases stay interchangeable. A bump must update
+/// `scripts/ciri_matrix_zarr_load.py` and docs/07 in the same change, because
+/// the loader refuses every version it does not know.
+pub(crate) const MATRIX_SCHEMA_VERSION: u32 = 1;
+
+/// Store-level documentation written into `.zattrs` by
+/// [`matrix_store_zattrs`]. The two `@...@` tokens are the only non-JSON
+/// text; every other byte is copied through unchanged, which keeps the file
+/// a hand-reviewable contract document. This is the machine-readable copy of
+/// the user-approved matrix contract (2026-12-01); keep it in sync with
+/// docs/07 and the module docs above.
+const MATRIX_STORE_ZATTRS_TEMPLATE: &str = r#"{
+  "schema": "@MATRIX_SCHEMA@",
+  "schema_version": @MATRIX_SCHEMA_VERSION@,
   "description": "CIRI cohort quantification matrices stored as Zarr v2 CSR sparse arrays",
   "matrices": {
     "bsj": {
@@ -374,14 +403,28 @@ const MATRIX_STORE_ZATTRS: &str = r#"{
   "format": "Zarr v2, CSR data/indices/indptr, zstd level 3"
 }"#;
 
+/// Renders the `.zattrs` document for one store.
+///
+/// Token substitution is used instead of `format!` so the JSON braces in the
+/// template stay unescaped and diffable; the result is byte-identical to the
+/// hand-written literal this replaced (the release A/B compares `.zattrs`
+/// byte for byte). The document is rebuilt per call because a run creates
+/// exactly one store, so no caching is worth a process-wide static.
+fn matrix_store_zattrs() -> String {
+    MATRIX_STORE_ZATTRS_TEMPLATE
+        .replace("@MATRIX_SCHEMA@", MATRIX_SCHEMA)
+        .replace(
+            "@MATRIX_SCHEMA_VERSION@",
+            &MATRIX_SCHEMA_VERSION.to_string(),
+        )
+}
+
 /// Test/validation helper: reads one Zarr v2 1-D array back into element
 /// bytes. Verifies the metadata contract (zstd compressor, dtype) before
 /// decoding so corrupt stores fail loudly instead of yielding silent garbage.
 #[cfg(test)]
 pub(crate) fn read_zarr_array_bytes(dir: &Path) -> Result<(String, Vec<u8>)> {
     use anyhow::{bail, Context};
-
-    use std::io::Read;
 
     let meta =
         fs::read_to_string(dir.join(".zarray")).context(".zarray missing (store not finished)")?;
@@ -471,18 +514,34 @@ pub(crate) fn read_zarr_array_i64(dir: &Path) -> Result<Vec<i64>> {
 mod tests {
     use super::*;
 
-    /// Writes a tiny CSR matrix through the real chunker with an oversized
-    /// data chunk cap override so multiple chunk files are exercised.
-    fn write_test_csr<T: ZarrElem>(root: &Path, name: &str, rows: &[Vec<(u32, T)>]) -> Result<()> {
-        fs::create_dir_all(root)?;
-        let mut writer = CsrZarrMatrixWriter::<T>::create(root, name)?;
-        for row in rows {
-            for (col, value) in row {
-                writer.push_entry(*col, *value)?;
-            }
-            writer.push_indptr(writer.nnz())?;
+    /// `.zattrs` is the public schema handshake, so it is checked from the
+    /// written file rather than from the constants: both identifiers must
+    /// appear as JSON values (not as leftover template tokens), every
+    /// documented matrix group must be named, and the document must stay
+    /// balanced enough for a reader's JSON parser to accept it.
+    #[test]
+    fn store_zattrs_declare_schema_version_and_matrices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_path = tmp.path().join("merged.matrix.zarr");
+        MatrixZarrStore::create(&store_path).unwrap();
+        let attrs = fs::read_to_string(store_path.join(".zattrs")).unwrap();
+        assert!(
+            attrs.contains(&format!("\"schema\": \"{MATRIX_SCHEMA}\",")),
+            "{attrs}"
+        );
+        assert!(
+            attrs.contains(&format!("\"schema_version\": {MATRIX_SCHEMA_VERSION},")),
+            "{attrs}"
+        );
+        for matrix in ["bsj", "ratio", "isoform_usage"] {
+            assert!(attrs.contains(&format!("\"{matrix}\": {{")), "{attrs}");
         }
-        writer.finish()
+        // The template tokens are the only non-JSON text in the document;
+        // none may survive substitution.
+        assert!(!attrs.contains('@'), "{attrs}");
+        assert_eq!(attrs.matches('{').count(), attrs.matches('}').count());
+        assert_eq!(attrs.matches('"').count() % 2, 0, "unbalanced quotes");
+        assert_eq!(matrix_store_zattrs(), attrs);
     }
 
     #[test]

@@ -16,15 +16,18 @@ vendor/
 
 # --- Local Debug/Temp Workspace ---
 tmp/
+web/
 docker/dist/
 
 # Ignore intermediate back-spliced junction (BSJ) files
 tests/chr1*
-tests/hg38*
-tests/multi*
+tests/run/
+tests/test_data.tar.gz
 
 # --- Backup and Temporary Files ---
 *.rs.bk
+__pycache__/
+*.py[cod]
 node_modules/
 .npm/
 
@@ -33,3 +36,4 @@ node_modules/
 
 # Compiled binary
 ciri-toolkit
+tests/mm10*

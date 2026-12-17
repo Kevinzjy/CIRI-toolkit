@@ -199,6 +199,20 @@ fn fsj_pair_dump_path() -> Option<String> {
     .clone()
 }
 
+/// Returns whether a traced read should log every Scan2 candidate.
+///
+/// Debug-only companion of `CIRI_TRACE_READS` / `--trace`: without it a
+/// traced read reports only the accepted candidate. The switch follows the
+/// shared `runtime::env_flag` convention (unset / empty / `0` / `false` /
+/// `off` / `no`, case-insensitive = off) and is
+/// read once per process like the other Scan2 switches, so no code path
+/// consults the environment directly any more. The former literal `"1"`
+/// check stays valid because `1` is on under the shared rule too.
+fn trace_all_candidates_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::runtime::env_flag("CIRI_TRACE_ALL_CANDS"))
+}
+
 /// Returns side-specific FSJ keys with strong linear support.
 ///
 /// The CIRI3-compatible FSJ counter treats a broad alignment span as enough
@@ -2081,9 +2095,17 @@ impl Scan2 {
     /// control range while preserving BSJ and isoform accuracy. `primary` and
     /// `filtered` remain explicit overrides for speed- or precision-first
     /// audits.
+    ///
+    /// Memoized like `strong_fsj_filter_enabled`: the caller is the per
+    /// read-group `may_support_non_bsj_segments` filter, and an uncached
+    /// environment read there takes the process environment lock once per
+    /// read group on every worker thread.
     fn non_bsj_outward_retention_mode() -> NonBsjOutwardRetention {
-        let value = env::var(NON_BSJ_OUTWARD_RETENTION_ENV).ok();
-        Self::parse_non_bsj_outward_retention_mode(value.as_deref())
+        static MODE: OnceLock<NonBsjOutwardRetention> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let value = env::var(NON_BSJ_OUTWARD_RETENTION_ENV).ok();
+            Self::parse_non_bsj_outward_retention_mode(value.as_deref())
+        })
     }
 
     /// Parses a configured non-BSJ outward retention mode.
@@ -3694,8 +3716,7 @@ impl Scan2 {
     ) -> Result<()> {
         let started = profile.map(|_| Instant::now());
         let trace_read = should_trace_read(id);
-        let trace_all_candidates =
-            trace_read && std::env::var("CIRI_TRACE_ALL_CANDS").ok().as_deref() == Some("1");
+        let trace_all_candidates = trace_read && trace_all_candidates_enabled();
         if self.scan1_ids.contains(id) {
             return Ok(());
         }
@@ -4179,8 +4200,7 @@ impl Scan2 {
         is_bsj_hg2: &mut IsBSJHg2,
     ) -> Result<Vec<String>> {
         let trace_read = should_trace_read(id);
-        let trace_all_candidates =
-            trace_read && std::env::var("CIRI_TRACE_ALL_CANDS").ok().as_deref() == Some("1");
+        let trace_all_candidates = trace_read && trace_all_candidates_enabled();
         if scan1_claims.contains_both_mates(id) {
             return Ok(Vec::new());
         }

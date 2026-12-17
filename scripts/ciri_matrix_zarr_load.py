@@ -24,6 +24,14 @@ Typical use:
     usage_df = store.usage(dense=True)    # DataFrame: NaN = not measured
     per_sample = store.detection_counts() # loci with BSJ reads, per sample
 
+Store contract: `<prefix>.matrix.zarr/.zattrs` declares `schema` and
+`schema_version`. The constructor refuses any other schema or version before
+it reads a matrix, so a store written by an incompatible `ciri-assemble`
+fails with one explicit message instead of a shape or key error deep in the
+CSR decode. A reader-visible layout change must bump
+`MATRIX_SCHEMA_VERSION` in `src/matrix_zarr.rs` and
+`SUPPORTED_SCHEMA_VERSION` here in the same change.
+
 Dependencies: `numpy`, `pandas`, `scipy`, `zarr` (pip install zarr numpy
 scipy pandas).
 """
@@ -31,6 +39,8 @@ scipy pandas).
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -45,8 +55,19 @@ DENSE_CELL_LIMIT = 2_000_000_000
 
 
 
+# `.zattrs` handshake with `src/matrix_zarr.rs` (MATRIX_SCHEMA /
+# MATRIX_SCHEMA_VERSION). The version only moves on reader-breaking changes.
+SUPPORTED_SCHEMA = "ciri.matrix"
+SUPPORTED_SCHEMA_VERSION = 1
+
+
 def _read_table(path: Path) -> pd.DataFrame:
     return pd.read_csv(path, sep="\t")
+
+
+class UnsupportedStoreError(ValueError):
+    """The store is not a CIRI matrix store, or uses a schema version this
+    loader cannot read."""
 
 
 class CircMatrixStore:
@@ -54,10 +75,70 @@ class CircMatrixStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        # The handshake reads `.zattrs` directly, before the group is opened:
+        # `zarr.open_group` reports a directory that is not a group at all as
+        # "group not found at path ''", which says nothing about the cause.
+        self._check_schema(self._read_store_attrs())
         self.group = zarr.open_group(str(self.path), mode="r")
         self.samples = _read_samples(self.path)
         self.circ = _read_table(self.path / "circRNA.tsv")
         self.isoforms = _read_table(self.path / "isoforms.tsv")
+
+    def _read_store_attrs(self) -> dict:
+        """Returns the parsed `.zattrs` object; `{}` when the file is absent.
+
+        A file that exists but is not a JSON object is reported as an
+        unsupported store rather than passed to zarr, whose attribute loader
+        would raise a lower-level parse error.
+        """
+        attrs_path = self.path / ".zattrs"
+        try:
+            with attrs_path.open(encoding="utf-8") as handle:
+                attrs = json.load(handle)
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise UnsupportedStoreError(
+                f"{self.path}: .zattrs cannot be read as JSON ({exc})"
+            ) from exc
+        if not isinstance(attrs, dict):
+            raise UnsupportedStoreError(
+                f"{self.path}: .zattrs must be a JSON object, "
+                f"got {type(attrs).__name__}"
+            )
+        return attrs
+
+    def _check_schema(self, attrs: dict) -> None:
+        """Validates the `.zattrs` schema handshake before any array is read.
+
+        Runs first so a foreign directory, a store from another tool, or a
+        newer incompatible store reports the actual cause instead of failing
+        later on a missing group or a misinterpreted CSR array.
+        """
+        schema = attrs.get("schema")
+        version = attrs.get("schema_version")
+        if schema != SUPPORTED_SCHEMA:
+            raise UnsupportedStoreError(
+                f"{self.path} is not a CIRI matrix store: .zattrs schema="
+                f"{schema!r}, expected {SUPPORTED_SCHEMA!r}"
+            )
+        if isinstance(version, bool) or version != SUPPORTED_SCHEMA_VERSION:
+            newer = (
+                isinstance(version, int)
+                and not isinstance(version, bool)
+                and version > SUPPORTED_SCHEMA_VERSION
+            )
+            remedy = (
+                "the store was written by a newer ciri-assemble; update this "
+                "loader to match that toolkit version"
+                if newer
+                else "re-run ciri-assemble with the current toolkit or use "
+                "the loader shipped with the toolkit that wrote the store"
+            )
+            raise UnsupportedStoreError(
+                f"{self.path} uses {schema} schema_version={version!r}, but "
+                f"this loader supports {SUPPORTED_SCHEMA_VERSION}: {remedy}"
+            )
 
     def _csr(self, group: str) -> csr_matrix:
         data = np.asarray(self.group[f"{group}/data"])
@@ -149,7 +230,11 @@ def _main() -> int:
     parser.add_argument("--export-ratio", help="densify ratio to a TSV (absent = 0)")
     args = parser.parse_args()
 
-    store = CircMatrixStore(args.store)
+    try:
+        store = CircMatrixStore(args.store)
+    except UnsupportedStoreError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(store.summary())
 
     def export(frame: pd.DataFrame, index_name: str, out: str) -> None:

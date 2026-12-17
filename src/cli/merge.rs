@@ -6,12 +6,13 @@
 //! BAM/SAM files, so the output can be used as the external `--circ` catalog
 //! for a later sample-specific second pass.
 
+use crate::utils::{compare_human_chrom, StagedOutputFile};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 /// Parsed command-line arguments for `ciri-merge`.
@@ -46,29 +47,6 @@ struct CircKey {
     start: i64,
     end: i64,
     strand: String,
-}
-
-/// Stable sort key that keeps common chromosome names in genomic order.
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct ChromSortKey {
-    group: u8,
-    rank: u32,
-    suffix: String,
-}
-
-impl Ord for ChromSortKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.group
-            .cmp(&other.group)
-            .then_with(|| self.rank.cmp(&other.rank))
-            .then_with(|| self.suffix.cmp(&other.suffix))
-    }
-}
-
-impl PartialOrd for ChromSortKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 /// Per-sample evidence contributing to one shared circRNA boundary.
@@ -268,9 +246,10 @@ fn normalize_strand(strand: &str) -> String {
 ///
 /// The first six columns follow BED6 conventions with 0-based half-open
 /// coordinates. The score uses capped total BSJ support so the file remains
-/// directly usable by BED-aware tools.
+/// directly usable by BED-aware tools. Output is staged to a sibling temp file
+/// and published atomically via `rename()`.
 fn write_circ_bed_catalog(path: &str, entries: &[(CircKey, CohortCircSupport)]) -> Result<()> {
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+    let mut writer = StagedOutputFile::create(path, 1024 * 1024)?;
     for (key, support) in entries {
         let total_bsj_reads = total_bsj_reads(support);
         writeln!(
@@ -284,7 +263,7 @@ fn write_circ_bed_catalog(path: &str, entries: &[(CircKey, CohortCircSupport)]) 
             key.strand
         )?;
     }
-    writer.flush()?;
+    writer.commit()?;
     Ok(())
 }
 
@@ -309,45 +288,10 @@ fn total_bsj_reads(support: &CohortCircSupport) -> i64 {
 
 /// Compares shared circRNA keys in coordinate order.
 fn compare_circ_keys(left: &CircKey, right: &CircKey) -> Ordering {
-    chrom_sort_key(&left.chrom)
-        .cmp(&chrom_sort_key(&right.chrom))
+    compare_human_chrom(&left.chrom, &right.chrom)
         .then_with(|| left.start.cmp(&right.start))
         .then_with(|| left.end.cmp(&right.end))
         .then_with(|| left.strand.cmp(&right.strand))
-}
-
-/// Builds a human-genome-friendly chromosome key while keeping generic contigs deterministic.
-fn chrom_sort_key(chrom: &str) -> ChromSortKey {
-    let core = chrom.strip_prefix("chr").unwrap_or(chrom);
-    if let Ok(rank) = core.parse::<u32>() {
-        return ChromSortKey {
-            group: 0,
-            rank,
-            suffix: String::new(),
-        };
-    }
-    match core {
-        "X" => ChromSortKey {
-            group: 0,
-            rank: 23,
-            suffix: String::new(),
-        },
-        "Y" => ChromSortKey {
-            group: 0,
-            rank: 24,
-            suffix: String::new(),
-        },
-        "M" | "MT" => ChromSortKey {
-            group: 0,
-            rank: 25,
-            suffix: String::new(),
-        },
-        _ => ChromSortKey {
-            group: 1,
-            rank: 0,
-            suffix: chrom.to_string(),
-        },
-    }
 }
 
 #[cfg(test)]

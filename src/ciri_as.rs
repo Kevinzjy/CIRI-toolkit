@@ -4,50 +4,45 @@
 //! The CIRI3 Rust path is parity-sensitive, so all circRNA internal-structure
 //! work stays in a post-Summary phase that consumes the final circRNA table and
 //! sidecar alignment evidence without feeding evidence back into BSJ detection.
-//! The current deliverable is `<prefix>.segments`: a read-level, splice-aware
-//! representation of confirmed BSJ reads that can be compared directly against
-//! simulator truth before full-length path reconstruction is re-enabled on top
-//! of it. Full-length reconstruction is likewise a sidecar: it consumes the
-//! completed segment rows and writes one rank 1 major isoform per
-//! Summary-confirmed circRNA without changing CIRI3 `.out` or `.bsj`
-//! decisions. Multi-sample major isoform switching can later reuse the same
-//! structure fields without changing the core BSJ contract.
+//! Read-level materialization produces `<prefix>.segments` (and the companion
+//! `<prefix>.segments.bam/.bai` review track). Isoform reconstruction then
+//! re-parses `<prefix>.segments`, enumerates pseudo-all candidates per locus,
+//! quantifies isoform usage via capture-corrected EM, and writes
+//! `<prefix>.isoforms.gtf`, `.isoforms.all.fa`, `.isoforms.mature.fa`,
+//! `.isoforms.usage.tsv`, and `.bedpe` without changing CIRI3 `.out` or `.bsj`
+//! decisions. Multi-sample `ciri-assemble` shares the same candidate, EM, and
+//! output writers over a cohort of second-pass prefixes and adds cross-sample
+//! matrices (TSV or `--zarr` CSR) and switching calls.
 
-use crate::matrix_zarr::{MatrixZarrStore, ZarrElem};
+use crate::matrix_zarr::{CsrZarrMatrixWriter, MatrixZarrStore, ZarrElem};
+use crate::run_log::CohortLogger;
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::Local;
 use indicatif::{ProgressBar, ProgressStyle};
 use memmap2::Mmap;
-use noodles::bam;
-use noodles::sam::{
-    self,
-    alignment::{
-        record::{
-            data::field::{Tag, Value},
-            Data as _,
-        },
-        Record as _,
-    },
-};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{hash_map::DefaultHasher, BTreeMap, HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::annotation::Annotation;
 use crate::annotation::GeneSpan;
-use crate::sam_bam::{detect_format, InputFormat};
 use crate::utils::{
-    bam_shard_count, bsj_payload_start, cigar_is_full_match, clip_match_placements,
-    clip_placement_cigar, clip_sequence_payload, exact_clip_match_positions, is_bsj_mate_label,
-    parse_cigar_ops_basic, parse_clip_payload, part_path, reverse_complement,
+    bsj_payload_start, cigar_is_full_match, clip_match_placements, clip_placement_cigar,
+    clip_sequence_payload, compare_human_chrom, exact_clip_match_positions, human_chrom_sort_key,
+    is_bsj_mate_label, parse_cigar_ops_basic, parse_clip_payload, part_path, reverse_complement,
+    HumanChromSortKey, StagedOutputDir, StagedOutputFile, StagedPath,
 };
 
 const MIN_INTRON: i32 = 70;
@@ -76,7 +71,6 @@ const CONFIRMED_BSJ_BOUNDARY_CORRECTION_WINDOW: i32 = 16;
 /// lose, but it keeps exact transcript or read-specific support from being
 /// displaced by one-base microhomology ties.
 const JUNCTION_SEQUENCE_EVIDENCE_TIE_BONUS: i32 = 3;
-const MAPQ_THRES: i32 = 5;
 /// Minimum terminal 3' clip required on both mates for exact-span outward-pair evidence.
 ///
 /// BSJ detection relies on roughly 20 bp split anchors. Exact-span outward pairs
@@ -186,20 +180,108 @@ const MAJOR_EXON_ZERO_READ_WEIGHT: f64 = 0.5;
 /// can trigger a cohort switching call.
 const COHORT_SWITCHING_MIN_BSJ_READS: f64 = 5.0;
 
-/// Genomic window width (bp) of one cohort evidence bin (2026-11-30 batch-2,
-/// user-selected binned design): cohort loci are grouped by the window of
-/// their BSJ anchor so phase 3 can build support and run EM per bin and free
-/// the read-level working set, bounding peak memory to the largest bin
-/// instead of the whole cohort. Routing never assumes containment: a row is
-/// written to the bin of every circ it was assigned to, so window boundaries
-/// cannot split evidence.
-const COHORT_BIN_WINDOW: i64 = 4_000_000;
+/// Per-locus fixed part of the cohort bin size estimate (bytes).
+///
+/// Phase 3 holds one `CohortBinEvidence` plus the per-circ hash-map entries
+/// of the bin support bundle for every locus of the bin, independent of the
+/// sample count: 4 KiB covers those containers together with the decoded
+/// locus candidates. See [`cohort_locus_estimated_bytes`] for why the
+/// estimate drives bin splitting.
+const COHORT_LOCUS_BASE_BYTES: u64 = 4 * 1024;
+/// Per-locus bytes per sample in the bin size estimate.
+///
+/// Each (locus, sample) pair costs one `Vec` header in the per-sample
+/// pattern slice, one `u64` switching total, one `(u32, Vec<f64>)` EM usage
+/// row and the transient decoded spill entry; 160 B is a deliberately
+/// conservative round figure for that set, not a measured constant.
+const COHORT_LOCUS_BYTES_PER_SAMPLE: u64 = 160;
+/// Per-locus bytes per cohort BSJ read in the bin size estimate.
+///
+/// Every BSJ read pattern the sample carries at the locus is decoded into a
+/// `MajorBsjReadObservation` (edge set + span vector + count); patterns are
+/// deduplicated, so reads are an upper bound on the pattern count and 256 B
+/// per read bounds the undeduplicated worst case.
+const COHORT_LOCUS_BYTES_PER_READ: u64 = 256;
+/// Target working-set size of one cohort evidence bin (bytes).
+///
+/// Phase 3 runs `rayon::current_num_threads()` bins concurrently, so the EM
+/// working set is bounded by `threads x budget` (2 GiB at 32 threads) on
+/// top of the fixed cohort state. The budget trades that bound against the
+/// spill footer size, which grows with the bin count (see
+/// [`COHORT_BIN_MAX_COUNT`]).
+const COHORT_BIN_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on the number of cohort evidence bins.
+///
+/// Every per-sample spill block stores one `u64` offset per bin in its
+/// footer, so the footer cost is `samples x bins x 8 B` both on disk and in
+/// the cached reader index. Capping the bin count at 16,384 keeps that cost
+/// at about 0.65 GiB for a 5000-sample cohort; catalogs whose estimated
+/// total exceeds `budget x COHORT_BIN_MAX_COUNT` get a proportionally larger
+/// budget instead of more bins ([`cohort_bin_budget`]).
+const COHORT_BIN_MAX_COUNT: usize = 16_384;
+/// Maximum number of loci in one bin.
+///
+/// Small cohorts (few samples, few reads) estimate far below the byte
+/// budget per locus, which would pack tens of thousands of loci into one
+/// bin and leave phase 3 with too few bins to spread over the thread pool.
+/// The cap keeps at least `loci / 4096` bins regardless of the byte budget.
+const COHORT_BIN_MAX_LOCI: usize = 4096;
+
+/// EM iteration cap shared by every major-isoform quantification call.
+///
+/// The insert-size EM converges long before this bound on real data; the cap
+/// only guards against pathological oscillation so a whole-genome cohort run
+/// can never hang inside one locus. Single-sample and cohort assembly must
+/// use the same value (and the same tolerance below) because the single
+/// sample is defined as the n=1 instance of the cohort protocol: a divergence
+/// here would silently change isoform numbering between the two entry points.
+const MAJOR_EM_MAX_ITERATIONS: usize = 200;
+/// EM convergence tolerance (absolute usage change) shared by every
+/// major-isoform quantification call; see `MAJOR_EM_MAX_ITERATIONS`.
+const MAJOR_EM_TOLERANCE: f64 = 1e-9;
 
 /// Binary magic/version for the per-sample cohort spill files (batch 2).
 /// Layout is private to this binary: sections appear in bin order, each
-/// prefixed with a u32 payload length, and empty bins are written as
-/// zero-length sections so readers can seek without an index table.
+/// prefixed with a u32 frame header (low 31 bits = stored byte length, high
+/// bit = zstd compression flag), and the trailing footer caches per-bin
+/// offsets with `EMPTY_SPILL_BIN_OFFSET` marking empty `(sample, bin)` pairs.
 const COHORT_SPILL_MAGIC: u32 = 0x4342_5350; // "CBSP"
+
+/// Sentinel relative offset in `SpillBlockFooter::bin_offsets` indicating that
+/// a `(sample, bin)` pair has no evidence. Omitting the on-disk frame saves
+/// both disk bytes and millions of empty phase-3 `pread` syscalls at cohort
+/// scale while preserving identical NA semantics.
+const EMPTY_SPILL_BIN_OFFSET: u64 = u64::MAX;
+
+/// High bit of the u32 section frame header marks a zstd-compressed payload
+/// prefixed by its 4-byte little-endian uncompressed length.
+const SPILL_SECTION_ZSTD_FLAG: u32 = 1u32 << 31;
+
+/// Mask extracting the stored payload byte length from a section frame header.
+const SPILL_SECTION_LEN_MASK: u32 = !SPILL_SECTION_ZSTD_FLAG;
+
+/// zstd level 1 keeps compression CPU overhead negligible when `Compressor`
+/// and `Decompressor` contexts are reused per worker/bin while shrinking
+/// sparse float/coordinate spill payloads by ~3-4x.
+const COHORT_SPILL_ZSTD_LEVEL: i32 = 1;
+
+/// Buffer capacity of the cohort text readers: phase-1 `.out` passes A/C and
+/// the phase-2 per-sample `.segments` read. `BufReader::new`'s default 8 KiB
+/// costs ~1,500 `read(2)` calls per sample (millions for the 5086-sample
+/// cohort); 1 MiB cuts that ~128x for +1 MiB per concurrent reader (+28 MiB
+/// at `-t 28`) and has no semantic effect: `BufRead::lines` yields identical
+/// records for any fill size, and lines longer than the buffer are still
+/// assembled by `read_until` across fills. Measured effect (docs/03): on the
+/// LeoFS cluster the phase-2 syscall rate drops ~100x while wall is unchanged,
+/// because the busy segment is bound by the filesystem's aggregate read
+/// bandwidth (~320 MiB/s), not by per-request latency; on local page cache
+/// syscalls were already 0.2% of phase 2. Kept as a syscall-pressure guard,
+/// not a throughput lever.
+const COHORT_TEXT_READ_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Minimum raw section size before attempting zstd compression; tiny sections
+/// stay uncompressed so frame + 4-byte raw-length overhead never inflates them.
+const COHORT_SPILL_MIN_COMPRESS_BYTES: usize = 128;
 
 /// One circ's per-sample evidence in a spill section (batch 2).
 ///
@@ -216,103 +298,310 @@ struct SpillCircEvidence {
     patterns: Vec<MajorBsjReadObservation>,
 }
 
-/// Window-bin layout for the cohort evidence spill (batch 2).
+impl SpillCircEvidence {
+    /// Returns whether this locus carries no evidence of any kind for the
+    /// sample.
+    ///
+    /// An empty entry decodes to the same state as an absent entry
+    /// (`CohortBinEvidence::new` in `run_cohort_bin`), so spill encoding omits
+    /// it instead of serializing 28 bytes of zero counts/lengths per empty
+    /// `(sample, locus)` pair. Entries carrying any non-empty evidence vector
+    /// or nonzero `total_reads` are preserved verbatim.
+    fn is_empty(&self) -> bool {
+        self.total_reads == 0
+            && self.edge_support.is_empty()
+            && self.link_support.is_empty()
+            && self.spans.is_empty()
+            && self.patterns.is_empty()
+    }
+}
+
+/// Budget-driven bin layout for the cohort evidence spill (batch 2).
 ///
-/// Bins are keyed by (chromosome rank, window of the BSJ anchor) and get
-/// dense ids in sorted key order, so phase 3 processes bins in chromosome
-/// order and every circ maps to exactly one bin.
+/// Bins are contiguous blocks of `output_order`, the human-readable
+/// chromosome order the isoform outputs use, so phase 3 can stream loci in
+/// output order bin after bin and every circ maps to exactly one bin. A
+/// locus therefore lands in the same bin as its output neighbours, never in
+/// a genomic window that may be nearly empty on small catalogs or far too
+/// large on dense ones.
 struct CohortBinLayout {
-    /// Ascending circ indices per bin id (dense bin ids in chromosome
-    /// order); rows never route at parse time — evidence is grouped per circ
-    /// first and sections are emitted per bin afterwards.
+    /// Circ indices per bin id; bin ids ascend in output order and each
+    /// bin's indices are in output order too. Rows never route at parse
+    /// time - evidence is grouped per circ first and sections are emitted
+    /// per bin afterwards.
     bin_circs: Vec<Vec<usize>>,
+    /// Catalog index of every locus in output order: the identity for the
+    /// usual chromosome-sorted catalog, otherwise the stable
+    /// `(chromosome, start, end, id)` order of the former defensive record
+    /// sort. Phase 3 checks its streamed locus sequence against this list.
+    output_order: Vec<usize>,
+    /// Streaming rank of every catalog index: `rank_by_circ[circ_index]`
+    /// equals the position of that locus in `output_order`. The rank (not
+    /// the catalog index) is the routing key for evidence spill because
+    /// `output_order` can be a non-identity permutation (an unsorted
+    /// catalog), so "which bin a locus belongs to" and "which loci precede
+    /// it in the streamed output" both follow the rank, not the index.
+    /// One `u32` per locus is a fixed 12.4 MB at the 3.1M-locus 5086-sample
+    /// scale, built once per run and independent of `-t`.
+    rank_by_circ: Vec<u32>,
 }
 
-/// Builds the window-bin layout from the cohort circ set (batch 2).
+/// Estimates the phase-3 working-set size (bytes) of one cohort locus.
 ///
-/// Chromosomes are ranked with the same numeric-aware key as the output
-/// writers so bin ids follow chromosome order. Only windows that contain at
-/// least one circ receive a bin id, which keeps the bin count proportional
-/// to occupied space rather than genome size.
-fn build_cohort_bin_layout(circ_records: &[CircRecord]) -> CohortBinLayout {
-    let mut chr_rank_keys: std::collections::BTreeMap<(u8, u32, String), u32> =
-        std::collections::BTreeMap::new();
-    let mut bin_ids: std::collections::BTreeMap<(u32, i64), u32> =
-        std::collections::BTreeMap::new();
-    for circ in circ_records {
-        let key = cohort_chrom_sort_key(&circ.chr);
-        let next_rank = chr_rank_keys.len() as u32;
-        let rank = *chr_rank_keys.entry(key).or_insert(next_rank);
-        let window = (circ.start as i64).div_euclid(COHORT_BIN_WINDOW);
-        let next_bin = bin_ids.len() as u32;
-        bin_ids.entry((rank, window)).or_insert(next_bin);
-    }
-    // Ascending circ order feeds the per-bin lists, so every bin's circ
-    // indices are already ascending; phase 3 and the spill writer rely on it.
-    let mut bin_circs = vec![Vec::new(); bin_ids.len()];
-    for (idx, circ) in circ_records.iter().enumerate() {
-        let key = cohort_chrom_sort_key(&circ.chr);
-        let rank = chr_rank_keys[&key];
-        let window = (circ.start as i64).div_euclid(COHORT_BIN_WINDOW);
-        let bin = bin_ids[&(rank, window)];
-        bin_circs[bin as usize].push(idx);
-    }
-    CohortBinLayout { bin_circs }
+/// The estimate is the bin-splitting weight only: it combines the fixed
+/// per-locus containers, one slot per cohort sample and one entry per
+/// cohort BSJ read, because those are the three terms that actually grow
+/// with locus, sample and read counts. It is intentionally cheap (no
+/// evidence parsing) since it runs over the whole catalog before phase 2.
+fn cohort_locus_estimated_bytes(circ: &CircRecord, n_samples: usize) -> u64 {
+    COHORT_LOCUS_BASE_BYTES
+        + n_samples as u64 * COHORT_LOCUS_BYTES_PER_SAMPLE
+        + circ.junction_read_count * COHORT_LOCUS_BYTES_PER_READ
 }
 
-/// Encodes one spill section (all circ evidence of one bin, one sample).
+/// Returns the per-bin byte budget for a catalog of `total_estimated_bytes`.
+///
+/// The default budget only applies while the catalog fits in
+/// `COHORT_BIN_MAX_COUNT` bins; larger catalogs scale the budget with the
+/// catalog so the bin count - and with it the per-sample spill footer -
+/// stays capped instead of growing without bound.
+fn cohort_bin_budget(total_estimated_bytes: u64) -> u64 {
+    COHORT_BIN_BUDGET_BYTES.max(total_estimated_bytes.div_ceil(COHORT_BIN_MAX_COUNT as u64))
+}
+
+/// Returns the catalog indices in isoform output order.
+///
+/// The catalog built by `cohort_circ_records_from_union` is already sorted
+/// by `(chromosome, start, end, strand, id)`, which implies the record
+/// order `(chromosome, start, end, id)` the former defensive isoform sort
+/// used, so the common result is the identity. The single O(n) check uses
+/// the pre-parsed `HumanChromSortKey`s (`Ord` matches
+/// `compare_human_chrom`); only a caller that breaks the invariant pays the
+/// O(n log n) sort.
+fn cohort_catalog_output_order(
+    circ_records: &[CircRecord],
+    chrom_keys: &[HumanChromSortKey],
+) -> Vec<usize> {
+    // A neighbouring pair is fine unless the left element sorts strictly
+    // after the right one.
+    let sorted = (1..circ_records.len()).all(|idx| {
+        let (prev, cur) = (&circ_records[idx - 1], &circ_records[idx]);
+        chrom_keys[idx - 1]
+            .cmp(&chrom_keys[idx])
+            .then_with(|| prev.start.cmp(&cur.start))
+            .then_with(|| prev.end.cmp(&cur.end))
+            .then_with(|| prev.id.cmp(&cur.id))
+            .is_le()
+    });
+    if sorted {
+        return (0..circ_records.len()).collect();
+    }
+    let mut order: Vec<usize> = (0..circ_records.len()).collect();
+    order.sort_by(|&a, &b| {
+        chrom_keys[a]
+            .cmp(&chrom_keys[b])
+            .then_with(|| circ_records[a].start.cmp(&circ_records[b].start))
+            .then_with(|| circ_records[a].end.cmp(&circ_records[b].end))
+            .then_with(|| circ_records[a].id.cmp(&circ_records[b].id))
+    });
+    order
+}
+
+/// Builds the budget-driven bin layout from the cohort circ set (batch 2).
+///
+/// Loci are visited in output order and a new bin starts whenever the
+/// chromosome changes (bins never span chromosomes, which keeps the
+/// chromosome order of the streamed output a simple bin sequence), the
+/// current bin would exceed `budget_bytes` (the locus that does not fit
+/// opens the next bin; a single locus always gets its own bin even when it
+/// alone exceeds the budget), or the bin reaches `COHORT_BIN_MAX_LOCI`.
+/// The budget is injectable so tests can exercise the split rules without
+/// building multi-gigabyte catalogs; production callers go through
+/// [`build_cohort_bin_layout`].
+fn build_cohort_bin_layout_with_budget(
+    circ_records: &[CircRecord],
+    n_samples: usize,
+    budget_bytes: u64,
+) -> CohortBinLayout {
+    let chrom_keys: Vec<HumanChromSortKey> = circ_records
+        .iter()
+        .map(|circ| human_chrom_sort_key(&circ.chr))
+        .collect();
+    let output_order = cohort_catalog_output_order(circ_records, &chrom_keys);
+    let mut bin_circs: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_bytes = 0u64;
+    for &circ_index in &output_order {
+        let locus_bytes = cohort_locus_estimated_bytes(&circ_records[circ_index], n_samples);
+        // The first locus of a bin is always admitted: an empty `current`
+        // means neither the budget nor the locus cap can be exceeded yet.
+        let opens_new_bin = current.first().is_some_and(|&first| {
+            chrom_keys[first] != chrom_keys[circ_index]
+                || current_bytes + locus_bytes > budget_bytes
+                || current.len() >= COHORT_BIN_MAX_LOCI
+        });
+        if opens_new_bin {
+            bin_circs.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(circ_index);
+        current_bytes += locus_bytes;
+    }
+    if !current.is_empty() {
+        bin_circs.push(current);
+    }
+    // Invert the output permutation once: every catalog index appears in
+    // `output_order` exactly once, so this fills `rank_by_circ` completely.
+    debug_assert!(output_order.len() <= u32::MAX as usize);
+    let mut rank_by_circ = vec![0u32; circ_records.len()];
+    for (rank, &circ_index) in output_order.iter().enumerate() {
+        rank_by_circ[circ_index] = rank as u32;
+    }
+    CohortBinLayout {
+        bin_circs,
+        output_order,
+        rank_by_circ,
+    }
+}
+
+/// Builds the production bin layout with the default budget policy.
+fn build_cohort_bin_layout(circ_records: &[CircRecord], n_samples: usize) -> CohortBinLayout {
+    let total_estimated_bytes: u64 = circ_records
+        .iter()
+        .map(|circ| cohort_locus_estimated_bytes(circ, n_samples))
+        .sum();
+    build_cohort_bin_layout_with_budget(
+        circ_records,
+        n_samples,
+        cohort_bin_budget(total_estimated_bytes),
+    )
+}
+
+/// Encodes one spill section (all non-empty circ evidence of one bin, one
+/// sample) into a caller-reused byte buffer.
+///
+/// Empty entries (`SpillCircEvidence::is_empty`) are skipped because
+/// `run_cohort_bin` fills absent loci with `CohortBinEvidence::new` (empty
+/// patterns and zero read total). When every entry in `section` is empty, an
+/// empty `out` buffer is left (the spill writer omits empty bins via
+/// `EMPTY_SPILL_BIN_OFFSET`).
+fn encode_spill_section_into(section: &[SpillCircEvidence], out: &mut Vec<u8>) {
+    out.clear();
+    let non_empty_count = section.iter().filter(|circ| !circ.is_empty()).count();
+    if non_empty_count == 0 {
+        return;
+    }
+    spill_codec::u32(out, non_empty_count as u32);
+    for circ in section.iter().filter(|circ| !circ.is_empty()) {
+        spill_codec::u32(out, circ.circ_index as u32);
+        spill_codec::u64(out, circ.total_reads);
+        spill_codec::u32(out, circ.edge_support.len() as u32);
+        for (edge, support) in &circ.edge_support {
+            spill_codec::i32(out, edge.donor_end);
+            spill_codec::i32(out, edge.acceptor_start);
+            spill_codec::u8(out, edge.strand as u8);
+            spill_codec::f64(out, support.bsj);
+            spill_codec::f64(out, support.backward);
+            spill_codec::f64(out, support.outward);
+        }
+        spill_codec::u32(out, circ.link_support.len() as u32);
+        for (link, support) in &circ.link_support {
+            encode_spill_junction(out, &link.left);
+            encode_spill_junction(out, &link.right);
+            spill_codec::f64(out, support.bsj);
+            spill_codec::f64(out, support.backward);
+            spill_codec::f64(out, support.outward);
+        }
+        spill_codec::u32(out, circ.spans.len() as u32);
+        for span in &circ.spans {
+            spill_codec::i32(out, span.start);
+            spill_codec::i32(out, span.end);
+            spill_codec::f64(out, span.bsj);
+            spill_codec::f64(out, span.backward);
+            spill_codec::f64(out, span.outward);
+            spill_codec::f64(out, span.max_bsj_backward);
+        }
+        spill_codec::u32(out, circ.patterns.len() as u32);
+        for pattern in &circ.patterns {
+            spill_codec::u16(out, pattern.edges.len() as u16);
+            for edge in &pattern.edges {
+                spill_codec::i32(out, edge.donor_end);
+                spill_codec::i32(out, edge.acceptor_start);
+                spill_codec::u8(out, edge.strand as u8);
+            }
+            spill_codec::u16(out, pattern.spans.len() as u16);
+            for &(span_start, span_end) in &pattern.spans {
+                spill_codec::i32(out, span_start);
+                spill_codec::i32(out, span_end);
+            }
+            spill_codec::u64(out, pattern.count);
+        }
+    }
+}
+
+/// Convenience allocator wrapper used by unit tests inspecting raw section bytes.
+#[cfg(test)]
 fn encode_spill_section(section: &[SpillCircEvidence]) -> Vec<u8> {
     let mut out = Vec::new();
-    spill_codec::u32(&mut out, section.len() as u32);
-    for circ in section {
-        spill_codec::u32(&mut out, circ.circ_index as u32);
-        spill_codec::u64(&mut out, circ.total_reads);
-        spill_codec::u32(&mut out, circ.edge_support.len() as u32);
-        for (edge, support) in &circ.edge_support {
-            spill_codec::i32(&mut out, edge.donor_end);
-            spill_codec::i32(&mut out, edge.acceptor_start);
-            spill_codec::u8(&mut out, edge.strand as u8);
-            spill_codec::f64(&mut out, support.bsj);
-            spill_codec::f64(&mut out, support.backward);
-            spill_codec::f64(&mut out, support.outward);
-            // Cohort ingest never fills the forward-junction tier; the field
-            // exists for the single-sample FSJ injection path only.
-            spill_codec::f64(&mut out, 0.0);
+    encode_spill_section_into(section, &mut out);
+    out
+}
+
+/// Writes one encoded spill section frame directly to `writer`, using zstd
+/// level 1 whenever compression strictly shrinks the stored payload.
+///
+/// Frame format:
+/// - empty payload: `0u32` (4 bytes);
+/// - uncompressed: `raw_len: u32` (high bit clear) followed by `raw_payload`;
+/// - zstd: `(SPILL_SECTION_ZSTD_FLAG | (4 + zstd_len))` followed by
+///   `raw_len: u32` and the zstd frame bytes.
+///
+/// Reusing `compressor` and `compressed_buf` across all sections in a worker
+/// avoids millions of per-section zstd context and heap allocations on large
+/// cohorts. Returns the total framed byte count written.
+fn write_framed_spill_section<W: Write>(
+    writer: &mut W,
+    raw_payload: &[u8],
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    compressed_buf: &mut Vec<u8>,
+) -> Result<usize> {
+    if raw_payload.is_empty() {
+        writer.write_all(&0u32.to_le_bytes())?;
+        return Ok(4);
+    }
+    let raw_len = u32::try_from(raw_payload.len())
+        .ok()
+        .filter(|&len| len < SPILL_SECTION_ZSTD_FLAG)
+        .ok_or_else(|| {
+            anyhow!(
+                "cohort spill section too large: {} bytes",
+                raw_payload.len()
+            )
+        })?;
+    if raw_payload.len() >= COHORT_SPILL_MIN_COMPRESS_BYTES {
+        let bound = zstd::zstd_safe::compress_bound(raw_payload.len());
+        compressed_buf.clear();
+        if compressed_buf.capacity() < bound {
+            compressed_buf.reserve(bound);
         }
-        spill_codec::u32(&mut out, circ.link_support.len() as u32);
-        for (link, support) in &circ.link_support {
-            encode_spill_junction(&mut out, &link.left);
-            encode_spill_junction(&mut out, &link.right);
-            spill_codec::f64(&mut out, support.bsj);
-            spill_codec::f64(&mut out, support.backward);
-            spill_codec::f64(&mut out, support.outward);
-        }
-        spill_codec::u32(&mut out, circ.spans.len() as u32);
-        for span in &circ.spans {
-            spill_codec::i32(&mut out, span.start);
-            spill_codec::i32(&mut out, span.end);
-            spill_codec::f64(&mut out, span.bsj);
-            spill_codec::f64(&mut out, span.backward);
-            spill_codec::f64(&mut out, span.outward);
-            spill_codec::f64(&mut out, span.max_bsj_backward);
-        }
-        spill_codec::u32(&mut out, circ.patterns.len() as u32);
-        for pattern in &circ.patterns {
-            spill_codec::u16(&mut out, pattern.edges.len() as u16);
-            for edge in &pattern.edges {
-                spill_codec::i32(&mut out, edge.donor_end);
-                spill_codec::i32(&mut out, edge.acceptor_start);
-                spill_codec::u8(&mut out, edge.strand as u8);
-            }
-            spill_codec::u16(&mut out, pattern.spans.len() as u16);
-            for &(span_start, span_end) in &pattern.spans {
-                spill_codec::i32(&mut out, span_start);
-                spill_codec::i32(&mut out, span_end);
-            }
-            spill_codec::u64(&mut out, pattern.count);
+        let compressed_len = compressor
+            .compress_to_buffer(raw_payload, compressed_buf)
+            .context("zstd-compress cohort spill section")?;
+        // Emit the compressed frame only when the 4-byte raw-length header
+        // plus zstd payload strictly beats storing raw bytes (zero inflation).
+        if compressed_len + 4 < raw_payload.len() {
+            let stored_len = (compressed_len + 4) as u32;
+            debug_assert!(stored_len < SPILL_SECTION_ZSTD_FLAG);
+            let frame_header = SPILL_SECTION_ZSTD_FLAG | stored_len;
+            writer.write_all(&frame_header.to_le_bytes())?;
+            writer.write_all(&raw_len.to_le_bytes())?;
+            writer.write_all(&compressed_buf[..compressed_len])?;
+            return Ok(4 + 4 + compressed_len);
         }
     }
-    out
+    writer.write_all(&raw_len.to_le_bytes())?;
+    writer.write_all(raw_payload)?;
+    Ok(4 + raw_payload.len())
 }
 
 fn encode_spill_junction(out: &mut Vec<u8>, junction: &MajorJunction) {
@@ -340,9 +629,9 @@ fn decode_spill_junction(input: &mut &[u8]) -> MajorJunction {
 
 /// Decodes one spill section payload.
 fn decode_spill_section(mut input: &[u8]) -> Result<Vec<SpillCircEvidence>> {
-    // Zero-length section: the spill writer emits one for every bin so the
-    // per-bin offset table stays aligned; a bin with no evidence for this
-    // sample decodes to an empty section (NA semantics).
+    // Empty payload (for example from a zero-length frame or unit test)
+    // decodes to an empty section (NA semantics); the production writer omits
+    // empty bins altogether via `EMPTY_SPILL_BIN_OFFSET`.
     if input.is_empty() {
         return Ok(Vec::new());
     }
@@ -363,7 +652,6 @@ fn decode_spill_section(mut input: &[u8]) -> Result<Vec<SpillCircEvidence>> {
                 bsj: spill_codec::read_f64(&mut input),
                 backward: spill_codec::read_f64(&mut input),
                 outward: spill_codec::read_f64(&mut input),
-                fsj: spill_codec::read_f64(&mut input),
             };
             edge_support.push((edge, support));
         }
@@ -451,13 +739,46 @@ struct SpillBlockFooter {
     /// Absolute file offset where this sample's block starts.
     block_offset: u64,
     /// Per-bin section offset relative to `block_offset`; each offset points
-    /// at the section's u32 length prefix.
+    /// at the section's u32 frame header, or equals `EMPTY_SPILL_BIN_OFFSET`
+    /// when the sample carries no evidence in that bin.
     bin_offsets: Vec<u64>,
 }
 
+/// Reusable decompression context and scratch buffers for phase-3 bin reads.
+///
+/// One instance is held per `run_cohort_bin` call and dropped before parallel
+/// EM quantification begins, avoiding per-section `DCtx` creation and buffer
+/// churn across thousands of `(sample, bin)` reads without adding residency
+/// to the EM working set.
+struct SpillReadScratch {
+    decompressor: zstd::bulk::Decompressor<'static>,
+    raw_buf: Vec<u8>,
+    decode_buf: Vec<u8>,
+}
+
+impl SpillReadScratch {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            decompressor: zstd::bulk::Decompressor::new()
+                .context("initialize cohort spill zstd decompressor")?,
+            raw_buf: Vec::new(),
+            decode_buf: Vec::new(),
+        })
+    }
+}
+
 /// Reader for one bucket spill file with the footer cached (batch 2).
+///
+/// The file handle stays open for the reader's lifetime and every section
+/// read goes through positional `read_exact_at` calls, so phase 3's rayon
+/// workers share one `&CohortSpillReader` without a shared seek cursor or a
+/// mutex. The previous design reopened and reseeked the file on every
+/// `(sample block, bin)` read, which cost one `open` plus two seeks per
+/// section - negligible on small cohorts, but tens of millions of syscalls
+/// at 5000 samples x thousands of bins.
 struct CohortSpillReader {
     path: String,
+    file: File,
     blocks: Vec<SpillBlockFooter>,
 }
 
@@ -467,19 +788,50 @@ impl CohortSpillReader {
         use std::io::{Read, Seek, SeekFrom};
         let mut file = File::open(path)?;
         let file_len = file.seek(SeekFrom::End(0))?;
-        if file_len < 8 {
+        // Minimum valid file: 4-byte magic + 4-byte `n_blocks` footer header
+        // + 8-byte trailing `footer_offset`.
+        if file_len < 16 {
             bail!("cohort spill file {} too small", path);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic)?;
+        if u32::from_le_bytes(magic) != COHORT_SPILL_MAGIC {
+            bail!("cohort spill file {} has invalid magic", path);
         }
         file.seek(SeekFrom::Start(file_len - 8))?;
         let mut tail = [0u8; 8];
         file.read_exact(&mut tail)?;
         let footer_offset = u64::from_le_bytes(tail);
+        // The writer records its own position here, so an offset past the
+        // trailer can only come from a truncated or corrupted shard. Without
+        // this guard the length below underflows and the allocation aborts
+        // with an opaque `capacity overflow` instead of naming the file.
+        if footer_offset < 4 || footer_offset > file_len - 12 {
+            bail!("cohort spill file {} has a corrupt footer offset", path);
+        }
         let footer_len = file_len - 8 - footer_offset;
         file.seek(SeekFrom::Start(footer_offset))?;
         let mut footer = vec![0u8; footer_len as usize];
         file.read_exact(&mut footer)?;
         let mut input = &footer[..];
         let n_blocks = spill_codec::read_u32(&mut input) as usize;
+        // Verify exact footer length before decoding block entries so a
+        // truncated footer returns a structured error instead of panicking in
+        // `spill_codec::read_u64`.
+        let bytes_per_block = n_bins
+            .checked_mul(8)
+            .and_then(|offsets_bytes| offsets_bytes.checked_add(12))
+            .ok_or_else(|| anyhow!("cohort spill footer size overflow in {}", path))?;
+        let expected_footer_body = n_blocks
+            .checked_mul(bytes_per_block)
+            .ok_or_else(|| anyhow!("cohort spill footer size overflow in {}", path))?;
+        if input.len() != expected_footer_body {
+            bail!(
+                "cohort spill file {} has a truncated or malformed footer",
+                path
+            );
+        }
         let mut blocks = Vec::with_capacity(n_blocks);
         for _ in 0..n_blocks {
             let sample_idx = spill_codec::read_u32(&mut input);
@@ -497,18 +849,34 @@ impl CohortSpillReader {
         if !input.is_empty() {
             bail!("trailing bytes in cohort spill footer of {}", path);
         }
+        // Leave the cursor at the start: section reads are positional and
+        // never touch it, but a defined position keeps the handle state
+        // independent of how many footer bytes the open path consumed.
+        file.seek(SeekFrom::Start(0))?;
         Ok(Self {
             path: path.to_string(),
+            file,
             blocks,
         })
     }
 
     /// Reads one bin's section for one sample block.
     ///
-    /// The footer offset points at the section's u32 length prefix, so the
-    /// read cost is exactly the section payload - no skipping.
-    fn read_bin(&self, block_slot: usize, bin: usize) -> Result<Vec<SpillCircEvidence>> {
-        use std::io::{Read, Seek, SeekFrom};
+    /// Empty sections carry `EMPTY_SPILL_BIN_OFFSET` in the cached footer and
+    /// return immediately without issuing a `pread`. Non-empty offsets point
+    /// at the section's u32 frame header (raw or zstd-compressed), so the
+    /// read cost is exactly the stored payload - no skipping. `&self` is
+    /// enough because `FileExt::read_exact_at` does not move the shared
+    /// file cursor; concurrent readers on different bins therefore need no
+    /// synchronization, while each caller supplies its own `SpillReadScratch`
+    /// to reuse the zstd decompressor and byte buffers.
+    fn read_bin_with_scratch(
+        &self,
+        block_slot: usize,
+        bin: usize,
+        scratch: &mut SpillReadScratch,
+    ) -> Result<Vec<SpillCircEvidence>> {
+        use std::os::unix::fs::FileExt;
         let block = self
             .blocks
             .get(block_slot)
@@ -517,15 +885,248 @@ impl CohortSpillReader {
             .bin_offsets
             .get(bin)
             .ok_or_else(|| anyhow!("spill bin {} missing in {}", bin, self.path))?;
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(block.block_offset + rel))?;
-        let mut len = [0u8; 4];
-        file.read_exact(&mut len)?;
-        let mut payload = vec![0u8; u32::from_le_bytes(len) as usize];
-        file.read_exact(&mut payload)?;
-        decode_spill_section(&payload)
+        if rel == EMPTY_SPILL_BIN_OFFSET {
+            return Ok(Vec::new());
+        }
+        let section_offset = block.block_offset.checked_add(rel).ok_or_else(|| {
+            anyhow!(
+                "cohort spill offset overflow in bin {} of {}",
+                bin,
+                self.path
+            )
+        })?;
+        let mut header_bytes = [0u8; 4];
+        self.file.read_exact_at(&mut header_bytes, section_offset)?;
+        let frame_header = u32::from_le_bytes(header_bytes);
+        if frame_header == 0 {
+            return Ok(Vec::new());
+        }
+        let is_compressed = (frame_header & SPILL_SECTION_ZSTD_FLAG) != 0;
+        let stored_len = (frame_header & SPILL_SECTION_LEN_MASK) as usize;
+        if is_compressed && stored_len < 4 {
+            bail!(
+                "truncated compressed spill section in bin {} of {}",
+                bin,
+                self.path
+            );
+        }
+        scratch.raw_buf.resize(stored_len, 0);
+        self.file
+            .read_exact_at(&mut scratch.raw_buf, section_offset + 4)?;
+        let payload: &[u8] = if is_compressed {
+            let raw_len = u32::from_le_bytes([
+                scratch.raw_buf[0],
+                scratch.raw_buf[1],
+                scratch.raw_buf[2],
+                scratch.raw_buf[3],
+            ]) as usize;
+            // Enforce the writer's uncompressed-size invariant before reserving
+            // `decode_buf`, so a corrupted length cannot trigger a bogus alloc.
+            if raw_len == 0 || raw_len >= SPILL_SECTION_ZSTD_FLAG as usize {
+                bail!(
+                    "invalid decompressed spill length {} in bin {} of {}",
+                    raw_len,
+                    bin,
+                    self.path
+                );
+            }
+            scratch.decode_buf.clear();
+            if scratch.decode_buf.capacity() < raw_len {
+                scratch.decode_buf.reserve(raw_len);
+            }
+            let written = scratch
+                .decompressor
+                .decompress_to_buffer(&scratch.raw_buf[4..], &mut scratch.decode_buf)
+                .with_context(|| format!("zstd-decompress spill bin {} from {}", bin, self.path))?;
+            if written != raw_len {
+                bail!(
+                    "cohort spill bin {} decompressed size mismatch in {}: expected {}, got {}",
+                    bin,
+                    self.path,
+                    raw_len,
+                    written
+                );
+            }
+            &scratch.decode_buf[..written]
+        } else {
+            &scratch.raw_buf[..stored_len]
+        };
+        decode_spill_section(payload)
             .with_context(|| format!("decode spill bin {} from {}", bin, self.path))
     }
+
+    #[cfg(test)]
+    fn read_bin(&self, block_slot: usize, bin: usize) -> Result<Vec<SpillCircEvidence>> {
+        let mut scratch = SpillReadScratch::new()?;
+        self.read_bin_with_scratch(block_slot, bin, &mut scratch)
+    }
+}
+
+/// Splits samples into ordered, contiguous spill buckets whose largest
+/// `.segments` byte weight is mathematically minimized (Painter's Partition
+/// Problem).
+///
+/// The partition is order-preserving because phase 2 parses samples serially
+/// inside each spill shard and phase 3 reconstructs every locus from footer
+/// offsets keyed by `(sample_idx, bin)` rather than from bucket boundaries.
+/// Consequently, phase 3 output is independent of the cut points: any
+/// partition that keeps `sample_idx_base = range.start` and exactly covers
+/// `0..samples.len()` produces byte-identical results to one bucket or an
+/// equal-sample-count partition. Weighted cuts are still important: equal
+/// sample counts can place several very large `.segments` files in one shard,
+/// leaving one worker with a multi-core-length tail while other workers finish
+/// early. A minimax byte partition reduces that longest shard without adding
+/// temporary files, so `n_buckets <= min(threads, samples)` remains the
+/// spill-file upper bound, and bucket order followed by in-bucket order still
+/// reproduces the global sample order.
+///
+/// Integer `u128` arithmetic is used for the binary search and greedy
+/// feasibility check instead of floating-point prefix sums or ratio
+/// heuristics. This avoids rounding-induced overloads, never creates an empty
+/// bucket, and finds the true minimum maximum bucket weight even for adjacent
+/// oversized samples such as the observed 790 MiB followed by 575 MiB case.
+/// The final greedy construction deliberately switches to one sample per
+/// bucket as soon as all remaining samples must be used as cut points, which
+/// keeps exactly `target_buckets` nonempty ranges while every range still
+/// respects the globally optimal capacity.
+///
+/// Zero or inaccessible byte weights are normalized to one so every returned
+/// range is nonempty; missing files remain a phase-2 open/read error and are
+/// not diagnosed during metadata collection. An empty sample list returns no
+/// ranges.
+fn partition_cohort_spill_buckets(
+    weights: &[u64],
+    max_buckets: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if weights.is_empty() {
+        return Vec::new();
+    }
+    let target_buckets = max_buckets.max(1).min(weights.len());
+    let normalized_weights: Vec<u128> = weights
+        .iter()
+        .map(|&weight| u128::from(weight.max(1)))
+        .collect();
+    if target_buckets == 1 {
+        return vec![std::ops::Range {
+            start: 0,
+            end: weights.len(),
+        }];
+    }
+    if target_buckets == weights.len() {
+        return (0..weights.len()).map(|index| index..index + 1).collect();
+    }
+
+    let minimum_capacity = normalized_weights.iter().copied().max().unwrap();
+    let total_weight = normalized_weights.iter().copied().sum::<u128>();
+
+    // Any capacity below the largest sample cannot hold that sample, while
+    // the total weight always holds everything in one bucket; binary search
+    // the smallest capacity whose left-to-right greedy fill needs no more
+    // than the available bucket count.
+    let mut low_capacity = minimum_capacity;
+    let mut high_capacity = total_weight;
+    while low_capacity < high_capacity {
+        let candidate_capacity = low_capacity + (high_capacity - low_capacity) / 2;
+        let mut bucket_count = 1usize;
+        let mut current_bucket_weight = 0u128;
+        for &sample_weight in &normalized_weights {
+            if current_bucket_weight > 0
+                && current_bucket_weight + sample_weight > candidate_capacity
+            {
+                bucket_count += 1;
+                current_bucket_weight = sample_weight;
+            } else {
+                current_bucket_weight += sample_weight;
+            }
+        }
+        if bucket_count <= target_buckets {
+            high_capacity = candidate_capacity;
+        } else {
+            low_capacity = candidate_capacity + 1;
+        }
+    }
+    let best_capacity = low_capacity;
+
+    // Reconstruct exactly `target_buckets` ranges at that optimal capacity.
+    // After a greedy overflow closes the current bucket, the remaining
+    // samples can be emitted one-per-bucket when that is the exact number of
+    // remaining cut points; splitting the largest greedy bucket handles the
+    // other under-full cases without exceeding any parent bucket's weight.
+    let mut bucket_ranges = Vec::with_capacity(target_buckets);
+    let mut bucket_start = 0usize;
+    let mut bucket_weight = 0u128;
+    let mut sample_index = 0usize;
+    while sample_index < weights.len() {
+        let sample_weight = normalized_weights[sample_index];
+        if bucket_weight > 0 && bucket_weight + sample_weight > best_capacity {
+            bucket_ranges.push(bucket_start..sample_index);
+            bucket_start = sample_index;
+            bucket_weight = sample_weight;
+            let remaining_unassigned = weights.len() - sample_index - 1;
+            if remaining_unassigned > 0 && bucket_ranges.len() < target_buckets {
+                let remaining_ranges = target_buckets - bucket_ranges.len() - 1;
+                if remaining_unassigned == remaining_ranges {
+                    bucket_ranges.push(sample_index..sample_index + 1);
+                    for tail_index in sample_index + 1..weights.len() {
+                        bucket_ranges.push(tail_index..tail_index + 1);
+                    }
+                    return bucket_ranges;
+                }
+            }
+        } else {
+            bucket_weight += sample_weight;
+        }
+        sample_index += 1;
+    }
+    bucket_ranges.push(bucket_start..weights.len());
+    while bucket_ranges.len() < target_buckets {
+        let mut largest_index = 0usize;
+        let mut largest_count = 0usize;
+        for (bucket_index, bucket_range) in bucket_ranges.iter().enumerate() {
+            let bucket_count = bucket_range.end - bucket_range.start;
+            if bucket_count > largest_count {
+                largest_count = bucket_count;
+                largest_index = bucket_index;
+            }
+        }
+        let parent_range = bucket_ranges.remove(largest_index);
+        let split_index = parent_range.start + (parent_range.end - parent_range.start) / 2;
+        bucket_ranges.insert(largest_index, parent_range.start..split_index);
+        bucket_ranges.insert(largest_index + 1, split_index..parent_range.end);
+    }
+    bucket_ranges
+}
+
+/// Closes out one `(sample, bin)` section of the spill writer.
+///
+/// An empty `section` records the `EMPTY_SPILL_BIN_OFFSET` sentinel (no
+/// disk frame, no phase-3 `pread`); a non-empty one is encoded and written
+/// through the worker's reusable compression context and its relative
+/// offset recorded in the footer. `section` is always cleared afterwards so
+/// the next bin starts from an empty buffer. Shared by the rank-routed
+/// writer loop so the per-bin epilogue exists in exactly one place.
+#[allow(clippy::too_many_arguments)]
+fn close_spill_bin_section<W: Write>(
+    section: &mut Vec<SpillCircEvidence>,
+    writer: &mut W,
+    raw_buf: &mut Vec<u8>,
+    compressor: &mut zstd::bulk::Compressor<'_>,
+    compressed_buf: &mut Vec<u8>,
+    block_offset: u64,
+    pos: &mut u64,
+    bin_offsets: &mut Vec<u64>,
+) -> Result<()> {
+    if section.is_empty() {
+        bin_offsets.push(EMPTY_SPILL_BIN_OFFSET);
+    } else {
+        encode_spill_section_into(section, raw_buf);
+        let rel_offset = *pos - block_offset;
+        let written = write_framed_spill_section(writer, raw_buf, compressor, compressed_buf)?;
+        bin_offsets.push(rel_offset);
+        *pos += written as u64;
+    }
+    section.clear();
+    Ok(())
 }
 
 /// Streams one bucket's samples' `.segments` evidence into a binned bucket
@@ -539,6 +1140,28 @@ impl CohortSpillReader {
 /// tasks write in parallel without coordination, and the global ascending
 /// sample order is simply ascending bucket order with ascending samples
 /// inside each bucket.
+///
+/// Evidence is routed per sample by locus rank instead of by scanning all
+/// catalog loci (2026-12-16): the sample's evidence keys (BSJ totals, edge /
+/// link aggregates, spans, patterns) are collected into one `Vec`, sorted by
+/// [`CohortBinLayout::rank_by_circ`], and visited in that order. The original
+/// implementation visited loci bin by bin with bins ascending in output
+/// order and loci inside each bin in output order too - which is exactly
+/// rank order - so restricting the visit to the evidence subset plus
+/// sentinel-filling the bins without evidence produces byte-identical
+/// spill files:
+///
+/// - a locus without evidence `continue`d in the old loop and is absent from
+///   the rank-sorted evidence list here: neither emits an entry;
+/// - a bin with no surviving entries wrote the sentinel and is flushed here
+///   through the same `close_spill_bin_section` sentinel branch;
+/// - surviving entries appear in the same (rank-ascending) order with the
+///   same contents, encoding, and `rel_offset` / `pos` progression, so the
+///   framed section bytes and footer offsets are identical.
+///
+/// This turns the per-sample full-catalog empty probe (`n_bins` x loci
+/// HashMap lookups, ~15.8G empty probes at the 5086-sample x 3.1M-locus
+/// scale) into a single pass over the sample's actual evidence.
 #[allow(clippy::too_many_arguments)]
 fn spill_bucket_cohort_evidence(
     circ_records: &[CircRecord],
@@ -551,36 +1174,48 @@ fn spill_bucket_cohort_evidence(
 ) -> Result<()> {
     use std::io::{Seek, Write};
     let n_bins = layout.bin_circs.len();
-    let mut writer = BufWriter::new(File::create(spill_path)?);
+    let mut writer = BufWriter::with_capacity(128 * 1024, File::create(spill_path)?);
     let mut header = Vec::new();
     spill_codec::u32(&mut header, COHORT_SPILL_MAGIC);
     writer.write_all(&header)?;
+    let mut pos = header.len() as u64;
+    // One zstd compressor and scratch pair per worker bucket avoids millions
+    // of context allocations across samples and bins.
+    let mut compressor = zstd::bulk::Compressor::new(COHORT_SPILL_ZSTD_LEVEL)
+        .context("initialize cohort spill zstd compressor")?;
+    let mut raw_buf = Vec::new();
+    let mut compressed_buf = Vec::new();
     let mut blocks: Vec<SpillBlockFooter> = Vec::with_capacity(samples.len());
     for (i, sample) in samples.iter().enumerate() {
         let sample_idx = (sample_idx_base + i) as u32;
-        let block_offset = writer.stream_position()?;
+        let block_offset = pos;
         let mut accum = SampleEvidenceAccumulator::new();
         let segments_path = format!("{}.segments", sample.prefix);
         let file = File::open(&segments_path)
             .with_context(|| format!("open segments {}", segments_path))?;
-        let mut lines = BufReader::new(file).lines();
+        // 1 MiB fills: each bucket reads its samples serially, so the default
+        // 8 KiB fills would cost ~1,500 reads per sample here (see
+        // `COHORT_TEXT_READ_BUFFER_BYTES`).
+        let mut lines = BufReader::with_capacity(COHORT_TEXT_READ_BUFFER_BYTES, file).lines();
         let header = lines
             .next()
             .transpose()?
             .ok_or_else(|| anyhow!("empty segments file: {}", segments_path))?;
         let columns = major_segments_columns(&header, &segments_path)?;
-        for line_result in lines {
+        for (idx, line_result) in lines.enumerate() {
             let line = line_result?;
             if line.trim().is_empty() {
                 continue;
             }
+            let line_no = idx + 2;
             let cols: Vec<&str> = line.split('\t').collect();
-            let Some(row) = major_segment_row(&cols, columns) else {
-                continue;
-            };
-            let Some(tier) = MajorEvidenceTier::from_type_name(row.type_name) else {
-                continue;
-            };
+            let (row, tier) = parse_major_segments_data_row(
+                &cols,
+                columns,
+                &circ_lookup.circ_by_id,
+                &segments_path,
+                line_no,
+            )?;
             let assignments = assign_major_circs_from_segments(
                 row.type_name,
                 row.circ_id,
@@ -619,62 +1254,118 @@ fn spill_bucket_cohort_evidence(
             bsj_read_totals,
             ..
         } = accum;
+        // Per-sample bin start ranks: bin b covers ranks
+        // [bin_start_rank[b], bin_start_rank[b+1]) over `output_order`
+        // (batch 2 layout invariant). Rebuilt per bucket from the layout so
+        // the writer carries no extra state; total cost is O(n_bins) per
+        // bucket vs the O(n_bins x n_loci) empty probe it replaces.
+        let mut bin_start_rank: Vec<u32> = Vec::with_capacity(n_bins);
+        let mut rank_cursor = 0u32;
+        for circs in &layout.bin_circs {
+            bin_start_rank.push(rank_cursor);
+            rank_cursor += circs.len() as u32;
+        }
+        // Collect the sample's evidence-bearing loci once and route them by
+        // rank. Keys come from all five evidence maps because the presence
+        // test below covers all of them (see the empty-entry skip).
+        let mut evidence_circs: Vec<usize> = Vec::with_capacity(
+            bsj_read_totals.len()
+                + edge_agg.len()
+                + link_agg.len()
+                + sorted_spans.len()
+                + sorted_patterns.len(),
+        );
+        evidence_circs.extend(bsj_read_totals.keys().copied());
+        evidence_circs.extend(edge_agg.keys().copied());
+        evidence_circs.extend(link_agg.keys().copied());
+        evidence_circs.extend(sorted_spans.keys().copied());
+        evidence_circs.extend(sorted_patterns.keys().copied());
+        // Rank order equals the old bin-by-bin visit order; ranks are a
+        // permutation (one per catalog locus), so `dedup` only documents
+        // that duplicate keys across maps must not emit twice.
+        evidence_circs.sort_by_key(|&circ_index| layout.rank_by_circ[circ_index]);
+        evidence_circs.dedup();
         // Emit the sample's sections bin by bin, recording each section's
-        // offset relative to the block start for the footer index.
+        // offset relative to the block start for the footer index. The loop
+        // walks the rank-sorted evidence loci, flushing intermediate empty
+        // bins as sentinels via the same epilogue the old bin loop used.
         let mut bin_offsets: Vec<u64> = Vec::with_capacity(n_bins);
-        let mut pos = writer.stream_position()?;
-        for circ_indices in &layout.bin_circs {
-            // Empty entries are skipped: a circ absent from this sample's
-            // section means "no evidence from this sample" (NA semantics).
+        let mut current_bin = 0usize;
+        let mut section: Vec<SpillCircEvidence> = Vec::new();
+        for &circ_index in &evidence_circs {
+            let rank = layout.rank_by_circ[circ_index];
+            let bin = bin_start_rank.partition_point(|&start| start <= rank) - 1;
+            while current_bin < bin {
+                close_spill_bin_section(
+                    &mut section,
+                    &mut writer,
+                    &mut raw_buf,
+                    &mut compressor,
+                    &mut compressed_buf,
+                    block_offset,
+                    &mut pos,
+                    &mut bin_offsets,
+                )?;
+                current_bin += 1;
+            }
+            // Both whole empty bins and empty individual loci within a
+            // non-empty bin are omitted: an absent circ means "no evidence
+            // from this sample" (NA semantics), which `run_cohort_bin`
+            // reproduces through `CohortBinEvidence::new`. Skipping empty
+            // per-locus entries saves 28 bytes per empty `(sample, locus)`
+            // pair on sparse cohorts without changing decoded semantics.
             // The presence test must cover ALL evidence kinds - a single-exon
             // locus has BSJ patterns but an empty edge set, so keying the
             // check on the edge map alone would silently drop its EM input.
-            let has_evidence = circ_indices.iter().any(|&circ_index| {
-                edge_agg.contains_key(&circ_index)
-                    || link_agg.contains_key(&circ_index)
-                    || sorted_spans.contains_key(&circ_index)
-                    || sorted_patterns.contains_key(&circ_index)
-                    || bsj_read_totals.contains_key(&circ_index)
-            });
-            if !has_evidence {
-                // Zero-length section keeps the per-bin offsets aligned.
-                bin_offsets.push(pos - block_offset);
-                writer.write_all(&0u32.to_le_bytes())?;
-                pos += 4;
+            let total_reads = bsj_read_totals.get(&circ_index).copied().unwrap_or(0);
+            let edges = edge_agg.get(&circ_index);
+            let links = link_agg.get(&circ_index);
+            let spans = sorted_spans.get(&circ_index);
+            let patterns = sorted_patterns.get(&circ_index);
+            if total_reads == 0
+                && edges.is_none()
+                && links.is_none()
+                && spans.is_none()
+                && patterns.is_none()
+            {
                 continue;
             }
-            let mut section: Vec<SpillCircEvidence> = Vec::with_capacity(circ_indices.len());
-            for &circ_index in circ_indices {
-                let mut edge_entries: Vec<(MajorEdge, MajorEdgeSupport)> = edge_agg
-                    .get(&circ_index)
-                    .map(|edges| edges.iter().map(|(e, s)| (*e, *s)).collect())
-                    .unwrap_or_default();
-                edge_entries.sort_by(|a, b| a.0.cmp(&b.0));
-                let mut link_entries: Vec<(MajorJunctionLink, MajorLinkSupport)> = link_agg
-                    .get(&circ_index)
-                    .map(|links| links.iter().map(|(l, s)| (*l, *s)).collect())
-                    .unwrap_or_default();
-                link_entries.sort_by(|a, b| a.0.cmp(&b.0));
-                section.push(SpillCircEvidence {
-                    circ_index,
-                    total_reads: bsj_read_totals.get(&circ_index).copied().unwrap_or(0),
-                    edge_support: edge_entries,
-                    link_support: link_entries,
-                    spans: sorted_spans.get(&circ_index).cloned().unwrap_or_default(),
-                    patterns: sorted_patterns
-                        .get(&circ_index)
-                        .cloned()
-                        .unwrap_or_default(),
-                });
+            let mut edge_entries: Vec<(MajorEdge, MajorEdgeSupport)> = edges
+                .map(|map| map.iter().map(|(e, s)| (*e, *s)).collect())
+                .unwrap_or_default();
+            edge_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut link_entries: Vec<(MajorJunctionLink, MajorLinkSupport)> = links
+                .map(|map| map.iter().map(|(l, s)| (*l, *s)).collect())
+                .unwrap_or_default();
+            link_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let entry = SpillCircEvidence {
+                circ_index,
+                total_reads,
+                edge_support: edge_entries,
+                link_support: link_entries,
+                spans: spans.cloned().unwrap_or_default(),
+                patterns: patterns.cloned().unwrap_or_default(),
+            };
+            if !entry.is_empty() {
+                section.push(entry);
             }
-            let payload = encode_spill_section(&section);
-            bin_offsets.push(pos - block_offset);
-            let mut framed = Vec::with_capacity(payload.len() + 4);
-            spill_codec::u32(&mut framed, payload.len() as u32);
-            framed.extend_from_slice(&payload);
-            writer.write_all(&framed)?;
-            pos += framed.len() as u64;
         }
+        // Every remaining bin carries no evidence and must still appear in
+        // the footer, so `bin_offsets.len() == n_bins` for every sample.
+        while current_bin < n_bins {
+            close_spill_bin_section(
+                &mut section,
+                &mut writer,
+                &mut raw_buf,
+                &mut compressor,
+                &mut compressed_buf,
+                block_offset,
+                &mut pos,
+                &mut bin_offsets,
+            )?;
+            current_bin += 1;
+        }
+        debug_assert_eq!(bin_offsets.len(), n_bins);
         blocks.push(SpillBlockFooter {
             sample_idx,
             block_offset,
@@ -691,6 +1382,7 @@ fn spill_bucket_cohort_evidence(
     // Footer: block table with per-(sample, bin) section offsets, then the
     // footer's own absolute offset as the last 8 bytes.
     let footer_offset = writer.stream_position()?;
+    debug_assert_eq!(footer_offset, pos);
     let mut footer = Vec::new();
     spill_codec::u32(&mut footer, blocks.len() as u32);
     for block in &blocks {
@@ -722,6 +1414,22 @@ impl CohortBinEvidence {
             totals: vec![0; n_samples],
         }
     }
+
+    /// Wraps one single sample's locus evidence as a one-sample bin view.
+    ///
+    /// The single-sample isoform stage is the n=1 instance of the cohort
+    /// protocol (docs/07 sections 12.7/12.8), so instead of a second EM loop
+    /// it hands its evidence to `assemble_cohort_locus` through the same
+    /// view the bin loop builds. `total_reads` is the sample's raw BSJ read
+    /// total at the locus; with one sample the switching gate can never fire,
+    /// but the value is still recorded so the view is semantically identical
+    /// to a one-sample cohort bin.
+    fn single_sample(observations: &[MajorBsjReadObservation], total_reads: u64) -> Self {
+        Self {
+            patterns: vec![observations.to_vec()],
+            totals: vec![total_reads],
+        }
+    }
 }
 
 /// Runs one cohort evidence bin: rebuilds bin-local support from the
@@ -730,10 +1438,20 @@ impl CohortBinEvidence {
 ///
 /// Bins are independent, so the phase-3 loop may run them on any thread in
 /// any order: each bin merges its samples in ascending index order (the same
-/// accumulation order as batch-1 ingest), and locus outputs return in
-/// ascending circ-index order for slot assembly. The bucket readers walk
-/// blocks in ascending sample order, so the merge sees the global ascending
-/// sample sequence regardless of bucket count.
+/// accumulation order as batch-1 ingest), and locus outputs return in the
+/// bin's output order (a contiguous block of `CohortBinLayout::
+/// output_order`), which is what lets the caller stream them to the output
+/// writers. The bucket readers walk blocks in ascending sample order, so
+/// the merge sees the global ascending sample sequence regardless of bucket
+/// count.
+///
+/// `logger` + `locus_profile_secs` carry the opt-in slow-locus profile:
+/// when `locus_profile_secs` is `Some` (phase 3 with `CIRI_PROFILE_COHORT_EM`
+/// on), each locus fills a `CohortLocusProfile` and loci at/above the
+/// threshold log one "Building isoforms" line through `logger`; when `None`
+/// the profile is never constructed and the locus loop stays zero-overhead
+/// (per-locus logs exist only under the profiling switch, so normal-run log
+/// output stays byte-stable).
 #[allow(clippy::too_many_arguments)]
 fn run_cohort_bin(
     bin: usize,
@@ -745,13 +1463,16 @@ fn run_cohort_bin(
     annotation: Option<&Annotation>,
     em_params: &crate::em::InsertModelParams,
     em_pb: &indicatif::ProgressBar,
+    logger: &CohortLogger,
+    locus_profile_secs: Option<f64>,
 ) -> Result<Vec<(usize, CohortLocusOutput)>> {
     let mut bin_support = MajorIsoformSupportBundle::default();
     let mut evidence_by_circ: HashMap<usize, CohortBinEvidence> = HashMap::new();
+    let mut scratch = SpillReadScratch::new()?;
     for reader in readers {
         for (block_slot, block) in reader.blocks.iter().enumerate() {
             let sample_idx = block.sample_idx as usize;
-            for circ in reader.read_bin(block_slot, bin)? {
+            for circ in reader.read_bin_with_scratch(block_slot, bin, &mut scratch)? {
                 let entry = evidence_by_circ
                     .entry(circ.circ_index)
                     .or_insert_with(|| CohortBinEvidence::new(n_samples));
@@ -765,7 +1486,6 @@ fn run_cohort_bin(
                     target.bsj += support.bsj;
                     target.backward += support.backward;
                     target.outward += support.outward;
-                    target.fsj += support.fsj;
                 }
                 for (link, support) in circ.link_support {
                     let target = bin_support
@@ -790,18 +1510,20 @@ fn run_cohort_bin(
             }
         }
     }
+    // Release the zstd context and scratch buffers before per-locus EM runs.
+    drop(scratch);
     // Per-locus EM assembly runs in parallel within the bin (2026-12-01
     // straggler fix): the outer scheduler parallelizes bins, but a single
     // heavy bin (dense loci measured in thousands of samples) used to run
     // its entire locus loop on one thread while every other core idled at
     // the phase tail (5086-sample report: bar stuck at ~100% with a single
     // active process and a nonsense ETA). assemble_cohort_locus is a pure
-    // function over shared read-only state and its result is slot-keyed by
-    // cohort circ index, so parallel execution cannot change any output
-    // byte; em_pb increments are atomic. Nested rayon is safe here - the
-    // inner tasks feed the same work-stealing pool, so they only get
-    // threads when the outer bin tasks run dry, which is exactly the
-    // straggler case. Extra residency is bounded by threads x one locus
+    // function over shared read-only state and the ordered collect below
+    // restores the bin's locus sequence, so parallel execution cannot
+    // change any output byte; em_pb increments are atomic. Nested rayon is
+    // safe here - the inner tasks feed the same work-stealing pool, so they
+    // only get threads when the outer bin tasks run dry, which is exactly
+    // the straggler case. Extra residency is bounded by threads x one locus
     // working set.
     let bin_circs = &layout.bin_circs[bin];
     let locus_evidence: Vec<CohortBinEvidence> = bin_circs
@@ -819,6 +1541,10 @@ fn run_cohort_bin(
         .par_iter()
         .zip(locus_evidence.par_iter())
         .map(|(&circ_index, evidence)| {
+            // Profile instances exist only under the profiling switch: the
+            // `map` over `None` yields `None` without constructing a
+            // default, so the disabled path allocates nothing.
+            let mut locus_profile = locus_profile_secs.map(|_| CohortLocusProfile::default());
             let output = assemble_cohort_locus(
                 circ_index,
                 &circ_records[circ_index],
@@ -827,12 +1553,430 @@ fn run_cohort_bin(
                 cohort_sample_id,
                 annotation,
                 em_params,
+                locus_profile.as_mut(),
             );
+            if let (Some(threshold), Some(p)) = (locus_profile_secs, locus_profile.as_ref()) {
+                if p.total_secs >= threshold {
+                    // `CircRecord.strand` is a String (annotation strand
+                    // token), so the locus id prints it verbatim.
+                    let circ = &circ_records[circ_index];
+                    let locus_id =
+                        format!("{}:{}:{}-{}", circ.chr, circ.strand, circ.start, circ.end);
+                    logger.info(
+                        "Building isoforms",
+                        &format_slow_locus_profile(&locus_id, bin, p),
+                    );
+                }
+            }
             em_pb.inc(1);
             (circ_index, output)
         })
         .collect();
     Ok(outputs)
+}
+
+/// Runs one evidence bin and renders its locus outputs to their final text.
+///
+/// Wraps [`run_cohort_bin`] (bin-local support rebuild + per-locus EM) with
+/// [`CohortOutputRenderer::render`], so the flat phase-3 scheduler can hand
+/// `RenderedCohortLocus` values to the serial sink without any further
+/// computation. The dispatch site pairs the result with the bin id before
+/// it enters the bounded channel, because the reorder buffer must know
+/// which bin completed in order to write bins in
+/// `CohortBinLayout::output_order` regardless of completion order.
+/// Rendering is locus-parallel on the same rayon pool (nested like the EM
+/// loop) and the ordered collect keeps the bin's output order, which is a
+/// contiguous block of `CohortBinLayout::output_order`. The bin's evidence
+/// working set is dropped before rendering starts and the rendered result
+/// is sent right after it, so a bin contributes at most
+/// max(support working set, rendered text) to peak residency.
+///
+/// `locus_profile_secs` is the opt-in slow-locus threshold passed through to
+/// [`run_cohort_bin`]; `None` keeps the bin's per-locus loop zero-overhead
+/// with no log surface.
+#[allow(clippy::too_many_arguments)]
+fn run_and_render_cohort_bin(
+    bin: usize,
+    circ_records: &[CircRecord],
+    layout: &CohortBinLayout,
+    readers: &[CohortSpillReader],
+    n_samples: usize,
+    cohort_sample_id: &str,
+    em_params: &crate::em::InsertModelParams,
+    em_pb: &indicatif::ProgressBar,
+    renderer: &CohortOutputRenderer,
+    profile_cohort_em: bool,
+    locus_profile_secs: Option<f64>,
+    logger: &CohortLogger,
+) -> Result<Vec<RenderedCohortLocus>> {
+    let bin_started = Instant::now();
+    let bin_loci = layout.bin_circs[bin].len();
+    let result = run_cohort_bin(
+        bin,
+        circ_records,
+        layout,
+        readers,
+        n_samples,
+        cohort_sample_id,
+        renderer.annotation,
+        em_params,
+        em_pb,
+        logger,
+        locus_profile_secs,
+    )
+    .and_then(|outputs| {
+        outputs
+            .into_par_iter()
+            .map(|(circ_index, output)| renderer.render(circ_index, output))
+            .collect()
+    });
+    // Per-bin timing (2026-12-01 straggler diagnosis): with
+    // bin-granularity parallelism the phase tail runs the heaviest bin on a
+    // single thread; this line identifies which bin dominated and how long
+    // the tail actually took. Bins below the threshold are the common case
+    // and stay silent. The timing covers EM and rendering, i.e. the whole
+    // critical path of one scheduler window.
+    let bin_elapsed = bin_started.elapsed();
+    if profile_cohort_em && bin_elapsed >= Duration::from_secs(10) {
+        logger.info(
+            "Building isoforms",
+            &format!(
+                "bin {} ({} loci) completed in {:.1}s",
+                bin,
+                bin_loci,
+                bin_elapsed.as_secs_f64()
+            ),
+        );
+    }
+    result
+}
+
+/// Builds the flat dispatch order for the phase-3 scheduler.
+///
+/// Phase 3 dispatches every bin as an independent rayon task, but a plain
+/// in-order dispatch lets runs of adjacent heavy bins (the observed window
+/// 812-839 in the 5086-sample PROFILE log) start back to back and co-reside
+/// on the pool. Each block of `stride` bins is dispatched in the block's
+/// bit-reversal permutation, so adjacent bins start at least a quarter
+/// block of completions apart (half a block for the most common neighbors)
+/// while every bin stays within one block of its natural position. The
+/// block-local scope is what keeps the ordered reorder buffer bounded: the
+/// sink consumes bins in order and the earliest-delayed bin (bin 1) only
+/// moves to about half a block (~threads/2), so the buffer holds at most
+/// ~1.5 x threads rendered bins - a whole-run bit-reversal (bin 1 at
+/// ~n_bins / 2) would instead accumulate GBs of rendered text at cohort
+/// scale. The order is materialized once instead of using a closed-form
+/// position map because the recursion below generalizes the power-of-two
+/// bit-reversal to the real block lengths (bin counts like 1,738 or 16,491
+/// are not powers of two, where a plain bit-reverse would dispatch
+/// positions beyond `n_bins`); the vector costs 8 bytes per bin.
+fn build_cohort_dispatch_order(n_bins: usize, stride: usize) -> Vec<usize> {
+    let mut order = Vec::with_capacity(n_bins);
+    let mut block: Vec<usize> = Vec::with_capacity(stride);
+    let mut block_start = 0usize;
+    while block_start < n_bins {
+        // Blocks are cut from the actual bin count, so a partial trailing
+        // block permutes only its own bins and the whole order stays a
+        // bijection for every `n_bins` (0, 1 and 2 included).
+        let block_len = (n_bins - block_start).min(stride);
+        block.clear();
+        block.extend(block_start..block_start + block_len);
+        interleave_block_into(&block, &mut order);
+        block_start += block_len;
+    }
+    order
+}
+
+/// Appends one dispatch block's bins in its bit-reversal order.
+///
+/// Even dispatch positions take the recursively reversed first half of the
+/// block and odd positions the second half (`out = [lo0, hi0, lo1, hi1,
+/// ...]`), which reproduces the classic power-of-two bit-reversal exactly
+/// and extends it to any block length by cutting the halves from the actual
+/// block size. For block lengths <= 2 the bit-reversal is the identity, so
+/// those blocks (and tiny cohorts) dispatch in order.
+fn interleave_block_into(block: &[usize], out: &mut Vec<usize>) {
+    if block.len() <= 2 {
+        out.extend_from_slice(block);
+        return;
+    }
+    let half = block.len().div_ceil(2);
+    let (lo, hi) = block.split_at(half);
+    // Scratch buffers per recursion level: this runs once per cohort, not
+    // per bin, and the depth is log2(stride).
+    let mut lo_order = Vec::with_capacity(lo.len());
+    let mut hi_order = Vec::with_capacity(hi.len());
+    interleave_block_into(lo, &mut lo_order);
+    interleave_block_into(hi, &mut hi_order);
+    for idx in 0..hi_order.len() {
+        out.push(lo_order[idx]);
+        out.push(hi_order[idx]);
+    }
+    if lo_order.len() > hi_order.len() {
+        out.push(lo_order[hi_order.len()]);
+    }
+}
+
+/// Three-stage in-flight accounting for the phase-3 dispatch budget
+/// (`CIRI_COHORT_REORDER_BYTES`, see [`cohort_reorder_budget`]).
+///
+/// The first A implementation charged a bin's rendered bytes only when its
+/// worker reached `send`, so the dispatch loop - which reads the counter
+/// before spawning a batch - saw 0 until the first bin rendered. With the
+/// default bin bound (64 bins per thread) the entire initial burst
+/// (1024 bins on `-t 16`) dispatched before any charge existed, and the
+/// 883-sample A/B measured +8-9 GiB of rendered text parked in the
+/// channel and ready map (~2.9 MB of rendered text per bin, multiplied by
+/// `String` capacity and allocator overhead). The counter was then only
+/// able to refuse *later* batches; it could never recall text already
+/// dispatched. Charging in three stages bounds the resident text from the
+/// first batch instead:
+///
+/// 1. *Dispatch* - [`Self::charge_batch`] reserves the current per-bin
+///    estimate for every bin entering the pool, so the gate counts the
+///    batch from the moment it is spawned.
+/// 2. *Send* - [`Self::settle`] replaces one bin's reserve with its exact
+///    [`RenderedCohortLocus::rendered_bytes`] sum (0 for an `Err` bin).
+/// 3. *Write* - [`Self::release`] drops the bytes after the sink accepted
+///    the write (see [`write_and_release_cohort_bin`]).
+///
+/// The budget therefore tracks "dispatched but not yet written rendered
+/// text" with reserve-based accounting for bins still computing. The
+/// overrun of the byte bound is at most the sum of `(actual - estimate)`
+/// over the at-most-`threads` bins that are computing when the gate
+/// closes - a straggler bin cannot hide an unbounded burst behind its
+/// estimate. A worker that panics or aborts before `settle` leaves its
+/// reserve in `pending` forever; those paths abort the phase immediately
+/// (staged outputs roll back), so the stale reserve is harmless.
+struct CohortDispatchBudget {
+    /// Rendered bytes of bins that have been sent but not yet written.
+    rendered: AtomicU64,
+    /// Reserved bytes of bins dispatched but not yet sent (one
+    /// `per_bin_estimate` reservation per bin, added by
+    /// [`Self::charge_batch`]).
+    pending: AtomicU64,
+    /// Bins settled so far (`Err` bins included, 0 bytes each).
+    sent_bins: AtomicU64,
+    /// Sum of settled rendered bytes; feeds [`Self::per_bin_estimate`].
+    sent_bytes: AtomicU64,
+    /// The byte budget (`CIRI_COHORT_REORDER_BYTES`).
+    max_bytes: u64,
+}
+
+impl CohortDispatchBudget {
+    /// Creates a budget for `max_bytes` of dispatched-unwritten text.
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            rendered: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            sent_bins: AtomicU64::new(0),
+            sent_bytes: AtomicU64::new(0),
+            max_bytes,
+        }
+    }
+
+    /// Per-bin reservation the dispatcher uses before a batch renders.
+    ///
+    /// Bins are packed against the 64 MiB evidence budget
+    /// ([`COHORT_BIN_BUDGET_BYTES`]), and the 883/5086-sample runs
+    /// measured rendered text of roughly 1/23 and 1/43 of that budget per
+    /// bin, so `1/16` (4 MiB) is a deliberately conservative first-batch
+    /// guess. Once the first bin settles, the measured mean
+    /// (`sent_bytes / sent_bins`) takes over and tracks the run's actual
+    /// text density. Relaxed orderings suffice: the estimate only biases
+    /// reservations, the gate re-reads `charged()` freshly each iteration.
+    fn per_bin_estimate(&self) -> u64 {
+        let bins = self.sent_bins.load(AtomicOrdering::Relaxed);
+        if bins == 0 {
+            COHORT_BIN_BUDGET_BYTES / 16
+        } else {
+            self.sent_bytes.load(AtomicOrdering::Relaxed) / bins
+        }
+    }
+
+    /// Total bytes charged against the budget: reserved-not-yet-sent plus
+    /// sent-not-yet-written. This is the gate's only byte input.
+    fn charged(&self) -> u64 {
+        self.rendered.load(AtomicOrdering::Relaxed) + self.pending.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Reserves `n * est` bytes for a batch dispatched with `est` bytes
+    /// per bin and returns `est` so the spawned closure can capture the
+    /// same per-bin value its reserve was computed with.
+    fn charge_batch(&self, n: usize, est: u64) -> u64 {
+        self.pending
+            .fetch_add(n as u64 * est, AtomicOrdering::Relaxed);
+        est
+    }
+
+    /// Settles one dispatched bin at send time: removes its dispatch-time
+    /// reserve and books the actual rendered bytes.
+    ///
+    /// `reserve` is the value [`Self::charge_batch`] returned for this
+    /// bin's batch, and it is guaranteed to still sit in `pending` here:
+    /// every dispatched bin settles exactly once before its send, and
+    /// nothing else removes reserves, so this bin's reservation is
+    /// necessarily one of the components of `pending` at this moment.
+    /// The removal is a hand-written compare-and-swap loop: load
+    /// `pending`, compute the decremented value with `checked_sub`, and
+    /// retry `compare_exchange_weak` until the decrement lands. A broken
+    /// invariant (settle called with a reserve never charged, or twice
+    /// for the same bin) would underflow `pending` and corrupt the gate,
+    /// so the caller contract is load bearing. The loop is spelled out
+    /// instead of using `fetch_update` so that such an underflow panics
+    /// with an explicit message at `checked_sub`, and so that this gate
+    /// depends only on long-stable atomic APIs: the docker release image
+    /// pins rustc 1.85 (`rust-version` in `Cargo.toml`) while local
+    /// builds may run a newer toolchain, and this path must compile on
+    /// both without a per-call toolchain audit. Callers settle *before*
+    /// sending so the budget reflects the bin's true bytes while the
+    /// result may still park on a full channel.
+    fn settle(&self, reserve: u64, rendered: u64) {
+        let mut current = self.pending.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = current
+                .checked_sub(reserve)
+                .expect("dispatch reserve still pending at settle time");
+            match self.pending.compare_exchange_weak(
+                current,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.rendered.fetch_add(rendered, AtomicOrdering::Relaxed);
+        self.sent_bins.fetch_add(1, AtomicOrdering::Relaxed);
+        self.sent_bytes.fetch_add(rendered, AtomicOrdering::Relaxed);
+    }
+
+    /// Releases the rendered bytes of a bin after the sink accepted its
+    /// write. Only ever called with bytes a prior `settle` booked.
+    fn release(&self, rendered: u64) {
+        self.rendered.fetch_sub(rendered, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Ordered reorder buffer between the flat phase-3 scheduler and the serial
+/// sink.
+///
+/// Completed bins arrive in completion order, but every streamed file must
+/// receive its loci strictly in `CohortBinLayout::output_order`. A result
+/// matching the next unwritten bin is appended immediately; later bins wait
+/// in `ready` until their predecessors have been written, and the
+/// contiguous run behind every write is drained eagerly. The buffer only
+/// ever holds already-rendered text - each bin's evidence working set is
+/// freed inside [`run_and_render_cohort_bin`] before its result is sent -
+/// and the dispatcher's budget gate (inflight bins + rendered-but-unwritten
+/// bytes, see `run_cohort_assembly`) caps how much of that text may be
+/// buffered at once, so buffered bins cost rendered text only and never the
+/// cohort-sized evidence state.
+struct CohortReorderBuffer {
+    /// Next bin the sink may receive; advances only after a successful
+    /// write, so `output_order` observes one strictly increasing sequence.
+    next_bin: usize,
+    /// Received results whose predecessors have not been written yet,
+    /// carrying their rendered-byte estimate so the write path can release
+    /// the dispatch budget only for text that actually left the buffer.
+    ready: HashMap<usize, (u64, Result<Vec<RenderedCohortLocus>>)>,
+}
+
+impl CohortReorderBuffer {
+    /// Creates an empty buffer starting at bin 0.
+    fn new() -> Self {
+        Self {
+            next_bin: 0,
+            ready: HashMap::new(),
+        }
+    }
+
+    /// Consumes one completed bin (in completion order).
+    ///
+    /// A bin result that is `Err` is treated like any payload: it surfaces
+    /// only when the buffer reaches that bin in output order, so the first
+    /// failing bin in bin order - not the first one to fail in wall time -
+    /// reports the error, matching the former windowed collect. The write
+    /// (or bin) error is returned to let the drain loop stop; the staged
+    /// output guards turn any such error into a full rollback.
+    ///
+    /// `bytes` is the sender's [`RenderedCohortLocus::rendered_bytes`]
+    /// charge for this bin; it is released against the
+    /// [`CohortDispatchBudget`] only after the sink accepted the write, so
+    /// the dispatch budget always covers text that still exists (buffered
+    /// or mid-write).
+    fn receive(
+        &mut self,
+        bin: usize,
+        bytes: u64,
+        result: Result<Vec<RenderedCohortLocus>>,
+        sink: &mut CohortOutputSink,
+        output_order: &[usize],
+        budget: &CohortDispatchBudget,
+    ) -> Result<()> {
+        if bin != self.next_bin {
+            self.ready.insert(bin, (bytes, result));
+            return Ok(());
+        }
+        let mut written = write_and_release_cohort_bin(sink, output_order, bytes, result, budget);
+        if written.is_ok() {
+            self.next_bin += 1;
+            while let Some((bytes, result)) = self.ready.remove(&self.next_bin) {
+                written = write_and_release_cohort_bin(sink, output_order, bytes, result, budget);
+                if written.is_err() {
+                    break;
+                }
+                self.next_bin += 1;
+            }
+        }
+        written
+    }
+
+    /// Whether every one of `total` bins has been written.
+    ///
+    /// The drain loop exits on this condition (or on channel closure after
+    /// the compute side released its sender) so the writer never parks in
+    /// `recv` longer than the last write.
+    fn finished(&self, total: usize) -> bool {
+        self.next_bin >= total
+    }
+}
+
+/// Writes one completed bin (or surfaces its error) as a single-bin window.
+///
+/// `write_window` keeps its windowed signature so the sink's `output_order`
+/// guard stays unchanged; the flat scheduler simply feeds it one bin at a
+/// time, and a bin whose EM failed passes the error through untouched.
+fn write_cohort_bin_result(
+    sink: &mut CohortOutputSink,
+    result: Result<Vec<RenderedCohortLocus>>,
+    output_order: &[usize],
+) -> Result<()> {
+    result.and_then(|loci| sink.write_window(vec![loci], output_order))
+}
+
+/// Writes one completed bin and releases its rendered-byte dispatch charge
+/// only after the sink accepted the write.
+///
+/// Releasing after (not before) the write keeps the budget conservative:
+/// the bytes still count as in flight while the writer is appending them,
+/// so the dispatcher cannot refill the budget with text the writer has not
+/// drained yet. On a write error the charge stays accounted - the phase
+/// aborts right after (staged outputs roll back) and no further gate
+/// decision depends on the counter.
+fn write_and_release_cohort_bin(
+    sink: &mut CohortOutputSink,
+    output_order: &[usize],
+    bytes: u64,
+    result: Result<Vec<RenderedCohortLocus>>,
+    budget: &CohortDispatchBudget,
+) -> Result<()> {
+    let written = write_cohort_bin_result(sink, result, output_order);
+    if written.is_ok() {
+        budget.release(bytes);
+    }
+    written
 }
 
 /// Encodes/decodes little-endian spill bytes (batch 2). Kept as tiny helpers
@@ -918,383 +2062,7 @@ const BSJ_MATE_XA_MAX_ALTERNATIVES_PER_RECORD: usize = 8;
 /// same circRNA spanning range when they are candidates for later graph work.
 const BACKWARD_MAX_SPAN: i32 = 200000;
 
-/// Runtime options for the post-Summary circRNA segments phase.
-///
-/// The fields intentionally reuse the existing CIRI-AS-style second-sweep inputs
-/// so read recognition can keep its current parity-sensitive logic while the
-/// user-facing output is simplified to `<prefix>.segments`.
-/// Junction-level evidence table for forward (linear) spliced reads.
-///
-/// bwa mem reports linear spliced reads as primary + supplementary split
-/// fragments (soft/hard clip fragments) instead of N-split CIGARs, so a
-/// junction a read spans only becomes visible when the two fragments pair up in
-/// linear genomic order (donor end before acceptor start). The diagnostic
-/// benchmark showed bwa covers ~80% of true internal junctions this way (within
-/// a +-2 bp microhomology window) while emitting zero N-splits, so this table is
-/// the only channel that carries forward junction evidence into the isoform
-/// splice graph.
-///
-/// Coordinates are clustered with a +-`FSJ_CLUSTER_TOLERANCE` bp window and the
-/// dominant member's coordinates are kept, because mapper microhomology shifts
-/// the same junction by 1-2 bp across reads. Strand is tracked separately so
-/// the isoform stage reads the count matching the circRNA orientation.
-#[derive(Debug, Default)]
-pub struct ForwardJunctionTable {
-    by_chrom: HashMap<String, Vec<(i32, i32, u32, u32)>>,
-}
-
-/// +-bp window used to cluster microhomology-shifted junction coordinates.
-const FSJ_CLUSTER_TOLERANCE: i32 = 2;
-/// SA supplementary alignments with more NM mismatches than this are treated as
-/// spurious mapper hits and dropped from junction evidence.
-const FSJ_MAX_SA_NM: i32 = 3;
-/// CIGAR parser reused by the forward junction collector.
-static CIGAR_RE: OnceLock<regex::Regex> = OnceLock::new();
-fn cigar_re() -> &'static regex::Regex {
-    CIGAR_RE.get_or_init(|| regex::Regex::new(r"(\d+)([MIDNSHP=X])").unwrap())
-}
-
-impl ForwardJunctionTable {
-    /// Number of clustered junctions across all chromosomes.
-    pub fn len(&self) -> usize {
-        self.by_chrom.values().map(Vec::len).sum()
-    }
-
-    /// Returns whether the table carries no evidence at all.
-    pub fn is_empty(&self) -> bool {
-        self.by_chrom.is_empty()
-    }
-
-    /// Adds one aggregated junction observation with explicit strand counts.
-    ///
-    /// The collector aggregates per-record emissions into the raw map first, so
-    /// the transfer into the table must carry the summed counts instead of
-    /// re-observing them as individual reads.
-    fn observe_counts(&mut self, chrom: &str, donor: i32, acceptor: i32, plus: u32, minus: u32) {
-        let entry = self.by_chrom.entry(chrom.to_string()).or_default();
-        entry.push((donor, acceptor, plus, minus));
-    }
-
-    /// Sorts per-chromosome junctions and clusters +-tolerance shifted members.
-    ///
-    /// The cluster representative is the highest-count member's coordinates:
-    /// isoform chains consume these coordinates directly, so the dominant
-    /// mapper variant must win instead of the first-seen one.
-    fn finalize(&mut self) {
-        for spans in self.by_chrom.values_mut() {
-            spans.sort();
-            let mut clustered: Vec<(i32, i32, u32, u32)> = Vec::with_capacity(spans.len());
-            let mut cur_donor = 0;
-            let mut cur_acceptor = 0;
-            let mut cur_plus = 0u32;
-            let mut cur_minus = 0u32;
-            let mut cur_best = 0u32;
-            let mut first = true;
-            for &(donor, acceptor, plus, minus) in spans.iter() {
-                let starts_cluster = first
-                    || (donor - cur_donor).abs() > FSJ_CLUSTER_TOLERANCE
-                    || (acceptor - cur_acceptor).abs() > FSJ_CLUSTER_TOLERANCE;
-                if starts_cluster {
-                    if !first {
-                        clustered.push((cur_donor, cur_acceptor, cur_plus, cur_minus));
-                    }
-                    first = false;
-                    cur_donor = donor;
-                    cur_acceptor = acceptor;
-                    cur_plus = plus;
-                    cur_minus = minus;
-                    cur_best = plus + minus;
-                } else {
-                    cur_plus += plus;
-                    cur_minus += minus;
-                    if plus + minus > cur_best {
-                        cur_best = plus + minus;
-                        cur_donor = donor;
-                        cur_acceptor = acceptor;
-                    }
-                }
-            }
-            clustered.push((cur_donor, cur_acceptor, cur_plus, cur_minus));
-            *spans = clustered;
-        }
-    }
-
-    /// Returns clustered junctions fully inside the closed `[start, end]` window.
-    ///
-    /// Per-strand counts let the isoform stage pick the count matching the
-    /// circRNA orientation; unknown strands (`.`) sum both.
-    pub fn junctions_within(&self, chrom: &str, start: i32, end: i32) -> Vec<(i32, i32, u32, u32)> {
-        let Some(spans) = self.by_chrom.get(chrom) else {
-            return Vec::new();
-        };
-        spans
-            .iter()
-            .filter(|&&(donor, acceptor, _, _)| donor >= start && acceptor <= end)
-            .copied()
-            .collect()
-    }
-}
-
-/// Builds mapped blocks and N-junctions from normalized CIGAR ops.
-fn blocks_from_ops(pos: i32, ops: &[(i32, char)]) -> (Vec<(i32, i32)>, Vec<(i32, i32)>) {
-    let mut blocks = Vec::new();
-    let mut njuncs = Vec::new();
-    let mut cur = pos;
-    let mut start: Option<i32> = None;
-    for &(num, op) in ops {
-        match op {
-            'M' | '=' | 'X' => {
-                if start.is_none() {
-                    start = Some(cur);
-                }
-                cur += num;
-            }
-            'N' => {
-                let donor = cur - 1;
-                if let Some(s) = start {
-                    blocks.push((s, donor));
-                }
-                cur += num;
-                if start.is_some() {
-                    njuncs.push((donor, cur));
-                }
-                start = None;
-            }
-            'D' => cur += num,
-            _ => {}
-        }
-    }
-    if let Some(s) = start {
-        blocks.push((s, cur - 1));
-    }
-    (blocks, njuncs)
-}
-
-/// Accumulates linear junction pairs from one alignment and its SA partners.
-fn observe_alignment(
-    state: &mut HashMap<(String, i32, i32), (u32, u32)>,
-    chrom: &str,
-    flag: i32,
-    pos: i32,
-    mapq: i32,
-    ops: &[(i32, char)],
-    sa: &str,
-    min_mapq: i32,
-) {
-    if flag & 0x4 != 0 || pos <= 0 {
-        return;
-    }
-    let strand = if flag & 0x10 != 0 { '-' } else { '+' };
-    let (_blocks, _njuncs) = blocks_from_ops(pos, ops);
-    // Parse SA partners on the same chromosome with acceptable MAPQ/NM.
-    let mut sa_entries: Vec<(String, i32, char, Vec<(i32, char)>, i32)> = Vec::new();
-    for item in sa.split(';') {
-        if item.is_empty() {
-            continue;
-        }
-        let f: Vec<&str> = item.split(',').collect();
-        if f.len() < 6 {
-            continue;
-        }
-        let (Ok(sa_pos), Ok(sa_mapq), Ok(sa_nm)) = (
-            f[1].parse::<i32>(),
-            f[4].parse::<i32>(),
-            f[5].parse::<i32>(),
-        ) else {
-            continue;
-        };
-        if sa_mapq < min_mapq || sa_nm > FSJ_MAX_SA_NM {
-            continue;
-        }
-        let mut sa_ops: Vec<(i32, char)> = Vec::new();
-        for cap in cigar_re().captures_iter(f[3]) {
-            let num: i32 = cap[1].parse().unwrap_or(0);
-            let op = cap[2].as_bytes()[0] as char;
-            sa_ops.push((num, op));
-        }
-        sa_entries.push((
-            f[0].to_string(),
-            sa_pos,
-            f[2].chars().next().unwrap_or('+'),
-            sa_ops,
-            sa_mapq,
-        ));
-    }
-    if sa_entries.is_empty() {
-        return;
-    }
-    let own = [(chrom.to_string(), pos, strand, ops.to_vec(), mapq)];
-    // Same-chromosome, same-strand linear pairs: donor end strictly before the
-    // acceptor start with at least `MIN_INTRON + 1` bp of intron, both sides
-    // long enough to be real anchor blocks.
-    let mut partners: Vec<(&String, i32, char, &Vec<(i32, char)>, i32)> = own
-        .iter()
-        .map(|(c, p, st, o, q)| (c, *p, *st, o, *q))
-        .collect();
-    for (c, p, st, o, q) in &sa_entries {
-        partners.push((c, *p, *st, o, *q));
-    }
-    // Each unordered fragment pair is evaluated once, in both genomic orders,
-    // so a junction is counted exactly once per fragment pair.
-    for i in 0..partners.len() {
-        for j in (i + 1)..partners.len() {
-            let (c1, p1, st1, o1, q1) = &partners[i];
-            let (c2, p2, st2, o2, q2) = &partners[j];
-            if c1 != c2 || st1 != st2 || *q1 < min_mapq || *q2 < min_mapq {
-                continue;
-            }
-            let (b1, _) = blocks_from_ops(*p1, o1);
-            let (b2, _) = blocks_from_ops(*p2, o2);
-            let directions = [
-                (b1.as_slice(), b2.as_slice()),
-                (b2.as_slice(), b1.as_slice()),
-            ];
-            for (left, right) in directions {
-                let Some(&(bs1, be1)) = left.last() else {
-                    continue;
-                };
-                for &(bs2, be2) in right {
-                    if be1 + 1 < bs2
-                        && bs2 - be1 > MIN_INTRON
-                        && be1 - bs1 + 1 >= MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH
-                        && be2 - bs2 + 1 >= MIN_JUNCTION_SUPPORT_SEGMENT_LENGTH
-                    {
-                        let entry = state
-                            .entry(((*c1).clone(), be1, bs2))
-                            .or_insert((0u32, 0u32));
-                        if *st1 == '-' {
-                            entry.1 += 1;
-                        } else {
-                            entry.0 += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Streams the input SAM/BAM once and collects forward linear junction pairs.
-///
-/// This runs once per isoform rebuild; the bwa junction evidence only exists as
-/// primary<->SA fragment pairs (never as N CIGARs), so a dedicated pass is the
-/// only way to surface it for the splice graph.
-pub fn collect_forward_junctions(input_path: &str, min_mapq: i32) -> Result<ForwardJunctionTable> {
-    let mut state: HashMap<(String, i32, i32), (u32, u32)> = HashMap::new();
-    match detect_format(input_path)? {
-        InputFormat::Bam => {
-            let file = File::open(input_path)?;
-            let mut reader = bam::io::Reader::new(file);
-            let header = reader.read_header()?;
-            for result in reader.records() {
-                let record = result?;
-                let chrom = match record.reference_sequence(&header) {
-                    Some(Ok((name, _))) => String::from_utf8_lossy(name).into_owned(),
-                    _ => continue,
-                };
-                let flag = i32::from(u16::from(record.flags()));
-                let pos = record
-                    .alignment_start()
-                    .transpose()?
-                    .map(|p| p.get() as i32)
-                    .unwrap_or(0);
-                let mapq = i32::from(record.mapping_quality().map(u8::from).unwrap_or(0));
-                let mut ops: Vec<(i32, char)> = Vec::with_capacity(8);
-                for result in record.cigar().iter() {
-                    let op = result?;
-                    use noodles::sam::alignment::record::cigar::op::Kind;
-                    let kind = match op.kind() {
-                        Kind::Match => 'M',
-                        Kind::Insertion => 'I',
-                        Kind::Deletion => 'D',
-                        Kind::Skip => 'N',
-                        Kind::SoftClip => 'S',
-                        Kind::HardClip => 'H',
-                        Kind::Pad => 'P',
-                        Kind::SequenceMatch => '=',
-                        Kind::SequenceMismatch => 'X',
-                    };
-                    ops.push((op.len() as i32, kind));
-                }
-                let sa = record
-                    .data()
-                    .get(&Tag::new(b'S', b'A'))
-                    .transpose()?
-                    .and_then(|value| match value {
-                        Value::String(raw) => {
-                            Some(String::from_utf8_lossy(raw.as_ref()).into_owned())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                observe_alignment(&mut state, &chrom, flag, pos, mapq, &ops, &sa, min_mapq);
-            }
-        }
-        InputFormat::Sam => {
-            let file = File::open(input_path)?;
-            let mut reader = BufReader::new(file);
-            let mut reader = sam::io::Reader::new(&mut reader);
-            let header = reader.read_header()?;
-            for result in reader.records() {
-                let record = result?;
-                let chrom = match record.reference_sequence(&header) {
-                    Some(Ok((name, _))) => String::from_utf8_lossy(name).into_owned(),
-                    _ => continue,
-                };
-                let flag = i32::from(u16::from(record.flags()?));
-                let pos = record
-                    .alignment_start()
-                    .transpose()?
-                    .map(|p| p.get() as i32)
-                    .unwrap_or(0);
-                let mapq = record
-                    .mapping_quality()
-                    .transpose()?
-                    .map(u8::from)
-                    .unwrap_or(0) as i32;
-                let mut ops: Vec<(i32, char)> = Vec::with_capacity(8);
-                for result in record.cigar().iter() {
-                    let op = result?;
-                    use noodles::sam::alignment::record::cigar::op::Kind;
-                    let kind = match op.kind() {
-                        Kind::Match => 'M',
-                        Kind::Insertion => 'I',
-                        Kind::Deletion => 'D',
-                        Kind::Skip => 'N',
-                        Kind::SoftClip => 'S',
-                        Kind::HardClip => 'H',
-                        Kind::Pad => 'P',
-                        Kind::SequenceMatch => '=',
-                        Kind::SequenceMismatch => 'X',
-                    };
-                    ops.push((op.len() as i32, kind));
-                }
-                let sa = record
-                    .data()
-                    .get(&Tag::new(b'S', b'A'))
-                    .transpose()?
-                    .and_then(|value| match value {
-                        Value::String(raw) => {
-                            Some(String::from_utf8_lossy(raw.as_ref()).into_owned())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                observe_alignment(&mut state, &chrom, flag, pos, mapq, &ops, &sa, min_mapq);
-            }
-        }
-    }
-    let mut table = ForwardJunctionTable::default();
-    for ((chrom, donor, acceptor), (plus, minus)) in state {
-        table.observe_counts(&chrom, donor, acceptor, plus, minus);
-    }
-    table.finalize();
-    Ok(table)
-}
-
 pub struct AsConfig<'a> {
-    /// Original queryname-sorted SAM/BAM used by the main CIRI run.
-    pub input_path: &'a str,
     /// Final CIRI3-style circRNA result table used as CIRI-AS `-C` input.
     pub circ_path: &'a str,
     /// Final mate-level BSJ table written after Summary.
@@ -1306,17 +2074,19 @@ pub struct AsConfig<'a> {
     pub bsj_path: Option<&'a str>,
     /// Scan1/Scan2 segment-evidence sidecars produced before Summary.
     ///
-    /// When present, the segments phase reads these compact alignment dumps and
-    /// filters them by the final `.out` junction-read assignments. This avoids a
-    /// second BAM/SAM scan for confirmed BSJ reads while keeping the sidecar out
-    /// of Summary's parity-sensitive inputs.
+    /// The segments phase reads these compact alignment dumps and filters them
+    /// by the final `.out` junction-read assignments. This avoids a second
+    /// BAM/SAM scan for confirmed BSJ reads while keeping the sidecar out of
+    /// Summary's parity-sensitive inputs. Required (non-empty): there is no
+    /// alignment-file fallback any more.
     pub segment_evidence_paths: Vec<&'a str>,
     /// Scan2 non-BSJ topology sidecars produced before Summary.
     ///
     /// These rows are read-level candidates, not circRNA-level assignments. They
     /// can represent backward/outward evidence with no known BSJ, so the final
     /// segments phase skips only reads already assigned as BSJ and then rebuilds
-    /// the supplemental rows from the read chain itself.
+    /// the supplemental rows from the read chain itself. Required (non-empty):
+    /// the retired BAM backward rescan no longer exists as a fallback.
     pub non_bsj_segment_evidence_paths: Vec<&'a str>,
     /// Output prefix; the current phase writes `<prefix>.segments`.
     pub out_prefix: &'a str,
@@ -1446,12 +2216,13 @@ pub struct CohortAssembleSummary {
     pub bedpe_rows: usize,
 }
 
-/// Compact alignment representation for CIRI-AS read-group matching.
+/// Compact alignment representation for sidecar read-group matching.
 ///
-/// CIRI-AS only needs a subset of SAM fields. `seq` stores the full read
-/// sequence in the legacy SAM/BAM sweep and the compact sidecar clip payload for
-/// auditability; the default sidecar path materializes validator-accepted local
-/// clips as pseudo-alignment rows before the post-Summary chain builder runs.
+/// Only a subset of SAM fields is needed. `seq` holds whatever the producing
+/// sidecar kept: the read sequence for BSJ blocks and the compact `L:/R:`
+/// clip payload for non-BSJ groups. The sidecar path materializes
+/// validator-accepted local clips as pseudo-alignment rows before the
+/// post-Summary chain builder runs.
 #[derive(Debug, Clone)]
 struct AsAlignment {
     flag: i32,
@@ -1482,8 +2253,9 @@ struct XaAlternative {
 
 /// Read-level output row written to `<prefix>.segments`.
 ///
-/// This is the formal handoff format between the CIRI-AS-style evidence capture
-/// and future full-length reconstruction. The current default CLI path emits
+/// This is the formal handoff format between the sidecar evidence stages and
+/// the isoform reconstruction stage, which re-parses `<prefix>.segments`
+/// (docs/07). The current default CLI path emits
 /// confirmed `bsj` rows, mate-chain `backward` rows, and pair-orientation
 /// `outward` rows; `forward` remains reserved for later circ-span extraction.
 #[derive(Clone)]
@@ -1606,19 +2378,23 @@ struct MateChain {
     query_coverage: i32,
 }
 
-/// One final circRNA row loaded from the CIRI3 Summary output.
+/// One final circRNA row loaded from the CIRI3 Summary output (`.out`).
 ///
-/// The column parser is header-driven because modern CIRI3-style tables include
-/// a trailing `Score` column, while CIRI-AS v1.2 expects junction read IDs to be
-/// the final column. Header lookup lets the sidecar consume the current Rust
-/// output directly and avoids temporary lossy conversion for normal use.
+/// The column parser is header-driven because the Summary table carries a
+/// trailing `Score` column and junction read IDs are never the final column;
+/// header lookup lets the sidecar consume the toolkit output directly.
+/// `junction_read_count` is a typed integer rather than the raw cell text:
+/// every consumer (cohort union sums, matrix cells, CSR values, the
+/// switching gate) needs a number, and parsing once at load time turns a
+/// corrupt cell into a located input error instead of a silent 0.
 #[derive(Debug, Clone)]
 pub(crate) struct CircRecord {
     pub(crate) id: String,
     pub(crate) chr: String,
     pub(crate) start: i32,
     pub(crate) end: i32,
-    pub(crate) junction_read_count: String,
+    pub(crate) junction_read_count: u64,
+
     pub(crate) gene_id: String,
     pub(crate) strand: String,
 }
@@ -1693,19 +2469,11 @@ impl MajorJunctionLink {
 /// BSJ and backward reads are treated as high-confidence phasing evidence;
 /// outward reads are retained only as weak completion evidence because they
 /// support circular origin but do not localize a BSJ span by themselves.
-///
-/// `fsj` carries forward linear junction evidence (donor->acceptor pairs from
-/// linear spliced reads, see [`ForwardJunctionTable`]). Block edge inference
-/// consults this tier only when the block has no BSJ/backward junction at all
-/// (pure estimate fallback), replacing annotation projection there; it is
-/// deliberately excluded from path_score/cov and from mature link gating so
-/// circular-read semantics stay unchanged.
 #[derive(Debug, Clone, Copy, Default)]
 struct MajorEdgeSupport {
     bsj: f64,
     backward: f64,
     outward: f64,
-    fsj: f64,
 }
 
 /// Tiered read support for a neighboring-junction link.
@@ -1812,7 +2580,6 @@ struct MajorIsoformRecord {
     /// is uncovered (the common padded-boundary case).
     covered_len: i64,
     isoform_rank: usize,
-    isoform_class: String,
     isoform_origin: String,
     /// Reliability ladder tier 1-8 (user-confirmed contract, 2026-11-27):
     /// tiers 1-4 are `mature` and eligible for `.isoforms.mature.fa` -
@@ -1870,13 +2637,15 @@ struct MajorIsoformSupportBundle {
 ///
 /// Replaces the old `HashMap<String, MajorCircSampleValue>` (2026-11-30
 /// batch-1 memory work): the per-entry CircRecord clone and String key cost
-/// ~15x more memory than this 20-byte row, and cohort lookups become a
-/// binary search over `cohort_index` instead of a String hash. Values keep
-/// the exact parsed f64s, so matrix output stays byte-identical.
+/// ~15x more memory than this 24-byte row, and cohort lookups become a
+/// binary search over `cohort_index` instead of a String hash. `bsj_reads`
+/// is the typed Summary integer count and `junction_ratio` the exact parsed
+/// f64, so every matrix format stays byte-identical to the former
+/// string-then-f64 representation.
 #[derive(Debug, Clone, Copy)]
 struct SampleCircValue {
     cohort_index: u32,
-    bsj_reads: f64,
+    bsj_reads: u64,
     junction_ratio: f64,
 }
 
@@ -1890,26 +2659,12 @@ struct SampleCircValue {
 struct MajorSampleAssembly {
     sample_id: String,
     /// BSJ/ratio matrix values keyed by COHORT circ index, sorted ascending
-    /// (see [`SampleCircValue`]). Lookups go through [`MajorSampleAssembly::
-    /// circ_value`] binary search. Read-level evidence no longer lives here:
-    /// batch 2 spills it per sample into evidence bins.
+    /// (see [`SampleCircValue`]). Both the Zarr CSR writer and the windowed
+    /// TSV matrix writers advance per-chunk `partition_point` cursors over
+    /// this slice instead of doing per-cell binary searches. Read-level
+    /// evidence no longer lives here: batch 2 spills it per sample into
+    /// evidence bins.
     circ_values: Vec<SampleCircValue>,
-}
-
-impl MajorSampleAssembly {
-    /// Looks up one sample's BSJ/ratio value by cohort circ index.
-    ///
-    /// Binary search over the cohort-index-sorted columnar values; `None`
-    /// means the sample did not call this locus (matrix cells write 0/NA per
-    /// the writer contracts).
-    fn circ_value(&self, cohort_index: usize) -> Option<(f64, f64)> {
-        let pos = self
-            .circ_values
-            .partition_point(|value| (value.cohort_index as usize) < cohort_index);
-        let value = self.circ_values.get(pos)?;
-        (value.cohort_index as usize == cohort_index)
-            .then_some((value.bsj_reads, value.junction_ratio))
-    }
 }
 
 /// Structure key used to merge identical isoforms across samples.
@@ -2122,12 +2877,24 @@ struct PositiveCandidate {
 
 /// Runs the post-Summary read-level circRNA segments phase.
 ///
-/// The default CLI path consumes Scan1/Scan2 sidecar evidence and filters it by
-/// Summary-confirmed junction reads, which avoids re-scanning BAM/SAM while
-/// preserving CIRI3 `.out` parity. If no sidecar paths are supplied, the older
-/// CIRI-AS-style second sweep remains available for focused development and
-/// tests; full-length cirexon/path reconstruction stays dormant in this module.
+/// The stage consumes the Scan1/Scan2 sidecar evidence - the `segments1` /
+/// `segments2` BSJ blocks plus the Scan2 non-BSJ topology sidecar - and
+/// filters it by Summary-confirmed junction reads, so it never re-reads the
+/// original SAM/BAM. The retired CIRI-AS second sweep (whole-alignment-file
+/// group scan plus the BAM backward rescan) was removed on 2026-12-14: the
+/// CLI always produces the sidecars before Summary, the sidecar path is the
+/// only one validated against CIRI3 parity, and keeping a second untested
+/// input path for the same decisions doubled the maintenance surface.
+/// Both sidecar inputs are therefore hard requirements; a missing one is a
+/// caller contract violation and fails loudly instead of silently falling
+/// back to a different evidence source.
 pub fn run_ciri_as(mut config: AsConfig<'_>) -> Result<SegmentRunSummary> {
+    if config.segment_evidence_paths.is_empty() {
+        bail!("segments stage requires Scan1/Scan2 segment evidence sidecars");
+    }
+    if config.non_bsj_segment_evidence_paths.is_empty() {
+        bail!("segments stage requires the Scan2 non-BSJ segment evidence sidecar");
+    }
     let profile = segments_profile_enabled();
     let phase_started = profile.then(Instant::now);
     let (circ_records, junction_read_to_circ) = load_circ_records(config.circ_path)?;
@@ -2150,35 +2917,20 @@ pub fn run_ciri_as(mut config: AsConfig<'_>) -> Result<SegmentRunSummary> {
     };
     log_segments_profile(profile, "load_mate_bsj_evidence", phase_started);
     let phase_started = profile.then(Instant::now);
-    let clusters = build_circ_clusters(&circ_records);
-    log_segments_profile(profile, "build_circ_clusters", phase_started);
-    let phase_started = profile.then(Instant::now);
-    let (bsj_segment_shard_paths, read_len) = if config.segment_evidence_paths.is_empty() {
-        let read_len = infer_read_length(config.input_path)?;
-        if read_len < 40 {
-            bail!(
-                "CIRI-AS requires paired reads with inferred read length >= 40, got {}",
-                read_len
-            );
-        }
-        (Vec::new(), read_len)
-    } else {
-        let (shard_paths, read_len) = load_segment_evidence_spill(
-            &config.segment_evidence_paths,
-            &junction_read_to_circ,
-            config.out_prefix,
-            config.keep_temp_files,
-        )?;
-        if read_len < 40 {
-            bail!(
-                "segments sidecar read length must be >= 40 for CIRI-AS chain assembly, got {}",
-                read_len
-            );
-        }
-        (shard_paths, read_len)
-    };
+    let (bsj_segment_shard_paths, read_len) = load_segment_evidence_spill(
+        &config.segment_evidence_paths,
+        &junction_read_to_circ,
+        config.out_prefix,
+        config.keep_temp_files,
+    )?;
+    if read_len < 40 {
+        bail!(
+            "segments sidecar read length must be >= 40 for chain assembly, got {}",
+            read_len
+        );
+    }
     log_segments_profile(profile, "load_segment_evidence", phase_started);
-    let phase_started = profile.then(Instant::now);
+    let clusters = build_circ_clusters(&circ_records);
     let mut state = ScanState {
         circ_by_id: circ_records
             .iter()
@@ -2192,78 +2944,48 @@ pub fn run_ciri_as(mut config: AsConfig<'_>) -> Result<SegmentRunSummary> {
         clusters_by_chr: clusters_by_chr(clusters),
         read_len,
         min_mapq: config.min_mapq,
-        candidates: Vec::new(),
-        outward_read_ids: HashSet::new(),
-        prebuilt_segment_records: Vec::new(),
-        segment_groups: HashMap::new(),
     };
     log_segments_profile(profile, "build_scan_state", phase_started);
 
     let phase_started = profile.then(Instant::now);
-    let non_bsj_rescan_group_indexes = if config.non_bsj_segment_evidence_paths.is_empty() {
-        None
-    } else {
-        log_segments_user_progress(
-            &mut config,
-            "Scanning exons 1/4",
-            "Determining non-BSJ read topology...",
-        )?;
-        let non_bsj_paths = config.non_bsj_segment_evidence_paths.clone();
-        let out_prefix = config.out_prefix;
-        Some(load_non_bsj_segment_evidence(
-            &non_bsj_paths,
-            out_prefix,
-            &mut state,
-            || {
-                log_segments_user_progress(
-                    &mut config,
-                    "Scanning exons 2/4",
-                    "Preparing non-BSJ segments...",
-                )
-            },
-        )?)
-    };
+    log_segments_user_progress(
+        &mut config,
+        "Scanning exons 1/4",
+        "Determining non-BSJ read topology...",
+    )?;
+    let non_bsj_paths = config.non_bsj_segment_evidence_paths.clone();
+    let out_prefix = config.out_prefix;
+    let non_bsj_group_shard_paths =
+        load_non_bsj_segment_evidence(&non_bsj_paths, out_prefix, &mut state, || {
+            log_segments_user_progress(
+                &mut config,
+                "Scanning exons 2/4",
+                "Preparing non-BSJ segments...",
+            )
+        })?;
     log_segments_profile(profile, "load_non_bsj_segment_evidence", phase_started);
 
+    log_segments_user_progress(
+        &mut config,
+        "Scanning exons 3/4",
+        "Collecting junction support from retained segments...",
+    )?;
     let phase_started = profile.then(Instant::now);
-    let segments = if config.segment_evidence_paths.is_empty() {
-        scan_alignment_groups(config.input_path, &mut state)?;
-        validate_splice_motifs(&mut state.candidates, config.reference, config.annotation)?;
-        build_segment_records(&state)?
-    } else {
-        let rescan_group_shard_paths = if let Some(paths) = non_bsj_rescan_group_indexes {
-            paths
-        } else {
-            let phase_started = profile.then(Instant::now);
-            let rescan_group_shards =
-                scan_backward_alignment_groups(config.input_path, config.out_prefix, &mut state)?;
-            log_segments_profile(profile, "scan_backward_alignment_groups", phase_started);
-            rescan_group_shards.unwrap_or_default()
-        };
-        log_segments_user_progress(
-            &mut config,
-            "Scanning exons 3/4",
-            "Collecting junction support from retained segments...",
-        )?;
-        let phase_started = profile.then(Instant::now);
-        let keep_temp_files = config.keep_temp_files;
-        let records = build_sidecar_segment_records(
-            &mut state,
-            bsj_segment_shard_paths,
-            rescan_group_shard_paths,
-            keep_temp_files,
-            || {
-                log_segments_user_progress(
-                    &mut config,
-                    "Scanning exons 4/4",
-                    "Correcting ambiguous segments with junction support...",
-                )
-            },
-        )?;
-        log_segments_profile(profile, "build_sidecar_segment_records", phase_started);
-        records
-    };
-    log_segments_profile(profile, "build_segments", phase_started);
+    let keep_temp_files = config.keep_temp_files;
+    let segments = build_sidecar_segment_records(
+        &mut state,
+        bsj_segment_shard_paths,
+        non_bsj_group_shard_paths,
+        keep_temp_files,
+        || {
+            log_segments_user_progress(
+                &mut config,
+                "Scanning exons 4/4",
+                "Correcting ambiguous segments with junction support...",
+            )
+        },
+    )?;
+    log_segments_profile(profile, "build_sidecar_segment_records", phase_started);
     let summary = segment_run_summary(&segments);
     drop(state);
     let phase_started = profile.then(Instant::now);
@@ -2286,7 +3008,6 @@ pub fn rebuild_major_isoforms_from_segments(
     out_prefix: &str,
     reference: &HashMap<String, String>,
     annotation: Option<&Annotation>,
-    forward_junctions: Option<&ForwardJunctionTable>,
 ) -> Result<IsoformRunSummary> {
     let (circ_records, _junction_read_to_circ) = load_circ_records(circ_path)?;
     build_major_isoforms_from_segments_file(
@@ -2295,7 +3016,6 @@ pub fn rebuild_major_isoforms_from_segments(
         out_prefix,
         reference,
         annotation,
-        forward_junctions,
     )
 }
 
@@ -2303,18 +3023,234 @@ pub fn rebuild_major_isoforms_from_segments(
 ///
 /// `usage_entry` is `None` when no EM-expressed candidate survived the
 /// zero-usage filter; such loci contribute nothing to any output file,
-/// mirroring the serial loop's `continue`. Slot order equals cohort circ
-/// order, so flattening slots preserves the serial append order.
+/// mirroring the serial loop's `continue`.
+///
+/// `candidate_count` is the pseudo-all candidate count before EM. It lets a
+/// caller distinguish "no candidate structure exists" from "candidates exist
+/// but nothing was expressed": the single-sample path uses it for the
+/// `em_na_loci` anomaly counter (candidates enumerated, yet the locus has no
+/// BSJ observations), which must stay separate from an ordinary zero-usage
+/// locus.
 struct CohortLocusOutput {
     usage_entry: Option<CohortUsageEntry>,
     records: Vec<MajorIsoformRecord>,
     switch_call: Option<CohortSwitchCall>,
+    candidate_count: usize,
 }
 
-/// Assembles one cohort circRNA locus: pseudo-all candidate enumeration over
-/// the cohort support graph, per-sample capture-corrected EM over BSJ read
-/// observations, zero-usage filtering with rank numbering, and derived
-/// switching.
+/// Builds the EM observation view of one sample's deduped BSJ patterns.
+///
+/// `MajorBsjReadObservation` is the ingest/spill representation; the EM works
+/// on `EmObservation`. The conversion is shared by the single-sample and
+/// cohort loops so the pattern multiplicity (`count`) always reaches the EM
+/// unchanged - a sample-local copy of this mapping once dropped the count
+/// and silently flattened deduped patterns to single reads.
+fn major_em_observations(
+    observations: &[MajorBsjReadObservation],
+) -> Vec<crate::em::EmObservation> {
+    observations
+        .iter()
+        .map(|observation| crate::em::EmObservation {
+            edges: observation.edges.iter().copied().collect(),
+            spans: observation.spans.clone(),
+            count: observation.count,
+        })
+        .collect()
+}
+
+/// Selects the unambiguous usage argmax for cohort switching.
+///
+/// Positive finite usage is required so a zero-only or non-finite locus cannot
+/// invent a major isoform. Uses a two-pass scan: pass 1 finds the true maximum
+/// positive finite value, and pass 2 counts entries within `1e-9` of that
+/// maximum. Two passes eliminate input-order sensitivity near the tolerance
+/// boundary (for example a stepped chain `[0.5, 0.5 + 0.6e-9, 0.5 + 1.2e-9]`
+/// that would otherwise depend on candidate order). Returns `None` for an
+/// empty slice, no positive finite values, or an ambiguous top value.
+fn em_major_argmax(usage: &[f64]) -> Option<usize> {
+    let max_val = usage
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .fold(None, |best: Option<f64>, value| {
+            Some(best.map_or(value, |current| current.max(value)))
+        })?;
+    let mut best_index: Option<usize> = None;
+    let mut near_max_count = 0usize;
+    for (index, &value) in usage.iter().enumerate() {
+        // Any second positive finite candidate within `1e-9` of the true
+        // maximum makes the major call ambiguous regardless of slice order.
+        if value.is_finite() && value > 0.0 && max_val - value <= 1e-9 {
+            best_index = Some(index);
+            near_max_count += 1;
+            if near_max_count > 1 {
+                return None;
+            }
+        }
+    }
+    best_index
+}
+
+#[cfg(test)]
+mod em_major_argmax_tests {
+    use super::em_major_argmax;
+
+    #[test]
+    fn clear_later_maximum_clears_earlier_tie() {
+        assert_eq!(em_major_argmax(&[0.3, 0.3, 0.4]), Some(2));
+    }
+
+    #[test]
+    fn exact_top_tie_is_ambiguous() {
+        assert_eq!(em_major_argmax(&[0.4, 0.4, 0.2]), None);
+    }
+
+    #[test]
+    fn simple_positive_usage_selects_first_maximum() {
+        assert_eq!(em_major_argmax(&[0.5, 0.3, 0.2]), Some(0));
+        assert_eq!(em_major_argmax(&[1.0]), Some(0));
+    }
+
+    #[test]
+    fn empty_or_all_zero_usage_has_no_major() {
+        assert_eq!(em_major_argmax(&[]), None);
+        assert_eq!(em_major_argmax(&[0.0, 0.0]), None);
+    }
+
+    #[test]
+    fn near_tolerance_chain_is_order_independent() {
+        let low = 0.5;
+        let mid = 0.5 + 0.6e-9;
+        let high = 0.5 + 1.2e-9;
+        for perm in [
+            [low, mid, high],
+            [low, high, mid],
+            [mid, low, high],
+            [mid, high, low],
+            [high, low, mid],
+            [high, mid, low],
+        ] {
+            assert_eq!(em_major_argmax(&perm), None);
+        }
+        assert_eq!(em_major_argmax(&[0.5, 0.5 + 2.0e-9]), Some(1));
+        assert_eq!(em_major_argmax(&[0.5 + 2.0e-9, 0.5]), Some(0));
+        assert_eq!(em_major_argmax(&[f64::NAN, 0.4, f64::INFINITY]), Some(1));
+    }
+}
+
+/// Per-locus phase-3 timing/shape statistics for slow-locus diagnosis.
+///
+/// Populated only when the caller passes `Some` (cohort phase 3 with
+/// `CIRI_PROFILE_COHORT_EM` on). The profiling switch is opt-in and
+/// zero-overhead: with `CIRI_PROFILE_COHORT_EM` off, phase 3 never
+/// constructs an instance (`locus_profile_secs` is `None`), so
+/// `assemble_cohort_locus` creates no timer and computes no statistics.
+/// This is profiling-only state - it never feeds back into any output byte.
+#[derive(Debug, Default)]
+struct CohortLocusProfile {
+    /// `select_pseudo_all_candidates` duration (including its inline
+    /// classification helpers).
+    assemble_secs: f64,
+    /// `em_candidates` construction plus the per-sample EM loop duration.
+    em_secs: f64,
+    /// `total - assemble - em` (rank / numbering / switching). Saturated at
+    /// `0.0` so float subtraction noise cannot print a negative number.
+    other_secs: f64,
+    /// Wall time from `assemble_cohort_locus` entry to the profile fill
+    /// point (all three return paths).
+    total_secs: f64,
+    /// Pseudo-all candidates enumerated before EM.
+    n_candidates: usize,
+    /// Samples whose `evidence.patterns` entries are non-empty (measured
+    /// samples; the rest are NA).
+    n_samples_obs: usize,
+    /// Sum of deduped pattern counts over all measured samples.
+    obs_collapsed: usize,
+    /// Sum of raw BSJ read totals over all samples (`evidence.totals`).
+    obs_raw: u64,
+    /// Distinct `exon_classes` strings across all enumerated candidates.
+    n_classes: usize,
+}
+
+/// Fills one locus profile from the phase counters; a no-op when profiling
+/// is off (`total_started` is `None`).
+///
+/// Splitting the fill into a helper keeps the three `assemble_cohort_locus`
+/// return points (no candidates / no kept candidates / normal end) uniform
+/// and keeps the statistics in one auditable place. `total_started` is
+/// `None` exactly when the profiling switch is off, so the disabled path
+/// does zero work beyond the `None` check.
+fn fill_cohort_locus_profile(
+    profile: &mut CohortLocusProfile,
+    total_started: Option<Instant>,
+    assemble_secs: Option<f64>,
+    em_secs: Option<f64>,
+    n_candidates: usize,
+    evidence: &CohortBinEvidence,
+    candidates: &[MajorIsoformRecord],
+) {
+    // Disabled fast path: profiling off never touches a single field.
+    let Some(total_started) = total_started else {
+        return;
+    };
+    profile.total_secs = total_started.elapsed().as_secs_f64();
+    profile.assemble_secs = assemble_secs.unwrap_or(0.0);
+    profile.em_secs = em_secs.unwrap_or(0.0);
+    profile.other_secs = (profile.total_secs - profile.assemble_secs - profile.em_secs).max(0.0);
+    profile.n_candidates = n_candidates;
+    profile.n_samples_obs = evidence.patterns.iter().filter(|p| !p.is_empty()).count();
+    profile.obs_collapsed = evidence.patterns.iter().map(Vec::len).sum();
+    profile.obs_raw = evidence.totals.iter().sum();
+    profile.n_classes = candidates
+        .iter()
+        .flat_map(|r| r.exon_classes.iter())
+        .collect::<HashSet<_>>()
+        .len();
+}
+
+/// Formats seconds for profile logs: below 0.1s prints "0.0"; otherwise one
+/// decimal digit.
+///
+/// Sub-0.1s timings carry no diagnostic meaning in a slow-locus log, so they
+/// collapse to "0.0" instead of "0.1"-scale noise. One decimal digit rounds
+/// half-up (`x * 10 + 0.5` floored) instead of Rust's plain `{:.1}`: the
+/// nearest double to 0.95 sits below the half point (0.94999...), so
+/// `{:.1}` would print "0.9", while the slow-locus display contract pins
+/// 0.95 -> "1.0" as round-half-up digits.
+fn format_profile_secs(value: f64) -> String {
+    if value < 0.1 {
+        return "0.0".to_string();
+    }
+    let scaled = (value * 10.0 + 0.5).floor() / 10.0;
+    format!("{scaled:.1}")
+}
+
+/// Renders the fixed slow-locus profile log line.
+///
+/// Pure function so the byte-exact line format stays unit-testable;
+/// `logger.info` remains at the emission site. The shape mirrors the
+/// per-bin timing line ("Building isoforms" label) and adds the
+/// evidence/candidate/class counters so a slow locus can be triaged
+/// (heavy EM vs. many candidates vs. many exon classes) without rerunning
+/// with extra tracing.
+fn format_slow_locus_profile(locus_id: &str, bin: usize, profile: &CohortLocusProfile) -> String {
+    format!(
+        "slow locus {locus_id} bin={bin} samples={} obs={}/{} cand={} classes={} assemble={}s em={}s other={}s total={}s",
+        profile.n_samples_obs,
+        profile.obs_collapsed,
+        profile.obs_raw,
+        profile.n_candidates,
+        profile.n_classes,
+        format_profile_secs(profile.assemble_secs),
+        format_profile_secs(profile.em_secs),
+        format_profile_secs(profile.other_secs),
+        format_profile_secs(profile.total_secs),
+    )
+}
+
+/// Assembles one circRNA locus: pseudo-all candidate enumeration over the
+/// support graph, per-sample capture-corrected EM over BSJ read observations,
+/// zero-usage filtering with rank numbering, and derived switching.
 ///
 /// This is a pure function over shared read-only state (bin support bundle,
 /// per-sample evidence view, annotation), which is what makes the cohort
@@ -2324,6 +3260,23 @@ struct CohortLocusOutput {
 /// are byte-identical to the serial baseline regardless of thread count.
 /// Batch 2: the evidence view is materialized per evidence bin from the
 /// per-sample spill files instead of whole-cohort resident maps.
+///
+/// This is the single quantification core for BOTH entry points (2026-12-14):
+/// `ciri-assemble` calls it per bin locus with the cohort evidence view, and
+/// the single-sample isoform stage calls it with a one-sample
+/// `CohortBinEvidence::single_sample` view. Keeping one core is what makes
+/// the single sample the n=1 instance of the cohort protocol by construction
+/// instead of by two hand-synchronized copies of the EM/rank/numbering loop.
+///
+/// `profile` carries the optional slow-locus statistics: when `Some` (cohort
+/// phase 3 with `CIRI_PROFILE_COHORT_EM` on), stage wall times are recorded
+/// (`assemble` = entry through candidate selection, `em` = `em_candidates`
+/// build through the per-sample EM loop, `other` = the remainder) plus the
+/// candidate/evidence shape counters, and the profile is filled at every
+/// return point. When `None` (always for the single-sample entry point),
+/// the timing `Instant`s are never created (`bool::then` defers
+/// `Instant::now` behind the switch) and no statistics are computed, so the
+/// profiling path stays zero-overhead for normal runs.
 fn assemble_cohort_locus(
     cohort_circ_index: usize,
     circ: &CircRecord,
@@ -2332,7 +3285,14 @@ fn assemble_cohort_locus(
     cohort_sample_id: &str,
     annotation: Option<&Annotation>,
     em_params: &crate::em::InsertModelParams,
+    mut profile: Option<&mut CohortLocusProfile>,
 ) -> CohortLocusOutput {
+    // Profiling timers exist only under the switch (`bool::then` defers
+    // `Instant::now`), so a disabled run never pays even a clock read. Stage
+    // boundaries follow the profile contract: assemble = entry through
+    // candidate selection; em = em_candidates build through the per-sample
+    // EM loop; other = the remainder (rank / numbering / switching).
+    let total_started = profile.is_some().then(Instant::now);
     let candidates = select_pseudo_all_candidates(
         cohort_circ_index,
         circ,
@@ -2340,18 +3300,35 @@ fn assemble_cohort_locus(
         cohort_sample_id,
         annotation,
     );
+    let assemble_secs = total_started.as_ref().map(|t| t.elapsed().as_secs_f64());
     if candidates.is_empty() {
+        if let Some(p) = profile.as_deref_mut() {
+            // No candidates means no EM stage ran: `em_secs` stays `None`
+            // and only the entry->selection wall time is meaningful.
+            fill_cohort_locus_profile(
+                p,
+                total_started,
+                assemble_secs,
+                None,
+                0,
+                evidence,
+                &candidates,
+            );
+        }
         return CohortLocusOutput {
             usage_entry: None,
             records: Vec::new(),
             switch_call: None,
+            candidate_count: 0,
         };
     }
     let n = candidates.len();
+    // The em timer starts before `em_candidates` construction per the
+    // profile contract (build + per-sample loop are one segment).
+    let em_started = profile.is_some().then(Instant::now);
     let em_candidates: Vec<crate::em::EmCandidate> = candidates
         .iter()
         .map(|record| crate::em::EmCandidate {
-            isoform_id: String::new(),
             edges: major_edges_from_isoform(record).into_iter().collect(),
             // B2 (docs/10 §3.2): EM length = detected bases (covered_len),
             // excluding padding bases without read spans.
@@ -2361,6 +3338,28 @@ fn assemble_cohort_locus(
     let placeholder_ids: Vec<String> = (0..n).map(|idx| idx.to_string()).collect();
     let mut per_sample_usage: Vec<(u32, Vec<f64>)> = Vec::new();
     let mut total_expected = vec![0.0f64; n];
+    // F1b (2026-12-16, docs/03 "F1 单 locus straggler 算法修复"): EM results
+    // are memoized per compatibility-class key. The 5086-sample cluster
+    // profile showed the per-sample EM loop re-running the <=200-round
+    // iteration for ~4000 samples whose class count vectors collapse to 1-4
+    // distinct keys: `em_assign` is a pure function of
+    // `(candidates, capture, class map)`, capture depends only on
+    // `(length, params)` (shared by every sample of the locus — this also
+    // removes the per-call capture rebuild that burned ~3000 core-s of the
+    // 28-thread phase-3 window), so samples with identical class keys return
+    // bit-identical usage / expected reads. Unique keys run on the rayon
+    // pool (indexed collect keeps slot order deterministic), then the replay
+    // below walks samples in the original order so the `total_expected`
+    // accumulation sequence is unchanged and output bytes stay identical.
+    let capture: Vec<f64> = em_candidates
+        .iter()
+        .map(|candidate| {
+            crate::em::bsj_pair_probability(candidate.length.max(0) as usize, em_params)
+        })
+        .collect();
+    let mut class_key_slots: HashMap<Vec<(Vec<usize>, u64)>, usize> = HashMap::new();
+    let mut unique_classes: Vec<BTreeMap<Vec<usize>, u64>> = Vec::new();
+    let mut measured_slots: Vec<(u32, usize)> = Vec::new();
     for (sample_idx, observations) in evidence.patterns.iter().enumerate() {
         // The bin evidence view keys patterns by cohort circ index (see
         // run_cohort_bin), so the EM loop indexes directly without a
@@ -2379,27 +3378,58 @@ fn assemble_cohort_locus(
             // fix; EM results and output bytes unchanged).
             continue;
         }
-        let em_observations: Vec<crate::em::EmObservation> = observations
+        let em_observations = major_em_observations(observations);
+
+        let crate::em::CompatibilityPass { classes, .. } =
+            crate::em::compatibility_classes(&em_candidates, &em_observations);
+        // Class lists keep `BTreeMap` ascending-key order, so two samples
+        // with the same compatibility structure always map to the same key.
+        let class_key: Vec<(Vec<usize>, u64)> = classes
             .iter()
-            .map(|observation| crate::em::EmObservation {
-                edges: observation.edges.iter().copied().collect(),
-                spans: observation.spans.clone(),
-                count: observation.count,
-            })
+            .map(|(compatible, count)| (compatible.clone(), *count))
             .collect();
-        let result = crate::em::em_assign(
-            &placeholder_ids,
-            &em_candidates,
-            &em_observations,
-            em_params,
-            200,
-            1e-9,
-        );
-        per_sample_usage.push((sample_idx as u32, result.usage));
-        for (total, expected) in total_expected.iter_mut().zip(&result.expected_reads) {
+        let slot = match class_key_slots.get(&class_key) {
+            Some(&slot) => slot,
+            None => {
+                let slot = unique_classes.len();
+                unique_classes.push(classes);
+                class_key_slots.insert(class_key, slot);
+                slot
+            }
+        };
+        measured_slots.push((sample_idx as u32, slot));
+    }
+    // One EM run per unique class key; transient residency is bounded by
+    // unique key count x 2 x n f64 vectors (dense loci collapse to a handful
+    // of keys even at 5086 samples).
+    let em_results: Vec<(usize, Vec<f64>, Vec<f64>)> = unique_classes
+        .par_iter()
+        .enumerate()
+        .map(|(slot, classes)| {
+            let result = crate::em::em_assign_classes(
+                &placeholder_ids,
+                &em_candidates,
+                &capture,
+                classes,
+                0,
+                0,
+                MAJOR_EM_MAX_ITERATIONS,
+                MAJOR_EM_TOLERANCE,
+            );
+            (slot, result.usage, result.expected_reads)
+        })
+        .collect();
+    // Serial replay in the original sample order keeps the usage vector and
+    // the `total_expected` accumulation order byte-identical to the old
+    // per-sample loop.
+    for (sample_idx, slot) in measured_slots {
+        let (_, usage, expected_reads) = &em_results[slot];
+        per_sample_usage.push((sample_idx, usage.clone()));
+        for (total, expected) in total_expected.iter_mut().zip(expected_reads) {
             *total += expected;
         }
     }
+    let em_secs = em_started.as_ref().map(|t| t.elapsed().as_secs_f64());
 
     // Rank candidates by aggregated expected BSJ reads (descending), ties
     // by structure key so output order stays deterministic.
@@ -2420,10 +3450,22 @@ fn assemble_cohort_locus(
         })
         .collect();
     if kept.is_empty() {
+        if let Some(p) = profile.as_deref_mut() {
+            fill_cohort_locus_profile(
+                p,
+                total_started,
+                assemble_secs,
+                em_secs,
+                n,
+                evidence,
+                &candidates,
+            );
+        }
         return CohortLocusOutput {
             usage_entry: None,
             records: Vec::new(),
             switch_call: None,
+            candidate_count: n,
         };
     }
     let mut order: Vec<usize> = kept.clone();
@@ -2443,8 +3485,10 @@ fn assemble_cohort_locus(
         major_set_isoform_identity(&mut record, rank + 1);
         record.sample_id = cohort_sample_id.to_string();
         let expected = total_expected[candidate_idx];
-        record.path_score = expected;
-        record.cov = expected;
+        // Keep `cov` (`weakness`) and `path_score` (`weight`) as graph-structure
+        // audit metrics from edge support; EM expected reads are reported via
+        // `bsj_reads` so the two audit fields retain independent signal
+        // (user contract, 2026-12-13).
         record.bsj_reads = expected.round().max(0.0) as usize;
         kept_isoform_ids.push(record.isoform_id.clone());
         kept_records.push(record);
@@ -2479,17 +3523,8 @@ fn assemble_cohort_locus(
         }
         // Measured rows are kept-aligned full candidate vectors, so every
         // pair covers all candidates (no NA case here anymore).
-        let mut best: Option<usize> = None;
-        let mut tied = false;
-        for (i, &value) in usage.iter().enumerate() {
-            match best {
-                None => best = Some(i),
-                Some(b) if value > usage[b] + 1e-9 => best = Some(i),
-                Some(b) if (value - usage[b]).abs() <= 1e-9 => tied = true,
-                _ => {}
-            }
-        }
-        if let (Some(i), false) = (best, tied) {
+        let best = em_major_argmax(usage);
+        if let Some(i) = best {
             majors[sample_idx] = kept_isoform_ids[i].clone();
             valid_samples += 1;
         }
@@ -2504,14 +3539,25 @@ fn assemble_cohort_locus(
         isoform_ids: kept_isoform_ids,
         per_sample_usage: kept_usage,
     };
-    let switch_call = switching.then(|| CohortSwitchCall {
-        circ_id: circ.id.clone(),
-        majors,
-    });
+    // The call travels with its `CohortUsageEntry` (same `CohortLocusOutput`),
+    // so it needs no circ id of its own.
+    let switch_call = switching.then_some(CohortSwitchCall { majors });
+    if let Some(p) = profile {
+        fill_cohort_locus_profile(
+            p,
+            total_started,
+            assemble_secs,
+            em_secs,
+            n,
+            evidence,
+            &candidates,
+        );
+    }
     CohortLocusOutput {
         usage_entry: Some(usage_entry),
         records: kept_records,
         switch_call,
+        candidate_count: n,
     }
 }
 
@@ -2533,61 +3579,127 @@ fn assemble_cohort_locus(
 /// though the whole point of cohort co-assembly is to pool weak evidence across
 /// samples. Per-sample BSJ read observations stay keyed by cohort index, so the
 /// EM loop needs no per-sample id remap.
-pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssembleSummary> {
+///
+/// `logger` is the caller-owned run log (`<prefix>.log` + stderr mirror);
+/// stage INFO lines are emitted through it instead of a process-wide static
+/// so the function stays usable for several runs in one process.
+///
+/// Crate-private on purpose: the parameter type `CohortLogger` is an
+/// internal run-log handle, so publishing the function would leak a private
+/// type through the public crate API. The binaries reach it through
+/// `cli::assemble`.
+pub(crate) fn run_ciri_assemble(
+    config: CohortAssembleConfig<'_>,
+    logger: &CohortLogger,
+) -> Result<CohortAssembleSummary> {
     if config.samples.is_empty() {
         bail!("ciri-assemble requires at least one sample");
     }
-    cohort_log_info(
+    // Validate the phase-3 dispatch budget up front (fail fast, before any
+    // sample loading): invalid values are a hard error, not a silent
+    // fallback, because the env vars are an explicit RSS contract and a
+    // clamped default would change that contract without telling the user.
+    // The pool thread count is fixed per process (set before
+    // `run_ciri_assemble`), so this first call also memoizes the
+    // thread-scaled byte default for the phase-3 reader below.
+    cohort_reorder_budget(rayon::current_num_threads())?;
+    // Same fail-fast contract as the reorder budget above: an explicitly
+    // invalid CIRI_PROFILE_COHORT_LOCUS_SEC must abort before any heavy
+    // work, even when the profiling switch is off (no silent fallback to
+    // the default threshold).
+    cohort_locus_profile_secs()?;
+    logger.info(
         "Loading samples",
         &format!("Processing {} samples...", config.samples.len()),
     );
-    let (sample_assemblies, cohort_circ_records) = load_cohort_sample_values(&config.samples)?;
+    let (sample_assemblies, cohort_circ_records) =
+        load_cohort_sample_values(&config.samples, logger)?;
     let sample_ids: Vec<String> = sample_assemblies
         .iter()
         .map(|sample| sample.sample_id.clone())
         .collect();
+    let n_circs = cohort_circ_records.len();
 
-    let circ_infos = cohort_circ_infos_from_records(&cohort_circ_records);
-    // --zarr replaces the dense matrix TSVs with one chunked CSR store, so
-    // the bsj/ratio TSV writers only run on the default path. The zarr write
-    // itself happens after phase 3 (single store-creation site) because the
-    // usage CSR and the circRNA/isoform tables need the quantified entries.
-    if !config.zarr_output {
-        cohort_log_info("Matrix output", "Writing bsj matrix...");
-        // let matrix_started = Instant::now();
-        write_cohort_bsj_matrix(
+    // Matrix outputs, part 1: `bsj` and `ratio` depend only on the loaded
+    // sample values, so they are written before the isoform stage in both
+    // modes. Both modes stage every output into sibling temp paths/dirs and
+    // only publish via `rename()` once the full cohort run succeeds, so an
+    // aborted run never clobbers a prior completed output or leaves truncated
+    // files at the final prefix. The zarr path creates the staged store here -
+    // its single creation site - and streams both matrices straight into it,
+    // then hands the open
+    // `isoform_usage` CSR writer to the phase-3 output sink (usage rows are
+    // appended while the bins render). The `circRNA.tsv` / `isoforms.tsv`
+    // tables close the store after phase 3. The dense path's row-id table
+    // is scoped to the two TSV writers, and the O(samples x called loci)
+    // columnar values are released right after the locus BSJ totals below:
+    // phase 3 only needs the catalog, so nothing sample-sized stays
+    // resident next to the bin working sets.
+    let (staged_zarr_dir, usage_csr, matrix_staged) = if config.zarr_output {
+        let store_path = format!("{}.matrix.zarr", config.out_prefix);
+        // Stage the entire store under a sibling temp directory; on success
+        // `StagedOutputDir::commit` swaps it into place so a stale store never
+        // mixes old and new chunks and an aborted rerun keeps the prior store
+        // intact.
+        let staged_dir = StagedOutputDir::create(&store_path)?;
+        let staged_root = staged_dir.temp_path();
+        let store = MatrixZarrStore::create(staged_root)?;
+        logger.info("Matrix output", "Writing matrix.zarr store...");
+        logger.info("Matrix output", "Writing samples.tsv table...");
+        write_cohort_samples_table(staged_root, &sample_ids)?;
+        logger.info("Matrix output", "Writing bsj matrix...");
+        write_cohort_locus_csr(
+            &store,
+            "bsj",
+            cohort_circ_records.len(),
+            &sample_assemblies,
+            // Saturating instead of wrapping: a count beyond i32 is not a
+            // realistic locus depth, but a wrapped negative count would
+            // silently corrupt the int32 matrix.
+            |value| value.bsj_reads.min(i32::MAX as u64) as i32,
+        )?;
+        logger.info("Matrix output", "Writing junction ratio matrix...");
+        write_cohort_locus_csr(
+            &store,
+            "ratio",
+            cohort_circ_records.len(),
+            &sample_assemblies,
+            |value| value.junction_ratio as f32,
+        )?;
+        logger.info("Matrix output", "Writing isoform usage matrix...");
+        let usage_csr = store.csr_matrix::<f32>("isoform_usage")?;
+        (Some(staged_dir), Some(usage_csr), Vec::new())
+    } else {
+        let circ_infos = cohort_circ_infos_from_records(&cohort_circ_records);
+        logger.info("Matrix output", "Writing bsj matrix...");
+        let bsj_staged = write_cohort_bsj_matrix_staged(
             &format!("{}.bsj.tsv", config.out_prefix),
             &sample_ids,
             &circ_infos,
             &sample_assemblies,
         )?;
-        // cohort_log_info(
-        //     "Matrix output",
-        //     &format!(
-        //         "bsj/ratio {} loci x {} samples in {:.1}s",
-        //         circ_infos.len(),
-        //         sample_ids.len(),
-        //         matrix_started.elapsed().as_secs_f64()
-        //     ),
-        // );
-        cohort_log_info("Matrix output", "Writing ratio matrix...");
-        write_cohort_ratio_matrix(
+        logger.info("Matrix output", "Writing ratio matrix...");
+        let ratio_staged = write_cohort_ratio_matrix_staged(
             &format!("{}.ratio.tsv", config.out_prefix),
             &sample_ids,
             &circ_infos,
             &sample_assemblies,
         )?;
-    }
+        (None, None, vec![bsj_staged, ratio_staged])
+    };
 
     // EM-integrated cohort quantification (docs/07 section 12.7/12.8), now
     // on the binned evidence pipeline (batch 2, user-selected design): phase
     // 2 spills every sample's aggregated support deltas + deduped BSJ
-    // patterns into per-sample spill files grouped by genomic window bin,
-    // and phase 3 rebuilds each bin's support in fixed sample order, runs
-    // the per-locus pseudo-all + EM, and frees the bin working set. Bins are
-    // independent, so both phases run on rayon; per-bin sample order and
-    // slot-indexed outputs keep results byte-identical to any thread count.
-    let layout = build_cohort_bin_layout(&cohort_circ_records);
+    // patterns into per-sample spill files grouped by budgeted evidence bin
+    // (see [`build_cohort_bin_layout_with_budget`]), and phase 3 rebuilds
+    // each bin's support in fixed sample order, runs the per-locus
+    // pseudo-all + EM, renders the locus outputs to their final text and
+    // frees the bin working set. Bins are independent, so both phases run on
+    // rayon; per-bin sample order and the streamed output sequence (bins in
+    // `CohortBinLayout::output_order`, loci in order inside a bin) keep the
+    // results byte-identical to any thread count.
+    let layout = build_cohort_bin_layout(&cohort_circ_records, config.samples.len());
     let n_bins = layout.bin_circs.len();
     let circ_lookup = build_major_circ_lookup(&cohort_circ_records);
     // One spill file per bucket (batch 2 file-count fix, user decision):
@@ -2595,13 +3707,25 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     // in parallel (one rayon task per bucket, serial samples inside), so the
     // temp file count is bounded by the thread count instead of the cohort
     // size while the per-bin section layout and merge order stay unchanged.
-    // Bucket size targets one file per rayon thread; the last bucket may be
-    // short, and no bucket is ever empty (n_buckets covers all samples).
-    let bucket_size = config
+    // The cuts are weighted by on-disk `.segments` bytes instead of equal
+    // sample counts: minimax contiguous partitioning keeps huge samples out
+    // of the same shard and prevents a multi-hour single-worker tail while
+    // preserving the exact sample order consumed by phase 3. Missing metadata
+    // only falls back to a nominal weight here; opening the file still
+    // produces the authoritative path-aware error in phase 2.
+    let sample_weights: Vec<u64> = config
         .samples
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1));
-    let n_buckets = config.samples.len().div_ceil(bucket_size);
+        .iter()
+        .map(|sample| {
+            let segments_path = format!("{}.segments", sample.prefix);
+            std::fs::metadata(&segments_path)
+                .map(|meta| meta.len().max(1))
+                .unwrap_or(1)
+        })
+        .collect();
+    let bucket_ranges =
+        partition_cohort_spill_buckets(&sample_weights, rayon::current_num_threads().max(1));
+    let n_buckets = bucket_ranges.len();
     // Spill naming follows the AGENTS.md shard contract
     // (<prefix>.<stage>.<content>.part_XXXX.tmp): the buckets hold cohort
     // isoform-stage evidence (BSJ patterns + tiered support), so the scope
@@ -2615,7 +3739,32 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             )
         })
         .collect();
-    cohort_log_info(
+    // RAII guard so internal spill shards are cleaned up both on normal
+    // completion and on mid-phase errors (e.g. malformed `.segments` or missing
+    // reference contigs) unless `CIRI_KEEP_SPILL` is explicitly enabled.
+    struct SpillCleanupGuard<'a> {
+        paths: &'a [String],
+        keep: bool,
+    }
+    impl Drop for SpillCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if !self.keep {
+                for spill_path in self.paths {
+                    let _ = std::fs::remove_file(spill_path);
+                }
+            }
+        }
+    }
+    // `CIRI_KEEP_SPILL=1` keeps the evidence shards for inspection; the
+    // shared boolean convention (unset / empty / `0` / `false` / `off` / `no`,
+    // case-insensitive = off) replaces the former "set at all" check, so
+    // `CIRI_KEEP_SPILL=0` or `=false` deletes as documented instead of
+    // silently keeping the files.
+    let spill_guard = SpillCleanupGuard {
+        paths: &spill_paths,
+        keep: keep_spill_enabled(),
+    };
+    logger.info(
         "Building isoforms",
         "Dividing sample-level evidence into bins...",
     );
@@ -2623,17 +3772,13 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     let spill_results: Vec<Result<()>> = (0..n_buckets)
         .into_par_iter()
         .map(|bucket| {
-            let start = bucket * bucket_size;
-            let end = (start + bucket_size).min(config.samples.len());
-            if start >= end {
-                return Ok(());
-            }
+            let range = &bucket_ranges[bucket];
             spill_bucket_cohort_evidence(
                 &cohort_circ_records,
                 &circ_lookup,
                 &layout,
-                &config.samples[start..end],
-                start,
+                &config.samples[range.start..range.end],
+                range.start,
                 &spill_paths[bucket],
                 &spill_pb,
             )
@@ -2648,11 +3793,46 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             .progress_chars("#>-"),
     );
     spill_pb.finish_with_message("Completed");
+    // The per-circ id and chromosome indexes only serve evidence ingest
+    // (assigning every sample's rows against the cohort catalog); releasing
+    // them here keeps phase 3 from carrying a second catalog-sized hash
+    // map next to the bin working sets.
+    drop(circ_lookup);
 
-    cohort_log_info(
+    // Locus-level Summary junction reads (the user-facing `bsj_reads` of the
+    // GTF circRNA row and of the zarr `circRNA.tsv`) are summed over the
+    // columnar sample values before phase 3: the renderer reads the totals
+    // by catalog index, so the streamed GTF needs no per-locus lookup map.
+    // This is the last consumer of the columnar sample values.
+    logger.info("Isoform output", "Summarizing locus BSJ reads...");
+    let locus_bsj_totals =
+        summarize_locus_bsj_totals(&sample_assemblies, cohort_circ_records.len());
+    drop(sample_assemblies);
+    logger.info(
         "Building isoforms",
         &format!("Calling circRNA isoforms from {} evidence bins...", n_bins),
     );
+    // Every streamed file is opened as a sibling temp file before the first
+    // bin runs so an empty cohort still publishes the complete header-only set
+    // while any mid-phase error cleans up temps and preserves prior outputs.
+    logger.info(
+        "Isoform output",
+        "Streaming isoform outputs (gtf/bedpe/fasta/usage/switching)...",
+    );
+    let mut sink = CohortOutputSink::create(
+        config.out_prefix,
+        &sample_ids,
+        usage_csr,
+        staged_zarr_dir.as_ref().map(StagedOutputDir::temp_path),
+        cohort_circ_records.len(),
+    )?;
+    let renderer = CohortOutputRenderer {
+        sample_ids: &sample_ids,
+        annotation: config.annotation,
+        reference: config.reference,
+        locus_bsj_totals: &locus_bsj_totals,
+        zarr: config.zarr_output,
+    };
     let em_pb = cohort_count_progress_bar(cohort_circ_records.len(), "loci", "");
     let em_params = crate::em::InsertModelParams::default();
     let cohort_sample_id = major_sample_id(config.out_prefix);
@@ -2666,46 +3846,388 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
     // CIRI_PROFILE_SEGMENTS convention): at cohort scale most bins exceed
     // the 10s threshold and logging every completion is noise (5086-sample
     // report, 2026-12-01); the log exists to identify tail-straggler bins.
-    let profile_cohort_em = matches!(
-        std::env::var("CIRI_PROFILE_COHORT_EM"),
-        Ok(v) if !v.is_empty() && v != "0"
-    );
-    let bin_outputs: Vec<Vec<(usize, CohortLocusOutput)>> = (0..n_bins)
-        .into_par_iter()
-        .map(|bin| {
-            let bin_started = Instant::now();
-            let bin_loci = layout.bin_circs[bin].len();
-            let result = run_cohort_bin(
-                bin,
-                &cohort_circ_records,
-                &layout,
-                &readers,
-                config.samples.len(),
-                &cohort_sample_id,
-                config.annotation,
-                &em_params,
-                &em_pb,
-            );
-            // Per-bin timing (2026-12-01 straggler diagnosis): with
-            // bin-granularity parallelism the phase tail runs the heaviest
-            // bin on a single thread; this line identifies which bin
-            // dominated and how long the tail actually took. Bins below the
-            // threshold are the common case and stay silent.
-            let bin_elapsed = bin_started.elapsed();
-            if profile_cohort_em && bin_elapsed >= Duration::from_secs(10) {
-                cohort_log_info(
-                    "Building isoforms",
-                    &format!(
-                        "bin {} ({} loci) completed in {:.1}s",
-                        bin,
-                        bin_loci,
-                        bin_elapsed.as_secs_f64()
-                    ),
-                );
+    let profile_cohort_em = profile_cohort_em_enabled();
+    // Slow-locus profile switch: the threshold resolves only when the
+    // profiling switch is on, so cohort phase-3 log output stays untouched
+    // by default. The memoized parse inside `cohort_locus_profile_secs` has
+    // already been validated fail-fast at run entry, so the `?` here can
+    // only replay the stored (valid) threshold.
+    let locus_profile_secs = if profile_cohort_em_enabled() {
+        Some(cohort_locus_profile_secs()?)
+    } else {
+        None
+    };
+    // Flat scheduling with a bounded ordered reorder buffer (2026-12-15,
+    // barrier fix B + budget gate A; see docs/03 "B 去 barrier 落地" and
+    // "A 调度 gate 解耦落地"): the former two-window pipeline pinned every
+    // window's wall time to max(window bins) - the PROFILE evidence showed
+    // 19 bins of window 812-839 completing in the same second only because
+    // the barrier held them while the progress bar's `{pos}` stalled at
+    // the window tail (docs/03 "PROFILE 日志补充诊断"). All bins now enter
+    // the rayon pool as independent tasks (the EM and render loops keep
+    // their nested `par_iter`, which steals the same work-stealing pool -
+    // that nesting is exactly what removes the per-window barrier) and
+    // hand their rendered loci to this thread through a bounded channel,
+    // so a finished bin streams as soon as its predecessors have been
+    // written instead of waiting for its window siblings and the previous
+    // window's writes.
+    //
+    // Backpressure (budget gate A, 2026-12-15, three-stage billing): the
+    // batch dispatcher spawns
+    // the next batch only while two absolute upper bounds hold - bins
+    // dispatched but not yet written (`batch high edge - written prefix <=
+    // max_inflight_bins`) and charged rendered text below the byte budget.
+    // Fix B gated on the writer's
+    // written prefix instead (`dispatched - written <= 2 * window_bins`),
+    // which reintroduced head-of-line blocking: the reorder buffer must
+    // write strictly in bin order, so one slow bin (a 10-62 s straggler on
+    // the 5086-sample cluster run) froze `writer_progress`, no further
+    // batch could dispatch, and the other 27 workers parked in futex waits
+    // once their bins finished - only 1.24 of 28 cores were running on
+    // average (docs/03 "5086 样本复测与 phase 3 诊断"). Gating on absolute
+    // inflight counts decouples dispatch from any single bin: a straggler
+    // delays new batches only when the budget is genuinely full, not
+    // merely because the writer has not reached its bin yet. The byte
+    // bound is what keeps the buffer honest - the writer drains the
+    // channel into the reorder map faster than it can append to the sink,
+    // so an ungated dispatch would let the map absorb the rendered text of
+    // the whole cohort (+2.1 GiB peak on the 883-sample A/B before any
+    // gate existed). The byte budget is billed in three stages
+    // ([`CohortDispatchBudget`]): every bin reserves the current per-bin
+    // estimate at *dispatch* time, settles its exact rendered bytes at
+    // *send* time, and releases them after a successful *write*. Charging
+    // at dispatch is what tames the initial burst: the first A version
+    // charged at send only, so the default bin bound (64 bins/thread)
+    // let the whole first batch(es) enter the pool before any counter
+    // moved, and the 883-sample A/B measured +8-9 GiB of rendered text
+    // resident in the channel/ready map (send-time billing can refuse
+    // later batches but cannot recall already-dispatched ones). Buffered
+    // bins carry rendered text only - each bin's evidence working set is
+    // freed before its result is sent - so peak residency stays bounded
+    // by the byte budget (plus the at-most-`threads` bins still computing
+    // when the gate closes, each possibly above its estimate) and the
+    // concurrent bin working sets; nothing cohort-sized (isoform records,
+    // usage entries) is retained. The bin bound stays as the secondary
+    // hard cap on reorder-map entries / queued tasks; with the byte
+    // budget active it rarely binds. Progress guarantee: when no bin is
+    // dispatched-unwritten at all (`charged == 0`) the writer is idle
+    // waiting for the next bin, so the gate admits the batch
+    // unconditionally regardless of the byte bound - otherwise a budget
+    // below one batch's reservation would deadlock (writer waits for bin
+    // 0, gate stays closed forever).
+    //
+    // 2026-12-16 correction (symbolized 5086-sample source-machine phase 3,
+    // docs/03 "F1 单 locus straggler 算法修复"): the "absolute budget
+    // decoupled from writer progress" claim above holds for the bin bound
+    // only. `charged` still counts rendered-but-unwritten bytes that only
+    // `release` after the writer actually writes, and the reorder buffer
+    // writes strictly in bin order - so when a straggler bin sits at the
+    // head of the `ready` map, its successors cannot release their bytes and
+    // the ~896 MiB default budget (28 x 32 MiB) fills in ~13 s at full-speed
+    // production, closing the gate and parking the other 27 workers until
+    // the straggler finishes. This version therefore attacks the cost side
+    // instead of widening tolerance: the per-locus span index + chain-level
+    // parallel assembly (F1a) and the per-locus EM class-key memoization +
+    // sample-parallel EM (F1b) cut the single-locus straggler CPU itself, so
+    // the same budget absorbs far more bins per straggler-second.
+    //
+    // Output order: the reorder buffer ([`CohortReorderBuffer`]) writes a
+    // bin only when every earlier bin has been written, so the sink's
+    // `output_order` guard observes one strictly increasing sequence for
+    // any thread count and the streamed bytes are identical to the former
+    // windowed pipeline.
+    let window_bins = rayon::current_num_threads().max(1);
+    // Dispatch order (per-block bit-reversal, see
+    // [`build_cohort_dispatch_order`]): spreads runs of adjacent heavy bins
+    // over each block while keeping every bin within one block of its
+    // natural position, which is what bounds the reorder buffer below.
+    // The budget was validated at function entry (fail fast); this call
+    // replays the memoized parse result.
+    let (max_inflight_bins, max_inflight_bytes) = cohort_reorder_budget(window_bins)?;
+    // A batch stays one bit-reversal block (`window_bins` bins = one
+    // contiguous bin range), so the gate's "batch high edge - written
+    // prefix" subtraction is exact. The bin bound is clamped up to one
+    // window because a block-aligned batch gate cannot honor a budget
+    // below one batch (see [`cohort_effective_reorder_bins`]); budgets
+    // below one window approximate the former windowed pipeline instead.
+    let max_inflight_bins = cohort_effective_reorder_bins(max_inflight_bins, window_bins);
+    let dispatch_order = build_cohort_dispatch_order(n_bins, window_bins);
+    // Channel capacity = `max_inflight_bins` >= one batch (`window_bins`,
+    // guaranteed by the clamp above): while the gate holds (`inflight
+    // after dispatch <= max_inflight_bins`) a worker's `send` never parks
+    // on a full channel - the writer may still be busy writing, but the
+    // budget, not the channel, is the only throttle. The payload carries
+    // the bin's rendered-byte total so the writer releases exactly what
+    // its sender settled.
+    let channel_bins = max_inflight_bins;
+    let (result_tx, result_rx) =
+        mpsc::sync_channel::<(usize, u64, Result<Vec<RenderedCohortLocus>>)>(channel_bins);
+    // `SyncSender` is `Send` but not `Sync`, so the parallel dispatch cannot
+    // share it directly. Each task clones the sender under the mutex and
+    // then blocks in its own `send` while the channel is full, which is
+    // exactly the backpressure above; holding the lock for the clone only
+    // lets parked sends wake independently. Poisoning is tolerated because
+    // the guard only wraps the sender: a panicked bin task is already
+    // propagated by rayon's `try_for_each` and must not cascade into
+    // secondary poisoned-lock panics on the remaining workers. The mutex is
+    // moved into the compute closure so the last sender is released as soon
+    // as the dispatch finishes (or unwinds), which is what closes the
+    // channel for the writer below.
+    let result_tx = Arc::new(Mutex::new(result_tx));
+    // Shared scheduling state: the writer publishes its written prefix
+    // (the inflight-bin bound subtracts it) and releases each bin's byte
+    // charge after writing it, and `aborted` stops the dispatcher when the
+    // writer stops consuming (its own error path).
+    let writer_progress = Arc::new(AtomicUsize::new(0));
+    let budget = Arc::new(CohortDispatchBudget::new(max_inflight_bytes));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let writer_progress_ref = Arc::clone(&writer_progress);
+    let budget_ref = Arc::clone(&budget);
+    let budget_writer = Arc::clone(&budget);
+    let aborted_ref = Arc::clone(&aborted);
+    // Pre-bound borrows: each scoped closure captures exactly the state it
+    // needs, while the compute closure owns the sender and the writer owns
+    // the receiver.
+    let circ_records = &cohort_circ_records;
+    let layout_ref = &layout;
+    let readers_ref = &readers;
+    let sample_count = config.samples.len();
+    let sample_id = &cohort_sample_id;
+    let em_params_ref = &em_params;
+    let em_pb_ref = &em_pb;
+    let renderer_ref = &renderer;
+    let output_order = &layout.output_order;
+    let sink_writer = &mut sink;
+    let (compute_result, write_result) = std::thread::scope(|scope| {
+        // The writer runs on a dedicated OS thread instead of inside
+        // `rayon::join`: its `recv` parks for the whole phase, and a parked
+        // rayon worker no longer steals work - with a small pool (e.g.
+        // `-t 1`) that would starve the nested EM/render `par_iter` and
+        // deadlock phase 3. On its own thread the parked `recv` costs one
+        // thread outside the pool, so the pool stays fully available for
+        // the bin tasks at every `-t`.
+        let writer = scope.spawn(move || -> Result<()> {
+            // Drains the channel and feeds the sink strictly in bin order.
+            // The recv stays unconditional between bins: when the next
+            // expected bin is still computing, receiving the arriving
+            // results is the only way the bounded channel frees capacity
+            // for the parked sends. The loop exits once every bin has been
+            // written (or on the first error); the channel closing after
+            // the compute side released its sender is the fallback exit.
+            let mut reorder = CohortReorderBuffer::new();
+            let mut first_err = None;
+            loop {
+                if reorder.finished(n_bins) {
+                    break;
+                }
+                let (bin, bytes, result) = match result_rx.recv() {
+                    Ok(item) => item,
+                    // The compute closure drops the last sender when the
+                    // dispatch finishes (or unwinds); by then every sent
+                    // result has been received, so ending the drain here is
+                    // exact.
+                    Err(_) => break,
+                };
+                if let Err(err) = reorder.receive(
+                    bin,
+                    bytes,
+                    result,
+                    sink_writer,
+                    output_order,
+                    &budget_writer,
+                ) {
+                    first_err = Some(err);
+                    break;
+                }
+                // Publishes the written prefix so the dispatch-side gate can
+                // release bins up to the horizon ahead of it.
+                writer_progress_ref.store(reorder.next_bin, AtomicOrdering::Relaxed);
             }
-            result
-        })
-        .collect::<Result<Vec<_>>>()?;
+            // Raising `aborted` stops the batch dispatcher, and dropping
+            // the receiver unblocks every task parked in `send`, so an
+            // aborted run winds the compute side down instead of leaving
+            // rayon tasks that borrow the phase state behind the scope.
+            aborted_ref.store(true, AtomicOrdering::Relaxed);
+            drop(result_rx);
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+        // Batch dispatcher (this thread, never a pool worker): every batch
+        // holds `window_bins` bins (one bit-reversal block, so
+        // batches and bin ranges stay aligned) and is spawned onto the pool
+        // while the budget gate holds: bins dispatched but not yet written
+        // (`batch_start + batch.len() - written prefix`) stay within
+        // `max_inflight_bins`, and charged rendered text stays below
+        // `budget.max_bytes` (the strict `<` on `charged_after` keeps at
+        // least one bin of budget headroom so a batch that would exactly
+        // fill the budget waits for the writer to release text first; the
+        // `charged_before == 0` exception below is the progress guarantee).
+        //
+        // Deadlock safety: the writer's `next_bin` always sits inside the
+        // oldest unfinished dispatched batch (batches spawn in bin order,
+        // so the dispatched prefix is contiguous), hence the gate only
+        // delays NEW batches and can never starve the writer; and when the
+        // budget is full there is necessarily either a rendered-unwritten
+        // bin (channel or ready map) or a bin still computing whose result
+        // will arrive, so the writer keeps draining and its advances
+        // release the budget; and once nothing is dispatched-unwritten at
+        // all (`charged == 0`) the gate admits the next batch
+        // unconditionally, so a blocked gate always opens again. Waiting
+        // here is safe
+        // because this thread is not a pool worker; the pool keeps chewing
+        // the dispatched batches while the sink catches up, and compute
+        // still overlaps the writes.
+        let mut handles = Vec::new();
+        let mut compute_err: Option<anyhow::Error> = None;
+        let mut batch_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for (batch_idx, batch) in dispatch_order.chunks(window_bins).enumerate() {
+            let batch_start = batch_idx * window_bins;
+            // Per-bin reservation estimate snapshot for this batch: the
+            // gate recomputes it every wait iteration, and the accepted
+            // iteration's value is reused verbatim by `charge_batch`
+            // below, so the batch's actual reserve equals exactly the
+            // `charged_after` the gate passed. Never read before the
+            // gate accepts: an `aborted` exit skips the charge entirely.
+            let mut per_bin_estimate = 0u64;
+            while !aborted.load(AtomicOrdering::Relaxed) {
+                // Bins beyond the written prefix once this batch is in
+                // flight. `written` cannot exceed the dispatched prefix
+                // (`batch_start`) because later batches have not spawned
+                // yet; `saturating_sub` only keeps the predicate total.
+                let inflight_after = (batch_start + batch.len())
+                    .saturating_sub(writer_progress.load(AtomicOrdering::Relaxed));
+                // Byte gate inputs, snapshotted together per iteration: the
+                // pre-dispatch charge and the charge this batch would add
+                // if every bin reserved the current per-bin estimate. The
+                // reservation is charged in `charge_batch` below with this
+                // exact snapshot (not a fresh re-read), so `charged_after`
+                // is exactly what `charged()` reads right after spawning
+                // this batch.
+                let charged_before = budget.charged();
+                per_bin_estimate = budget.per_bin_estimate();
+                let charged_after = charged_before + batch.len() as u64 * per_bin_estimate;
+                if cohort_batch_may_dispatch(
+                    inflight_after,
+                    charged_before,
+                    charged_after,
+                    max_inflight_bins,
+                    budget.max_bytes,
+                ) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            if aborted.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            let sender_pool = Arc::clone(&result_tx);
+            let batch_budget = Arc::clone(&budget_ref);
+            // Reserve at dispatch, not at send: the gate must count this
+            // batch from the moment its bins enter the pool, or the
+            // initial burst dispatches uncharged (the first A version's
+            // +8-9 GiB RSS burst on the 883-sample A/B: send-time billing
+            // cannot recall bins that already entered the pool). Each
+            // spawned bin captures the same estimate its reserve used, so
+            // `settle` removes exactly what `charge_batch` added.
+            let reserve_per_bin = batch_budget.charge_batch(batch.len(), per_bin_estimate);
+            handles.push(scope.spawn(move || -> Result<()> {
+                batch.par_iter().try_for_each(|&bin| {
+                    let result = run_and_render_cohort_bin(
+                        bin,
+                        circ_records,
+                        layout_ref,
+                        readers_ref,
+                        sample_count,
+                        sample_id,
+                        em_params_ref,
+                        em_pb_ref,
+                        renderer_ref,
+                        profile_cohort_em,
+                        locus_profile_secs,
+                        logger,
+                    );
+                    // Settle before the send: the dispatch-time reserve is
+                    // replaced by this bin's exact rendered bytes, so the
+                    // budget reflects text that may still park on a full
+                    // channel. A failed bin settles 0 because it carries no
+                    // rendered text (its reserve is still removed - the
+                    // phase aborts right after, so a temporarily
+                    // under-charged budget never gates a live run).
+                    let bytes = rendered_bin_bytes(&result);
+                    batch_budget.settle(reserve_per_bin, bytes);
+                    let sender = sender_pool
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    // A failed send means the writer already aborted (it
+                    // dropped `result_rx`); reporting it here stops this
+                    // batch instead of panicking or deadlocking on the
+                    // closed channel.
+                    sender
+                        .send((bin, bytes, result))
+                        .map_err(|_| anyhow!("cohort isoform writer stopped before bin {bin}"))
+                })
+            }));
+        }
+        // All batches are dispatched (or the writer aborted): wait for the
+        // spawned batches so every sender clone is released before the
+        // channel closes, then collect the first error or panic.
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if compute_err.is_none() {
+                        compute_err = Some(err);
+                    }
+                }
+                Err(payload) => {
+                    if batch_panic.is_none() {
+                        batch_panic = Some(payload);
+                    }
+                }
+            }
+        }
+        // Releasing the last sender closes the channel and lets the
+        // writer's recv loop exit.
+        drop(result_tx);
+        let compute_result = match batch_panic {
+            // A bin panic is a bug (run_cohort_bin reports its failures
+            // through `Result`); re-raise it after every batch has been
+            // joined so the scope can still wind the writer down.
+            Some(payload) => std::panic::resume_unwind(payload),
+            None => match compute_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            },
+        };
+        let write_result = match writer.join() {
+            Ok(result) => result,
+            // The writer has no panic path of its own; resume the payload
+            // so a panic there is not swallowed by the scope.
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (compute_result, write_result)
+    });
+    // Both sides are joined before the phase continues, so an error in
+    // either the quantification or the write surfaces exactly once and no
+    // borrowed rayon task outlives the phase state. A compute-side error
+    // can only be a failed send after the writer already aborted, so the
+    // writer's error (a bin failure or a sink I/O error, whichever came
+    // first in bin order) is the meaningful one and is reported first.
+    // The precedence is expressed with an explicit match because the
+    // natural one-liners invert it: `write_result.or(compute_result)`
+    // REPLACES a writer error with the compute result (an Ok(()) when no
+    // send ever raced the writer's abort, which silently turned failing
+    // bins - e.g. the bad-reference contract test - into a successful
+    // exit), while `compute_result.and(write_result)` would hide a real
+    // quantification failure behind the writer's `Ok(())`.
+    match (write_result, compute_result) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    }?;
     em_pb.set_style(
         ProgressStyle::default_bar()
             .template(
@@ -2714,171 +4236,52 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
             .progress_chars("#>-"),
     );
     em_pb.finish_with_message("Completed");
-    if std::env::var_os("CIRI_KEEP_SPILL").is_none() {
-        for spill_path in &spill_paths {
-            // Spill files are internal shard temporaries (AGENTS.md naming
-            // contract); drop them once the binned quantification succeeded.
-            let _ = std::fs::remove_file(spill_path);
-        }
-    }
-    // Slot-indexed assembly: every locus output lands on its cohort circ
-    // index, so bin execution order cannot affect the output order.
-    let mut locus_outputs: Vec<Option<CohortLocusOutput>> =
-        (0..cohort_circ_records.len()).map(|_| None).collect();
-    for outputs in bin_outputs {
-        for (circ_index, output) in outputs {
-            locus_outputs[circ_index] = Some(output);
-        }
-    }
-
-    let mut cohort_isoforms = Vec::new();
-    let mut usage_entries: Vec<CohortUsageEntry> = Vec::new();
-    let mut switch_calls: Vec<CohortSwitchCall> = Vec::new();
-    let mut em_quantified_loci = 0usize;
-    let mut em_multi_iso_loci = 0usize;
-    // Flatten in cohort circ order (rayon collect already preserved slot
-    // order); `None` slots reproduce the serial `continue` for loci whose
-    // kept candidate set was empty.
-    for output in locus_outputs.into_iter().flatten() {
-        let Some(usage_entry) = output.usage_entry else {
-            continue;
-        };
-        em_quantified_loci += 1;
-        if usage_entry.isoform_ids.len() > 1 {
-            em_multi_iso_loci += 1;
-        }
-        usage_entries.push(usage_entry);
-        if let Some(call) = output.switch_call {
-            switch_calls.push(call);
-        }
-        cohort_isoforms.extend(output.records);
-    }
-    cohort_log_info(
+    // Close spill readers before removing the temporary shard files.
+    drop(readers);
+    drop(spill_guard);
+    // Flushes and closes every staged writer and closes the usage CSR arrays
+    // before publishing any artifact to its final path.
+    let (counts, sink_staged) = sink.finish_staged()?;
+    logger.info(
         "EM quantification",
         &format!(
             "Quantified {} circRNA loci ({} multi-isoform)",
-            em_quantified_loci, em_multi_iso_loci
+            counts.quantified_loci, counts.multi_iso_loci
         ),
     );
-
-    // Same numeric-aware chromosome order as the single-sample path so
-    // single/cohort isoform files stay line-diffable. The records arrive in
-    // cohort circ order and the circ catalog is chromosome-sorted
-    // (cohort_circ_records_from_union), so this sort is a defensive no-op in
-    // practice: verify in one O(n) pass and only pay the full O(n log n)
-    // sort - whose comparator re-parses the chromosome key on every
-    // comparison - when the invariant actually breaks.
-    let records_sorted = cohort_isoforms.is_sorted_by(|a, b| {
-        // is_sorted_by takes a bool comparator: a pair is fine unless the
-        // left element sorts strictly after the right one.
-        cohort_chrom_sort_key(&a.chr)
-            .cmp(&cohort_chrom_sort_key(&b.chr))
-            .then_with(|| a.start.cmp(&b.start))
-            .then_with(|| a.end.cmp(&b.end))
-            .then_with(|| a.circ_id.cmp(&b.circ_id))
-            .then_with(|| a.isoform_rank.cmp(&b.isoform_rank))
-            .is_le()
-    });
-    if !records_sorted {
-        cohort_log_info(
-            "Isoform output",
-            "Sorting isoform records (chromosome-order invariant broken)...",
-        );
-        cohort_isoforms.sort_by(|a, b| {
-            cohort_chrom_sort_key(&a.chr)
-                .cmp(&cohort_chrom_sort_key(&b.chr))
-                .then_with(|| a.start.cmp(&b.start))
-                .then_with(|| a.end.cmp(&b.end))
-                .then_with(|| a.circ_id.cmp(&b.circ_id))
-                .then_with(|| a.isoform_rank.cmp(&b.isoform_rank))
-        });
-    }
-    // Locus-level Summary junction reads (user-facing `bsj_reads` on the
-    // circRNA summary row): summed across samples, distinct from the
-    // per-isoform EM expected reads stored on each record. One sequential
-    // scan per sample replaces the old per-locus x per-sample binary search
-    // (641M searches at 883 samples, the dominant silent-window cost right
-    // after EM quantification); cohort circ indices are dense by
-    // construction, so a flat vector carries the totals.
-    cohort_log_info("Isoform output", "Summarizing locus BSJ reads...");
-    let mut locus_bsj_totals = vec![0i64; cohort_circ_records.len()];
-    for sample in sample_assemblies.iter() {
-        for value in &sample.circ_values {
-            locus_bsj_totals[value.cohort_index as usize] += value.bsj_reads as i64;
-        }
-    }
-    let mut locus_bsj_reads: HashMap<String, i64> =
-        HashMap::with_capacity(cohort_circ_records.len());
-    for (circ, total) in cohort_circ_records.iter().zip(locus_bsj_totals.iter()) {
-        locus_bsj_reads.insert(circ.id.clone(), *total);
-    }
-    cohort_log_info("Isoform output", "Writing isoforms.gtf...");
-    write_major_isoform_gtf(
-        &format!("{}.isoforms.gtf", config.out_prefix),
-        &cohort_isoforms,
-        &locus_bsj_reads,
-        config.annotation,
-    )?;
-    cohort_log_info("Isoform output", "Writing bedpe...");
-    // BSJ-only review track: one BSJ anchor arc per locus (user request,
-    // 2026-11-24; narrowed to BSJ-only on 2026-11-29).
-    let bedpe_rows =
-        write_isoform_bedpe(&format!("{}.bedpe", config.out_prefix), &cohort_isoforms)?;
-    // Two-tier FASTA (user contract, 2026-11-24): isoforms.all.fa carries
-    // every EM-expressed candidate ungated (structure reference); the mature
-    // subset applies the maturity-ladder gate (tiers 1-4, 2026-11-27) on top
-    // of expression.
-    // Records are already filtered to expressed candidates, so
-    // mature = structural confidence AND expression.
-    cohort_log_info("Isoform output", "Writing isoforms.all.fa...");
-    let _all_summary = write_all_isoform_fasta(
-        &format!("{}.isoforms.all.fa", config.out_prefix),
-        &cohort_isoforms,
-        config.reference,
-    )?;
-    cohort_log_info("Isoform output", "Writing isoforms.mature.fa...");
-    let mature_summary = write_cohort_isoforms_mature_fa(
-        &format!("{}.isoforms.mature.fa", config.out_prefix),
-        &cohort_isoforms,
-        config.reference,
-    )?;
-    if config.zarr_output {
-        // Matrix store replaces bsj.tsv/ratio.tsv/usage.tsv (user decision,
-        // 2026-12-01). Written after phase 3 so the usage CSR, the locus
-        // bsj-read sums and the isoform records are all available; the
-        // switching report still stays a plain TSV (few rows, derived view).
-        write_cohort_matrix_zarr(
-            config.out_prefix,
-            &sample_ids,
+    // The zarr feature tables close the staged store after the matrices:
+    // `circRNA.tsv` needs the streamed per-locus `(isoform_count, level)`
+    // bookkeeping, while `isoforms.tsv` was streamed by the sink.
+    if let (Some(circ_table), Some(staged_dir)) =
+        (counts.circ_table.as_deref(), staged_zarr_dir.as_ref())
+    {
+        logger.info("Matrix output", "Writing circRNA locus table...");
+        write_cohort_circrna_table(
+            &staged_dir.temp_path().join("circRNA.tsv"),
             &cohort_circ_records,
-            &sample_assemblies,
-            &usage_entries,
-            &cohort_isoforms,
-            &locus_bsj_reads,
+            circ_table,
+            &locus_bsj_totals,
             config.annotation,
         )?;
-    } else {
-        cohort_log_info("Isoform output", "Writing isoforms.usage.tsv...");
-        write_cohort_usage_matrix(
-            &format!("{}.isoforms.usage.tsv", config.out_prefix),
-            &sample_ids,
-            &usage_entries,
-        )?;
     }
-    cohort_log_info("Isoform output", "Writing switching.tsv...");
-    write_cohort_switching_report(
-        &format!("{}.switching.tsv", config.out_prefix),
-        &sample_ids,
-        &usage_entries,
-        &switch_calls,
-    )?;
+    // Every output (matrices, streamed isoform files, and zarr store) is now
+    // flushed and closed; publish them together via atomic rename.
+    for staged in matrix_staged {
+        staged.commit()?;
+    }
+    for staged in sink_staged {
+        staged.commit()?;
+    }
+    if let Some(staged_dir) = staged_zarr_dir {
+        staged_dir.commit()?;
+    }
     Ok(CohortAssembleSummary {
         samples: sample_ids.len(),
-        circ_rnas: circ_infos.len(),
-        isoforms: cohort_isoforms.len(),
-        switching_circ_rnas: switch_calls.len(),
-        full_length_isoforms: mature_summary.isoforms,
-        bedpe_rows,
+        circ_rnas: n_circs,
+        isoforms: counts.isoforms,
+        switching_circ_rnas: counts.switching_circ_rnas,
+        full_length_isoforms: counts.full_length_isoforms,
+        bedpe_rows: counts.bedpe_rows,
     })
 }
 
@@ -2891,26 +4294,95 @@ pub fn run_ciri_assemble(config: CohortAssembleConfig<'_>) -> Result<CohortAssem
 /// to it (user fix, 2026-11-29). Read-level evidence no longer flows through
 /// this loader — batch 2 spills it per sample into evidence bins (see
 /// `spill_sample_cohort_evidence` / `run_cohort_bin`).
+///
+/// Both passes read per-sample `.out` files in parallel since 2026-12-16
+/// (docs/03 "phase 1 并行加载 + phase 2 证据按 key 路由"): the source-machine
+/// 5086-sample run showed the two passes spend ~318s wall on LeoFS read
+/// latency, which parallel reads hide. Output equivalence to the former
+/// serial loops:
+///
+/// - Pass A splits samples into order-preserving chunks of
+///   `(n_samples / (threads * 16)).clamp(1, 8)` (bounded so huge cohorts do
+///   not spawn per-sample tasks). Each chunk folds its samples serially into
+///   fresh local maps, so first-wins inside a chunk follows sample order.
+///   Chunks are executed in waves of `threads` tasks (peak residency stays
+///   global-union + one wave of local maps) and each wave is merged into the
+///   global maps in chunk order, waves in order — composing to exactly the
+///   serial "first sample wins per id, `or_insert` over fixed sample order"
+///   semantics. Read sums are integer additions, so their order is
+///   immaterial. `cohort_circ_records_from_union` then sorts by the total
+///   order `(chrom, start, end, strand, id)`, which is independent of
+///   HashMap iteration order.
+/// - Pass C maps samples with rayon's indexed `par_iter().map(...).collect()`,
+///   which preserves input order, and each per-sample value vec is sorted by
+///   `cohort_index` exactly as before.
+///
+/// Memory bounds are unchanged in shape: the union maps (pass A) and the
+/// columnar value maps (pass C) are still read in two separate `.out`
+/// passes so the O(samples x loci) value maps never co-reside with the
+/// read-level ingest data (2026-11-30 batch-1 memory work); the extra
+/// parallel residency is one wave of pass-A local maps plus pass-C transient
+/// value maps, both bounded by `threads x chunk x one sample's rows`.
 fn load_cohort_sample_values(
     samples: &[CohortSampleInput],
+    logger: &CohortLogger,
 ) -> Result<(Vec<MajorSampleAssembly>, Vec<CircRecord>)> {
     // Pass 1 (.out tables), in two .out reads so the O(samples x loci) value
     // maps never co-reside with the read-level ingest data (2026-11-30
-    // batch-1 memory work). Ingest is still serial today; the planned
-    // sample-parallel stage keeps these bars and only changes the work order
-    // behind them.
-    cohort_log_info("Loading samples", "Loading circRNA tables...");
+    // batch-1 memory work). Pass A is chunk-parallel with ordered wave
+    // merges and pass C is sample-parallel since 2026-12-16; both keep the
+    // serial first-wins / read-sum semantics (see the Rustdoc equivalence
+    // argument) and only reorder the work behind these bars.
+    logger.info("Loading samples", "Loading circRNA tables...");
     let out_pb = cohort_count_progress_bar(samples.len(), "samples", "");
     // Phase A: cohort union + per-id read sums. Nothing per-sample is
     // retained; first sample wins per circ id, exactly matching the old
     // HashMap `or_insert` order over fixed sample order.
+    let n_samples = samples.len();
+    let threads = rayon::current_num_threads().max(1);
+    // Chunk bound: with 28 threads and 5086 samples the chunk is 8, so a
+    // wave reads 224 `.out` files concurrently (enough to hide LeoFS
+    // latency) without one task per sample; small cohorts chunk to 1 so
+    // n=1 / regression fixtures stay single-task.
+    let chunk = (n_samples / (threads * 16)).clamp(1, 8);
+    let chunk_ranges: Vec<std::ops::Range<usize>> = (0..n_samples)
+        .step_by(chunk)
+        .map(|start| start..(start + chunk).min(n_samples))
+        .collect();
     let mut union_by_id: HashMap<String, CircRecord> = HashMap::new();
-    let mut union_read_counts: HashMap<String, f64> = HashMap::new();
-    for sample in samples {
-        out_pb.set_message(sample.sample_id.clone());
-        let out_path = format!("{}.out", sample.prefix);
-        accumulate_cohort_circ_union(&out_path, &mut union_by_id, &mut union_read_counts)?;
-        out_pb.inc(1);
+    let mut union_read_counts: HashMap<String, u64> = HashMap::new();
+    // Waves of `threads` chunks: each wave's locals are dropped before the
+    // next wave starts, so peak residency adds at most one wave of local
+    // maps to the global union (the serial bound) instead of all chunks.
+    for wave in chunk_ranges.chunks(threads) {
+        let wave_chunks: Vec<Result<(HashMap<String, CircRecord>, HashMap<String, u64>)>> = wave
+            .par_iter()
+            .map(|range| {
+                // Chunk-internal serial fold: `or_insert` over ascending
+                // sample order keeps first-wins inside the chunk.
+                let mut local_union: HashMap<String, CircRecord> = HashMap::new();
+                let mut local_counts: HashMap<String, u64> = HashMap::new();
+                for sample in &samples[range.clone()] {
+                    out_pb.set_message(sample.sample_id.clone());
+                    let out_path = format!("{}.out", sample.prefix);
+                    accumulate_cohort_circ_union(&out_path, &mut local_union, &mut local_counts)?;
+                    out_pb.inc(1);
+                }
+                Ok((local_union, local_counts))
+            })
+            .collect();
+        // Rayon's indexed collect returns results in chunk order, and waves
+        // are merged in wave order - composing to the serial global
+        // "or_insert over ascending sample order" for first-wins.
+        for chunk_result in wave_chunks {
+            let (local_union, local_counts) = chunk_result?;
+            for (id, circ) in local_union {
+                union_by_id.entry(id).or_insert(circ);
+            }
+            for (id, reads) in local_counts {
+                *union_read_counts.entry(id).or_default() += reads;
+            }
+        }
     }
     out_pb.set_style(
         ProgressStyle::default_bar()
@@ -2928,31 +4400,40 @@ fn load_cohort_sample_values(
     // Phase C: re-read each .out and emit the columnar per-sample values
     // keyed by cohort circ index. Each sample's transient value map is
     // dropped as soon as its columnar vec is built, so the resident cost per
-    // sample is one 20-byte entry per called locus.
-    cohort_log_info("Loading samples", "Indexing sample BSJ reads...");
+    // sample is one 24-byte entry per called locus.
+    logger.info("Loading samples", "Indexing sample BSJ reads...");
     let value_pb = cohort_count_progress_bar(samples.len(), "samples", "");
-    let mut sample_assemblies = Vec::with_capacity(samples.len());
-    for sample in samples {
-        value_pb.set_message(sample.sample_id.clone());
-        let out_path = format!("{}.out", sample.prefix);
-        let (_circ_records, values) = load_major_circ_sample_values(&out_path)?;
-        let mut circ_values: Vec<SampleCircValue> = values
-            .into_iter()
-            .map(|(id, value)| SampleCircValue {
-                cohort_index: (*circ_index_by_id
-                    .get(id.as_str())
-                    .unwrap_or_else(|| panic!("circ {} vanished between .out passes", id)))
-                    as u32,
-                bsj_reads: value.0,
-                junction_ratio: value.1,
+    // Sample-parallel phase C: rayon's indexed collect keeps the input
+    // order, so the resulting assembly order equals the serial loop. Each
+    // sample's transient value map lives only inside its task.
+    let sample_results: Vec<Result<MajorSampleAssembly>> = samples
+        .par_iter()
+        .map(|sample| {
+            value_pb.set_message(sample.sample_id.clone());
+            let out_path = format!("{}.out", sample.prefix);
+            let values = load_major_circ_sample_values(&out_path)?;
+            let mut circ_values: Vec<SampleCircValue> = values
+                .into_iter()
+                .map(|(id, value)| SampleCircValue {
+                    cohort_index: (*circ_index_by_id
+                        .get(id.as_str())
+                        .unwrap_or_else(|| panic!("circ {} vanished between .out passes", id)))
+                        as u32,
+                    bsj_reads: value.0,
+                    junction_ratio: value.1,
+                })
+                .collect();
+            circ_values.sort_by_key(|value| value.cohort_index);
+            value_pb.inc(1);
+            Ok(MajorSampleAssembly {
+                sample_id: sample.sample_id.clone(),
+                circ_values,
             })
-            .collect();
-        circ_values.sort_by_key(|value| value.cohort_index);
-        value_pb.inc(1);
-        sample_assemblies.push(MajorSampleAssembly {
-            sample_id: sample.sample_id.clone(),
-            circ_values,
-        });
+        })
+        .collect();
+    let mut sample_assemblies = Vec::with_capacity(samples.len());
+    for sample_result in sample_results {
+        sample_assemblies.push(sample_result?);
     }
     value_pb.set_style(
         ProgressStyle::default_bar()
@@ -2986,60 +4467,220 @@ fn segment_run_summary(records: &[SegmentRecord]) -> SegmentRunSummary {
 /// opt-in, has no effect on normal output, and is scoped to post-Summary
 /// sidecar reconstruction so CIRI3 parity logs remain stable by default.
 fn segments_profile_enabled() -> bool {
-    matches!(std::env::var("CIRI_PROFILE_SEGMENTS"), Ok(v) if !v.is_empty() && v != "0")
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::runtime::env_flag("CIRI_PROFILE_SEGMENTS"))
 }
 
-/// Emits one `timestamp [INFO] label : message` line for cohort assembly
-/// stages.
+/// Returns whether cohort evidence spill shards should be retained after the
+/// run (`CIRI_KEEP_SPILL`). Memoized once per process like all `CIRI_*` flags.
+fn keep_spill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::runtime::env_flag("CIRI_KEEP_SPILL"))
+}
+
+/// Returns whether per-bin cohort EM straggler timing logs are enabled
+/// (`CIRI_PROFILE_COHORT_EM`). Memoized once per process like all `CIRI_*` flags.
+fn profile_cohort_em_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::runtime::env_flag("CIRI_PROFILE_COHORT_EM"))
+}
+
+/// Whether the phase-3 batch dispatcher may spawn the next batch under the
+/// budget gate (see docs/03 "A 调度 gate 解耦落地").
 ///
-/// Same line protocol as `cli::ciri::log_info` so every entry point shares
-/// one user-facing log format. Lines mirror to stderr for the live terminal
-/// and to `<prefix>.log` when `cohort_log_file_init` has opened it (the
-/// first-class log file the single-sample pipeline already has), so long
-/// cohort runs leave a durable record without re-capturing terminal output.
-/// Progress bars stay stderr-only - the log file holds the clean INFO
-/// record only. File-mirror failures fail soft: losing the log file must
-/// not abort a multi-hour cohort run.
-static COHORT_LOG_FILE: OnceLock<Mutex<BufWriter<File>>> = OnceLock::new();
-
-/// Opens `<prefix>.log` for the current cohort run (2026-12-01, user
-/// request: re-capturing terminal output for long cohort runs is
-/// error-prone, so ciri-assemble now writes the same first-class log file
-/// the single-sample pipeline has). Truncated per run, matching the
-/// overwrite semantics of every other `<prefix>.*` output. Called by the
-/// CLI entry point before the first log line; file-mirror failures fail
-/// soft (stderr keeps flowing) because losing the log file must not abort
-/// a multi-hour cohort run.
-pub(crate) fn cohort_log_file_init(prefix: &str) -> Result<()> {
-    let writer = BufWriter::new(File::create(format!("{}.log", prefix))?);
-    let _ = COHORT_LOG_FILE.set(Mutex::new(writer));
-    Ok(())
+/// Two upper bounds must hold:
+///
+/// * *Bins* - dispatched but not yet written (inclusive bound,
+///   `<= max_inflight_bins`; the subtraction already removed the written
+///   prefix, so the bound is absolute rather than relative to the writer -
+///   that is what removed the straggler head-of-line blocking of the
+///   former writer-progress gate).
+/// * *Bytes* - charged rendered text (dispatched-unwritten bins: reserved
+///   estimates plus settled actuals, see [`CohortDispatchBudget`]) below
+///   `max_bytes`. The bound is checked as `charged_after < max_bytes`
+///   ("equals the bound refuses") so a batch that would exactly fill the
+///   budget waits for the writer to release text first, keeping at least
+///   one bin of observable headroom. The only exception is the progress
+///   guarantee: `charged_before == 0` means *no* dispatched-unwritten bin
+///   exists, i.e. the writer is idle waiting for the next bin. The batch
+///   must then be admitted even when its reservation would exceed the
+///   budget - refusing would deadlock (`charged` can only grow while the
+///   gate is closed, and the writer's only exit from `recv` is that
+///   batch's send), so `BYTES` values below one batch's reservation simply
+///   run one batch ahead instead of stalling. When the gate closes with
+///   `charged_before > 0`, the overrun above `max_bytes` is at most the
+///   sum of `(actual - estimate)` over the at-most-`threads` bins still
+///   computing.
+///
+/// Deliberately pure so the gate logic is unit-testable without a pool.
+fn cohort_batch_may_dispatch(
+    inflight_bins_after: usize,
+    charged_before: u64,
+    charged_after: u64,
+    max_bins: usize,
+    max_bytes: u64,
+) -> bool {
+    inflight_bins_after <= max_bins && (charged_before == 0 || charged_after < max_bytes)
 }
 
-pub(crate) fn cohort_log_info(label: &str, msg: &str) {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{} [INFO] {:<18}: {}", now, label, msg);
-    eprintln!("{}", line);
-    if let Some(writer) = COHORT_LOG_FILE.get() {
-        if let Ok(mut writer) = writer.lock() {
-            let _ = writeln!(writer, "{}", line);
-            let _ = writer.flush();
+/// Clamps the configured bin budget up to one dispatch batch
+/// (`window_bins`).
+///
+/// Batches are one bit-reversal block each, so a batch covers a contiguous
+/// bin range and the gate's `batch high edge - written prefix` subtraction
+/// is exact. A budget below one batch can never be honored by such a gate:
+/// even the first batch exceeds it, and shrinking the batches would break
+/// the block alignment (a sub-block batch's bin range is scattered over the
+/// whole block, so the writer could not advance past the block's missing
+/// bins until later batches of the same block dispatched - a guaranteed
+/// deadlock). Budgets below one window therefore degrade to one window in
+/// flight, which approximates the former windowed pipeline; the default
+/// budget (64 bins per thread) exists precisely to stay far above this
+/// floor. Pure function so the clamp is unit-testable without a pool.
+fn cohort_effective_reorder_bins(max_inflight_bins: usize, window_bins: usize) -> usize {
+    max_inflight_bins.max(window_bins)
+}
+
+/// Returns the phase-3 dispatch budget limits
+/// (`CIRI_COHORT_REORDER_BINS`, `CIRI_COHORT_REORDER_BYTES`), memoized
+/// once per process like all `CIRI_*` flags (the env vars are read exactly
+/// once; later calls replay the stored parse result, including the thread
+/// count captured on the first call - the rayon pool is fixed per process,
+/// so callers pass `rayon::current_num_threads()` and the memoized value
+/// stays consistent).
+///
+/// Defaults: 64 bins per pool thread and `32 MiB` of dispatched-unwritten
+/// rendered text per pool thread (512 MiB at `-t 16`, 896 MiB at
+/// `-t 28`). The byte budget now charges from dispatch (reserve at
+/// dispatch, settle at send, release after write, see
+/// [`CohortDispatchBudget`]), so it bounds the resident rendered text
+/// instead of only refusing later batches. The 883-sample A/B measured
+/// peak RSS at roughly `3 x` the byte budget (rendered-text `String`
+/// capacity plus allocator fragmentation); hosts with ample memory can
+/// raise the budget to `threads x 128 MiB` for ~4x more straggler
+/// tolerance. The bin bound stays the secondary hard cap on reorder-map
+/// entries / queued tasks and rarely binds once the byte budget is active.
+/// Both bounds gate batch dispatch absolutely instead of relative to
+/// the writer's written prefix, which is what removes the straggler
+/// head-of-line blocking of the former `2 * window_bins` gate (docs/03 "A
+/// 调度 gate 解耦落地"). Invalid values (parse failure or zero) are a hard
+/// error rather than a silent fallback: the env value is an explicit RSS
+/// contract, and silently clamping it would change that contract without
+/// telling the user.
+fn cohort_reorder_budget(threads: usize) -> Result<(usize, u64)> {
+    static BUDGET: OnceLock<Result<(usize, u64), String>> = OnceLock::new();
+    let parsed = BUDGET.get_or_init(|| {
+        let threads = threads.max(1);
+        let mut errors: Vec<String> = Vec::new();
+        let bins = match std::env::var("CIRI_COHORT_REORDER_BINS") {
+            Err(_) => Ok(64 * threads),
+            Ok(raw) => match raw.trim().parse::<usize>() {
+                Ok(value) if value > 0 => Ok(value),
+                Ok(_) => {
+                    errors.push(format!(
+                        "CIRI_COHORT_REORDER_BINS={raw} is invalid: expected a positive integer"
+                    ));
+                    Err(())
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "CIRI_COHORT_REORDER_BINS={raw} is invalid: expected a positive integer ({err})"
+                    ));
+                    Err(())
+                }
+            },
+        };
+        let bytes = match std::env::var("CIRI_COHORT_REORDER_BYTES") {
+            Err(_) => Ok(threads as u64 * (32 * 1024 * 1024)),
+            Ok(raw) => match raw.trim().parse::<u64>() {
+                Ok(value) if value > 0 => Ok(value),
+                Ok(_) => {
+                    errors.push(format!(
+                        "CIRI_COHORT_REORDER_BYTES={raw} is invalid: expected a positive integer"
+                    ));
+                    Err(())
+                }
+                Err(err) => {
+                    errors.push(format!(
+                        "CIRI_COHORT_REORDER_BYTES={raw} is invalid: expected a positive integer ({err})"
+                    ));
+                    Err(())
+                }
+            },
+        };
+        match (bins, bytes) {
+            (Ok(bins), Ok(bytes)) => Ok((bins, bytes)),
+            _ => Err(errors.join("; ")),
         }
-    }
+    });
+    parsed.clone().map_err(|message| anyhow!("{message}"))
 }
 
-/// Builds a counting progress bar shared by sample ingest, matrix writers and
-/// the per-BSJ EM loop.
+/// Parses the slow-locus threshold seconds (`CIRI_PROFILE_COHORT_LOCUS_SEC`).
+///
+/// `None` (env var unset) means the default 1.0s. An explicitly set value
+/// must be a finite non-negative number after trimming: parse failures,
+/// negatives and NaN are hard errors that embed the raw value (same
+/// fail-fast contract as the reorder-budget env vars - the threshold is an
+/// explicit log contract, and silently clamping it would change that
+/// contract without telling the user). Zero is legal and deliberately turns
+/// every locus into a logged one. Pure function so the parse stays
+/// unit-testable without a process env.
+fn parse_cohort_locus_profile_threshold(raw: Option<&str>) -> Result<f64, String> {
+    let Some(raw) = raw else {
+        return Ok(1.0);
+    };
+    let value = raw.trim().parse::<f64>().map_err(|err| {
+        format!("CIRI_PROFILE_COHORT_LOCUS_SEC={raw} is invalid: expected a non-negative number ({err})")
+    })?;
+    // `inf` also parses successfully, but no duration can ever reach it, so
+    // it would silently disable the log the same way NaN does.
+    if value.is_infinite() {
+        return Err(format!(
+            "CIRI_PROFILE_COHORT_LOCUS_SEC={raw} is invalid: expected a finite number"
+        ));
+    }
+    // NaN passes float parsing but would compare false against every
+    // duration, silently disabling the log; negatives are meaningless
+    // thresholds. Both are rejected like the reorder-budget values.
+    if value.is_nan() || value < 0.0 {
+        return Err(format!(
+            "CIRI_PROFILE_COHORT_LOCUS_SEC={raw} is invalid: expected a non-negative number"
+        ));
+    }
+    Ok(value)
+}
+
+/// Returns the memoized slow-locus threshold seconds for the phase-3
+/// profile logs (`CIRI_PROFILE_COHORT_LOCUS_SEC`, default 1.0).
+///
+/// Memoized once per process like all `CIRI_*` flags: the env var is read
+/// exactly once (first call wins) and later calls replay the stored parse
+/// result, including its error, so an invalid value surfaces consistently
+/// at every call site. `run_ciri_assemble` invokes this unconditionally at
+/// entry (fail-fast before any heavy work), so callers later in phase 3 can
+/// rely on a valid threshold even when the profiling switch is off.
+fn cohort_locus_profile_secs() -> Result<f64> {
+    static THRESHOLD: OnceLock<Result<f64, String>> = OnceLock::new();
+    let parsed = THRESHOLD.get_or_init(|| {
+        parse_cohort_locus_profile_threshold(
+            std::env::var("CIRI_PROFILE_COHORT_LOCUS_SEC")
+                .ok()
+                .as_deref(),
+        )
+    });
+    parsed.clone().map_err(|message| anyhow!("{message}"))
+}
+
+/// Builds the standard counting progress bar shared by cohort ingest, matrix
+/// writers, and the per-BSJ EM loop (see `docs/03` progress bar spec).
 ///
 /// Counting units (samples / rows / loci) instead of bytes because these
-/// stages are item-driven with highly variable per-item cost; the message
-/// carries the current item label so users can see where time goes. Bars are
-/// `finish_and_clear`ed and the stage INFO line printed afterwards records the
-/// elapsed time, so no work hides behind a bar (AGENTS long-run visibility
-/// rule: progress must not end with a silent finalize phase).
-/// Builds the ciri-standard count bar (docs/03 进度条与日志格式规范): unit
-/// word sits right after {pos}/{len}, `#>-` chars, {msg} carries a run-time
-/// hint and is replaced by "Completed" via finish_with_message.
+/// stages are item-driven with highly variable per-item cost. The unit word
+/// sits right after `{pos}/{len}` with `#>-` bar chars; callers switch the
+/// completed template to `{msg}` and call `finish_with_message("Completed")`
+/// before printing the stage INFO line so no silent finalize work hides behind
+/// a finished bar.
 fn cohort_count_progress_bar(
     total: usize,
     unit: &'static str,
@@ -3117,11 +4758,13 @@ fn retained_segment_shard_bytes(
         })
 }
 
-/// Mutable state accumulated while scanning the original alignment file.
+/// CircRNA indexes and runtime parameters shared by the segments stages.
 ///
-/// Perl stores these as package globals. Rust keeps them in one struct so later
-/// BAM parallelization can shard the scan and merge candidate/state fragments
-/// without changing the CIRI-AS decision routines themselves.
+/// This is a read-only view over the Summary `.out` catalog plus the BSJ
+/// sidecar evidence. The legacy CIRI-AS in-memory candidate accumulation was
+/// removed on 2026-12-14; segments now stream read groups from sidecars and
+/// shards, so the state only carries what every stage needs to resolve a read
+/// group against confirmed circRNA loci.
 struct ScanState<'a> {
     circ_by_id: HashMap<String, CircRecord>,
     junction_read_to_circ: HashMap<String, String>,
@@ -3132,10 +4775,6 @@ struct ScanState<'a> {
     clusters_by_chr: HashMap<String, Vec<CircCluster>>,
     read_len: i32,
     min_mapq: i32,
-    candidates: Vec<PositiveCandidate>,
-    outward_read_ids: HashSet<String>,
-    prebuilt_segment_records: Vec<SegmentRecord>,
-    segment_groups: HashMap<String, Vec<AsAlignment>>,
 }
 
 /// Read-only inputs shared by parallel segments BAM shards.
@@ -3154,20 +4793,7 @@ struct SegmentScanContext<'a> {
     min_mapq: i32,
 }
 
-/// Shard-local mutable output from the segments BAM rescan.
-///
-/// Keeping this separate from `ScanState` makes BGZF sharding deterministic:
-/// every read group is owned by exactly one shard, and the main thread performs
-/// the only merge into the final state.
-#[derive(Default)]
-struct SegmentScanAccum {
-    candidates: Vec<PositiveCandidate>,
-    segment_groups: HashMap<String, Vec<AsAlignment>>,
-    outward_read_ids: HashSet<String>,
-    prebuilt_segment_records: Vec<SegmentRecord>,
-}
-
-/// Path for one shard-local segments rescan spill.
+/// Path for one shard-local segments evidence spill.
 struct SegmentScanShardPaths {
     path: String,
 }
@@ -3196,7 +4822,7 @@ struct SegmentEvidenceRow {
     read_len: i32,
 }
 
-/// Streaming writer for one segments rescan shard.
+/// Streaming writer for one shard-local segments evidence spill.
 ///
 /// Shards can discover many non-BSJ groups on large BAMs. Writing those groups
 /// immediately follows the Scan1/Scan2 pattern and prevents parallel workers
@@ -3221,11 +4847,37 @@ type JunctionSupportKey = (i32, i32, char);
 type JunctionSupportMap = HashMap<String, HashMap<JunctionSupportKey, usize>>;
 type JunctionSupportIndex = HashMap<String, HashMap<char, HashMap<i32, Vec<i32>>>>;
 
+/// Wraps one `.out` cell parse error with the file and the offending row.
+///
+/// Both `.out` parsers (the segments-sidecar loader and the cohort matrix
+/// loader) share this so a malformed coordinate is reported with the same
+/// located context everywhere instead of a bare `invalid digit found`.
+fn circ_row_error(error: impl std::fmt::Display, path: &str, line: &str) -> anyhow::Error {
+    anyhow!("malformed circ row in {}: {} ({})", path, line, error)
+}
+
+/// Parses the `#junction_reads` cell of a Summary `.out` row.
+///
+/// Summary always writes an integer count, and every downstream consumer
+/// (cohort union sums, matrix cells, CSR values, the switching gate) treats
+/// it as one. A non-integer cell is therefore a corrupt input, not a value to
+/// coerce: the error names the file and the row so a truncated or hand-edited
+/// `.out` can be located, instead of the cell silently becoming 0 and dropping
+/// the locus from every read-count-based decision.
+fn parse_junction_read_count(value: &str, path: &str, line: &str) -> Result<u64> {
+    value.parse::<u64>().with_context(|| {
+        format!(
+            "invalid `#junction_reads` value `{}` in {}: {}",
+            value, path, line
+        )
+    })
+}
+
 /// Loads the CIRI3 Summary table and maps junction reads back to circRNAs.
 ///
-/// CIRI-AS v1.2 used positional columns. This parser is stricter and safer by
-/// using header names, while preserving the Perl overwrite behavior if one read
-/// ID appears under more than one circRNA: the later row wins.
+/// Columns are resolved by header name. If one read ID appears under more
+/// than one circRNA, the later row wins (the overwrite behavior the
+/// read-to-circ map has always had).
 fn load_circ_records(path: &str) -> Result<(Vec<CircRecord>, HashMap<String, String>)> {
     let file = File::open(path).with_context(|| format!("open circ table {}", path))?;
     let mut lines = BufReader::new(file).lines();
@@ -3264,8 +4916,10 @@ fn load_circ_records(path: &str) -> Result<(Vec<CircRecord>, HashMap<String, Str
         };
         let id = get(id_idx)?.to_string();
         let chr = get(chr_idx)?.to_string();
-        let start = get(start_idx)?.parse::<i32>()?;
-        let end = get(end_idx)?.parse::<i32>()?;
+        let row_err = |error: std::num::ParseIntError| circ_row_error(error, path, &line);
+        let start = get(start_idx)?.parse::<i32>().map_err(row_err)?;
+        let end = get(end_idx)?.parse::<i32>().map_err(row_err)?;
+        let junction_read_count = parse_junction_read_count(get(junc_count_idx)?, path, &line)?;
         let junction_reads: Vec<String> = get(read_ids_idx)?
             .split(',')
             .filter(|s| !s.is_empty())
@@ -3279,8 +4933,9 @@ fn load_circ_records(path: &str) -> Result<(Vec<CircRecord>, HashMap<String, Str
             chr,
             start,
             end,
-            junction_read_count: get(junc_count_idx)?.to_string(),
+            junction_read_count,
             gene_id: get(gene_idx)?.to_string(),
+
             strand: get(strand_idx)?.to_string(),
         });
     }
@@ -3598,23 +5253,38 @@ fn aggregate_segment_evidence_partition(
 ///
 /// These rows are deliberately re-evaluated after Summary instead of trusted as
 /// final calls. Scan2 only knows read-level topology; this loader skips final
-/// BSJ reads and then runs the same backward/outward materializer used by the
-/// legacy third BAM scan. The sequence column is the compact `L:/R:` soft-clip
-/// payload, matching the BSJ sidecar strategy to keep I/O bounded.
+/// BSJ reads and then runs the shared backward/outward materializer. The
+/// sequence column is the compact `L:/R:` soft-clip payload, matching the BSJ
+/// sidecar strategy to keep I/O bounded.
+///
+/// Only the read-group line protocol written by the current `ciri` Scan2 is
+/// accepted. The pre-2026-12 one-alignment-per-line loader was removed together
+/// with the CIRI-AS second sweep: a stale sidecar from an interrupted older run
+/// must fail loudly here instead of silently dropping backward evidence.
 fn load_non_bsj_segment_evidence(
     paths: &[&str],
     out_prefix: &str,
     state: &mut ScanState,
     mut on_spill_done: impl FnMut() -> Result<()>,
 ) -> Result<Vec<SegmentScanShardPaths>> {
+    // The single-path branch indexes `paths[0]`; `run_ciri_as` already
+    // rejects an empty sidecar list, so an empty slice here is a caller
+    // contract violation and must fail loudly rather than panic.
+    if paths.is_empty() {
+        bail!("non-BSJ segment evidence requires at least one sidecar path");
+    }
     let profile = segments_profile_enabled().then(NonBsjSidecarProfile::default);
     let shard_paths = {
         let ctx = SegmentScanContext::from_state(state);
-        let grouped_inputs = paths
-            .iter()
-            .map(|path| non_bsj_sidecar_is_grouped(path))
-            .collect::<Result<Vec<_>>>()?;
-        if paths.len() > 1 && grouped_inputs.iter().all(|is_grouped| *is_grouped) {
+        for path in paths {
+            if !non_bsj_sidecar_is_grouped(path)? {
+                bail!(
+                    "non-BSJ segment evidence {path} is not in the read-group line protocol; \
+                     rerun the two-pass `ciri` workflow to refresh this sidecar"
+                );
+            }
+        }
+        if paths.len() > 1 {
             spill_grouped_non_bsj_segment_evidence_shards(
                 paths,
                 out_prefix,
@@ -3623,28 +5293,13 @@ fn load_non_bsj_segment_evidence(
                 profile.as_ref(),
             )?
         } else {
-            let mut shard_paths = Vec::new();
-            for (path, is_grouped) in paths.iter().zip(grouped_inputs) {
-                if is_grouped {
-                    let mut paths = spill_grouped_non_bsj_segment_evidence_mmap(
-                        path,
-                        out_prefix,
-                        shard_paths.len(),
-                        &ctx,
-                        profile.as_ref(),
-                    )?;
-                    shard_paths.append(&mut paths);
-                } else {
-                    let mut paths = spill_legacy_non_bsj_segment_evidence(
-                        path,
-                        out_prefix,
-                        shard_paths.len(),
-                        &ctx,
-                    )?;
-                    shard_paths.append(&mut paths);
-                }
-            }
-            shard_paths
+            spill_grouped_non_bsj_segment_evidence_mmap(
+                paths[0],
+                out_prefix,
+                0,
+                &ctx,
+                profile.as_ref(),
+            )?
         }
     };
     if let Some(profile) = &profile {
@@ -4243,9 +5898,9 @@ struct BorrowedParsedAlignment<'a> {
 ///
 /// This mirrors the inexpensive parts of `build_pair_chains` before allocating
 /// owned `AsAlignment` records. Non-outward groups that fail this route check
-/// cannot produce a backward `SegmentRecord`, while outward groups remain on
-/// the legacy backward-candidate path to preserve backward-over-outward
-/// priority when both interpretations are possible.
+/// cannot produce a backward `SegmentRecord` and are dropped here; outward
+/// groups bypass it so a group that is both outward and backward still reaches
+/// the materializer, where the backward-over-outward priority is decided.
 fn borrowed_group_has_backward_chain_topology(
     records: &[NonBsjAlignmentView<'_>],
     read_len: i32,
@@ -4925,214 +6580,6 @@ fn terminal_query_clips_cigar(cigar: &str) -> Option<(i32, i32)> {
     Some((five_prime, three_prime))
 }
 
-/// Loads legacy one-alignment-per-line non-BSJ sidecars with visible progress.
-fn spill_legacy_non_bsj_segment_evidence(
-    path: &str,
-    out_prefix: &str,
-    shard_idx: usize,
-    ctx: &SegmentScanContext<'_>,
-) -> Result<Vec<SegmentScanShardPaths>> {
-    let file =
-        File::open(path).with_context(|| format!("open non-BSJ segment evidence {}", path))?;
-    let mut reader = BufReader::new(file);
-    let pb = segment_scan_progress_bar(path)?;
-    pb.set_message("");
-    let paths = SegmentScanShardPaths::new(out_prefix, shard_idx);
-    let mut writer = SegmentScanShardWriter::new(&paths)?;
-    let mut last_progress_pos = 0_u64;
-    let mut line = String::new();
-    let mut bytes_since_progress = 0_u64;
-    {
-        let mut current_read_id = String::new();
-        let mut current_records = Vec::with_capacity(8);
-        let mut seen_in_group = HashSet::new();
-        loop {
-            line.clear();
-            let bytes = reader.read_line(&mut line)?;
-            if bytes == 0 {
-                break;
-            }
-            bytes_since_progress += bytes as u64;
-            if bytes_since_progress >= 4 * 1024 * 1024 {
-                last_progress_pos += bytes_since_progress;
-                pb.inc(bytes_since_progress);
-                bytes_since_progress = 0;
-            }
-            let line = line.trim_end_matches(['\n', '\r']);
-            if line.is_empty() {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 3 && is_non_bsj_group_stage(parts[1]) {
-                if !current_read_id.is_empty() {
-                    process_backward_group_to_writer(
-                        &current_read_id,
-                        &current_records,
-                        ctx,
-                        &mut writer,
-                    )?;
-                    current_read_id.clear();
-                    current_records.clear();
-                    seen_in_group.clear();
-                }
-                let read_id = parts[0];
-                if ctx.junction_read_to_circ.contains_key(read_id) {
-                    continue;
-                }
-                let records = parse_non_bsj_group_records(parts[2], line)?;
-                process_backward_group_to_writer(read_id, &records, ctx, &mut writer)?;
-                continue;
-            }
-            if parts.len() < 10 {
-                continue;
-            }
-            let read_id = parts[0];
-            if ctx.junction_read_to_circ.contains_key(read_id) {
-                continue;
-            }
-            if !current_read_id.is_empty() && read_id != current_read_id {
-                process_backward_group_to_writer(
-                    &current_read_id,
-                    &current_records,
-                    ctx,
-                    &mut writer,
-                )?;
-                current_records.clear();
-                seen_in_group.clear();
-            }
-            if current_read_id != read_id {
-                current_read_id.clear();
-                current_read_id.push_str(read_id);
-            }
-
-            let flag = parts[3]
-                .parse::<i32>()
-                .with_context(|| format!("parse non-BSJ segment flag from {}", line))?;
-            let chrom = parts[4];
-            let pos = parts[5]
-                .parse::<i32>()
-                .with_context(|| format!("parse non-BSJ segment position from {}", line))?;
-            let mapq = parts[6]
-                .parse::<i32>()
-                .with_context(|| format!("parse non-BSJ segment MAPQ from {}", line))?;
-            let cigar = parts[7];
-            let seq = parts[9];
-            let key = format!("{flag}\t{chrom}\t{pos}\t{mapq}\t{cigar}\t{seq}");
-            if !seen_in_group.insert(key) {
-                continue;
-            }
-            current_records.push(AsAlignment {
-                flag,
-                chr: chrom.to_string(),
-                pos,
-                mapq,
-                cigar: cigar.to_string(),
-                seq: if seq == "*" {
-                    String::new()
-                } else {
-                    seq.to_string()
-                },
-                cs: "*".to_string(),
-                from_local_clip: parts[1].contains("_local"),
-                xa_alternatives: Vec::new(),
-            });
-        }
-        if !current_read_id.is_empty() {
-            process_backward_group_to_writer(&current_read_id, &current_records, ctx, &mut writer)?;
-        }
-    }
-    writer.flush()?;
-    if bytes_since_progress > 0 {
-        last_progress_pos += bytes_since_progress;
-        pb.inc(bytes_since_progress);
-    }
-    let total = std::fs::metadata(path)?.len();
-    if total > last_progress_pos {
-        pb.inc(total - last_progress_pos);
-    }
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {msg}")?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-    Ok(vec![paths])
-}
-
-/// Parses the compact one-line Scan2 non-BSJ read-group sidecar encoding.
-fn parse_non_bsj_group_records(payload: &str, line: &str) -> Result<Vec<AsAlignment>> {
-    let mut records = Vec::new();
-    let mut seen = HashSet::new();
-    for encoded in payload.split(';') {
-        if encoded.is_empty() {
-            continue;
-        }
-        // This parser is on the 10+ GiB non-BSJ sidecar path. The current
-        // compact protocol has seven fields, while older compact sidecars have
-        // six and the older verbose protocol has eight. Keeping the first nine
-        // slots on the stack avoids one short Vec allocation for every
-        // alignment payload while leaving room for the optional cs field.
-        let mut fields = [None; 9];
-        let mut field_count = 0usize;
-        for field in encoded.split('|') {
-            if field_count < fields.len() {
-                fields[field_count] = Some(field);
-            }
-            field_count += 1;
-            if field_count >= fields.len() {
-                break;
-            }
-        }
-        let (flag_idx, chrom_idx, pos_idx, mapq_idx, cigar_idx, seq_idx, cs_idx) = match field_count
-        {
-            0..=5 => continue,
-            6 => (0, 1, 2, 3, 4, 5, None),
-            7 => (0, 1, 2, 3, 4, 5, Some(6)),
-            _ => (1, 2, 3, 4, 5, 7, None),
-        };
-        let field = |idx: usize| fields[idx].expect("validated non-BSJ sidecar field");
-        let flag_text = field(flag_idx);
-        let chrom = field(chrom_idx);
-        let pos_text = field(pos_idx);
-        let mapq_text = field(mapq_idx);
-        let cigar = field(cigar_idx);
-        let seq = field(seq_idx);
-        let cs = cs_idx
-            .and_then(|idx| fields[idx])
-            .filter(|value| !value.is_empty())
-            .unwrap_or("*");
-        let flag = flag_text
-            .parse::<i32>()
-            .with_context(|| format!("parse non-BSJ grouped flag from {}", line))?;
-        let pos = pos_text
-            .parse::<i32>()
-            .with_context(|| format!("parse non-BSJ grouped position from {}", line))?;
-        let mapq = mapq_text
-            .parse::<i32>()
-            .with_context(|| format!("parse non-BSJ grouped MAPQ from {}", line))?;
-        let key = (flag, chrom, pos, mapq, cigar, seq, cs);
-        if !seen.insert(key) {
-            continue;
-        }
-        records.push(AsAlignment {
-            flag,
-            chr: chrom.to_string(),
-            pos,
-            mapq,
-            cigar: cigar.to_string(),
-            seq: if seq == "*" {
-                String::new()
-            } else {
-                seq.to_string()
-            },
-            cs: cs.to_string(),
-            from_local_clip: false,
-            xa_alternatives: Vec::new(),
-        });
-    }
-    Ok(records)
-}
-
 /// Returns recoverable soft-clip payload for one segments alignment.
 fn segment_clip_payload(record: &AsAlignment) -> String {
     if record.seq == "*" || record.seq.starts_with("L:") || record.seq.starts_with("R:") {
@@ -5216,123 +6663,6 @@ fn clusters_by_chr(clusters: Vec<CircCluster>) -> HashMap<String, Vec<CircCluste
     map
 }
 
-/// Infers the global read length using the CIRI-AS sampling rule.
-///
-/// Perl samples the first 100 unique read IDs for each mate flag and requires
-/// both mate categories to agree on one length. Counting unique IDs is important:
-/// supplementary hard-clipped alignments can have short SEQ fields and must not
-/// bias the global `read_length` used by `MSID`.
-fn infer_read_length(path: &str) -> Result<i32> {
-    let mut seen: [HashSet<String>; 2] = [HashSet::new(), HashSet::new()];
-    let mut length_types: [HashMap<usize, usize>; 2] = [HashMap::new(), HashMap::new()];
-    let mut fallback = None;
-    for_group_records(path, false, |read_id, records| {
-        for record in records {
-            if record.seq.is_empty() || record.seq == "*" {
-                continue;
-            }
-            fallback.get_or_insert(record.seq.len() as i32);
-            let idx = if record.flag & 0x40 != 0 { 1 } else { 0 };
-            if seen[idx].insert(read_id.to_string()) {
-                if seen[idx].len() > 100 {
-                    seen[idx].remove(read_id);
-                    return Ok(true);
-                }
-                *length_types[idx].entry(record.seq.len()).or_insert(0) += 1;
-            }
-        }
-        Ok(false)
-    })?;
-    if seen[0].len() >= 100
-        && seen[1].len() >= 100
-        && length_types[0].len() == 1
-        && length_types[1].len() == 1
-    {
-        let len0 = *length_types[0].keys().next().unwrap();
-        let len1 = *length_types[1].keys().next().unwrap();
-        if len0 == len1 {
-            return Ok(len0 as i32);
-        }
-    }
-    fallback.ok_or_else(|| anyhow!("could not infer read length from {}", path))
-}
-
-/// Scans queryname-sorted SAM/BAM groups and records CIRI-AS splice candidates.
-fn scan_alignment_groups(path: &str, state: &mut ScanState) -> Result<()> {
-    for_group_records(path, true, |read_id, records| {
-        process_group(read_id, records, state)?;
-        Ok(false)
-    })
-}
-
-/// Scans only non-BSJ read groups for backward/circular candidates.
-///
-/// The default segments path already receives Summary-confirmed BSJ mapper
-/// blocks from Scan1/Scan2 sidecars. This pass deliberately skips those read IDs
-/// so it can supplement `<prefix>.segments` with `type=backward` rows without
-/// overwriting the richer BSJ sidecar evidence or changing Summary parity. BAM
-/// shards are returned before candidate merging so the CLI can report the
-/// post-progress finalize phase immediately after the scan progress bar ends.
-fn scan_backward_alignment_groups(
-    path: &str,
-    out_prefix: &str,
-    state: &mut ScanState,
-) -> Result<Option<Vec<SegmentScanShardPaths>>> {
-    let ctx = SegmentScanContext::from_state(state);
-    match detect_format(path)? {
-        InputFormat::Sam => {
-            let mut accum = SegmentScanAccum::default();
-            for_group_records(path, true, |read_id, records| {
-                process_backward_group(read_id, records, &ctx, &mut accum)?;
-                Ok(false)
-            })?;
-            merge_segment_scan_accum(state, accum);
-            Ok(None)
-        }
-        InputFormat::Bam => {
-            let shard_paths = scan_backward_bam_groups_parallel(path, out_prefix, &ctx)?;
-            Ok(Some(shard_paths))
-        }
-    }
-}
-
-/// Iterates queryname-sorted alignment groups from either SAM or BAM.
-///
-/// Both formats feed the same lightweight `AsAlignment` records so the CIRI-AS
-/// decision code remains format-agnostic. BAM support is sequential in this first
-/// parity stage; the state boundary above is deliberately ready for sharded
-/// merging once splice output is aligned to the Perl reference.
-fn for_group_records<F>(path: &str, show_progress: bool, mut on_group: F) -> Result<()>
-where
-    F: FnMut(&str, &[AsAlignment]) -> Result<bool>,
-{
-    let pb = if show_progress {
-        Some(segment_scan_progress_bar(path)?)
-    } else {
-        None
-    };
-    let result = match detect_format(path)? {
-        InputFormat::Sam => scan_sam_groups(path, &mut on_group, pb.as_ref()),
-        InputFormat::Bam => scan_bam_groups(path, &mut on_group, pb.as_ref()),
-    };
-    if let Some(pb) = pb {
-        if result.is_ok() {
-            if let Some(len) = pb.length() {
-                pb.set_position(len);
-            }
-            pb.set_style(
-                ProgressStyle::default_bar()
-                    .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {msg}")?
-                    .progress_chars("#>-"),
-            );
-            pb.finish_with_message("Completed");
-        } else {
-            pb.abandon();
-        }
-    }
-    result
-}
-
 /// Creates the byte-progress display used by the segments BAM/SAM sweep.
 ///
 /// This sweep can dominate whole-genome runtime because it re-reads the original
@@ -5353,198 +6683,8 @@ fn segment_scan_progress_bar(path: &str) -> Result<ProgressBar> {
     Ok(pb)
 }
 
-/// Updates an optional byte-progress bar from the reader position.
-fn update_segment_progress<R: Seek>(
-    reader: &mut R,
-    pb: Option<&ProgressBar>,
-    last_progress_pos: &mut u64,
-) -> Result<()> {
-    let pos = reader.stream_position()?;
-    update_segment_progress_position(pos, pb, last_progress_pos);
-    Ok(())
-}
-
-/// Applies a monotonic byte-position update to an optional progress bar.
-fn update_segment_progress_position(
-    pos: u64,
-    pb: Option<&ProgressBar>,
-    last_progress_pos: &mut u64,
-) {
-    if let Some(pb) = pb {
-        if pos > *last_progress_pos {
-            pb.inc(pos - *last_progress_pos);
-            *last_progress_pos = pos;
-        }
-    }
-}
-
-/// Finishes any remaining byte-progress after the stream reaches EOF.
-fn finish_segment_progress<R: Seek>(
-    reader: &mut R,
-    pb: Option<&ProgressBar>,
-    last_progress_pos: &mut u64,
-) -> Result<()> {
-    update_segment_progress(reader, pb, last_progress_pos)
-}
-
-/// Iterates queryname-sorted SAM groups.
-fn scan_sam_groups<F>(path: &str, on_group: &mut F, pb: Option<&ProgressBar>) -> Result<()>
-where
-    F: FnMut(&str, &[AsAlignment]) -> Result<bool>,
-{
-    let file = File::open(path).with_context(|| format!("open SAM {}", path))?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let mut current_id = String::new();
-    let mut group = Vec::with_capacity(8);
-    let mut records_since_progress = 0usize;
-    let mut last_progress_pos = reader.stream_position()?;
-    while reader.read_line(&mut line)? != 0 {
-        if line.is_empty() || line.starts_with('@') {
-            line.clear();
-            continue;
-        }
-        let record_line = line.trim_end_matches(&['\r', '\n'][..]);
-        let mut cols = record_line.split('\t');
-        let read_id = cols.next().unwrap_or_default();
-        if !current_id.is_empty() && read_id != current_id {
-            if on_group(&current_id, &group)? {
-                return Ok(());
-            }
-            group.clear();
-        }
-        records_since_progress += 1;
-        if records_since_progress >= 4096 {
-            update_segment_progress(&mut reader, pb, &mut last_progress_pos)?;
-            records_since_progress = 0;
-        }
-        current_id.clear();
-        current_id.push_str(read_id);
-        let flag = cols.next().unwrap_or("0").parse::<i32>().unwrap_or(0);
-        let chr = cols.next().unwrap_or("*").to_string();
-        let pos = cols.next().unwrap_or("0").parse::<i32>().unwrap_or(0);
-        let mapq = cols.next().unwrap_or("0").parse::<i32>().unwrap_or(0);
-        let cigar = cols.next().unwrap_or("*").to_string();
-        cols.next();
-        cols.next();
-        cols.next();
-        let seq = cols.next().unwrap_or("*").to_string();
-        cols.next();
-        let xa_alternatives = parse_xa_from_sam_fields(cols);
-        group.push(AsAlignment {
-            flag,
-            chr,
-            pos,
-            mapq,
-            cigar,
-            seq,
-            cs: "*".to_string(),
-            from_local_clip: false,
-            xa_alternatives,
-        });
-        line.clear();
-    }
-    if !group.is_empty() {
-        on_group(&current_id, &group)?;
-    }
-    finish_segment_progress(&mut reader, pb, &mut last_progress_pos)?;
-    Ok(())
-}
-
-/// Iterates queryname-sorted BAM groups through noodles.
-fn scan_bam_groups<F>(path: &str, on_group: &mut F, pb: Option<&ProgressBar>) -> Result<()>
-where
-    F: FnMut(&str, &[AsAlignment]) -> Result<bool>,
-{
-    use noodles::sam::alignment::Record as _;
-
-    let file = File::open(path).with_context(|| format!("open BAM {}", path))?;
-    let mut reader = bam::io::Reader::new(file);
-    let header = reader.read_header()?;
-    let mut record = bam::Record::default();
-    let mut current_id: Vec<u8> = Vec::new();
-    let mut group = Vec::with_capacity(8);
-    let mut cigar_buf = String::with_capacity(64);
-    let mut seq_buf = String::with_capacity(256);
-    let mut records_since_progress = 0usize;
-    let mut last_progress_pos = reader.get_mut().position();
-    while reader.read_record(&mut record)? != 0 {
-        let read_id = record
-            .name()
-            .ok_or_else(|| anyhow!("Missing read name in {}", path))?;
-        if !current_id.is_empty() && read_id != current_id.as_slice() {
-            let id = String::from_utf8_lossy(&current_id);
-            if on_group(&id, &group)? {
-                return Ok(());
-            }
-            group.clear();
-        }
-        records_since_progress += 1;
-        if records_since_progress >= 4096 {
-            update_segment_progress_position(
-                reader.get_mut().position(),
-                pb,
-                &mut last_progress_pos,
-            );
-            records_since_progress = 0;
-        }
-        current_id.clear();
-        current_id.extend_from_slice(read_id);
-        let chr = match record.reference_sequence(&header) {
-            Some(Ok((name, _))) => String::from_utf8_lossy(name).to_string(),
-            _ => "*".to_string(),
-        };
-        let flag = i32::from(u16::from(record.flags()));
-        let pos = record
-            .alignment_start()
-            .transpose()?
-            .map(|p| p.get() as i32)
-            .unwrap_or(0);
-        let mapq = record.mapping_quality().map(u8::from).unwrap_or(0) as i32;
-        cigar_buf.clear();
-        for result in record.cigar().iter() {
-            let op = result?;
-            use noodles::sam::alignment::record::cigar::op::Kind;
-            let op_char = match op.kind() {
-                Kind::Match => 'M',
-                Kind::Insertion => 'I',
-                Kind::Deletion => 'D',
-                Kind::Skip => 'N',
-                Kind::SoftClip => 'S',
-                Kind::HardClip => 'H',
-                Kind::Pad => 'P',
-                Kind::SequenceMatch => '=',
-                Kind::SequenceMismatch => 'X',
-            };
-            let _ = write!(&mut cigar_buf, "{}{}", op.len(), op_char);
-        }
-        seq_buf.clear();
-        for b in record.sequence().iter() {
-            seq_buf.push(char::from(b));
-        }
-        let xa_alternatives = parse_xa_from_bam_record(&record)?;
-        group.push(AsAlignment {
-            flag,
-            chr,
-            pos,
-            mapq,
-            cigar: cigar_buf.clone(),
-            seq: seq_buf.clone(),
-            cs: "*".to_string(),
-            from_local_clip: false,
-            xa_alternatives,
-        });
-    }
-    if !group.is_empty() {
-        let id = String::from_utf8_lossy(&current_id);
-        on_group(&id, &group)?;
-    }
-    update_segment_progress_position(reader.get_mut().position(), pb, &mut last_progress_pos);
-    Ok(())
-}
-
 impl<'a> SegmentScanContext<'a> {
-    /// Borrows the read-only indexes needed by the non-BSJ segments rescan.
+    /// Borrows the read-only indexes needed by the non-BSJ sidecar stages.
     fn from_state(state: &'a ScanState<'a>) -> Self {
         Self {
             junction_read_to_circ: &state.junction_read_to_circ,
@@ -5555,39 +6695,6 @@ impl<'a> SegmentScanContext<'a> {
             read_len: state.read_len,
             min_mapq: state.min_mapq,
         }
-    }
-}
-
-/// Merges one completed segments scan accumulator into the main state.
-fn merge_segment_scan_accum(state: &mut ScanState, accum: SegmentScanAccum) {
-    merge_segment_scan_accum_fields(
-        &mut state.candidates,
-        &mut state.segment_groups,
-        &mut state.outward_read_ids,
-        &mut state.prebuilt_segment_records,
-        accum,
-    );
-}
-
-/// Merges one accumulator into disjoint mutable state fields.
-///
-/// This path is still used by the legacy BAM rescan fallback, where workers
-/// return only retained non-BSJ groups. The Scan2 sidecar path now prefers
-/// shard-local spill files so large whole-genome inputs do not keep alignment
-/// groups in memory before the support-aware second pass knows which reads are
-/// actually needed.
-fn merge_segment_scan_accum_fields(
-    candidates: &mut Vec<PositiveCandidate>,
-    segment_groups: &mut HashMap<String, Vec<AsAlignment>>,
-    outward_read_ids: &mut HashSet<String>,
-    prebuilt_segment_records: &mut Vec<SegmentRecord>,
-    accum: SegmentScanAccum,
-) {
-    candidates.extend(accum.candidates);
-    outward_read_ids.extend(accum.outward_read_ids);
-    prebuilt_segment_records.extend(accum.prebuilt_segment_records);
-    for (read_id, records) in accum.segment_groups {
-        segment_groups.entry(read_id).or_insert(records);
     }
 }
 
@@ -5615,7 +6722,7 @@ impl SegmentScanShardPaths {
 }
 
 impl SegmentScanShardWriter {
-    /// Opens the shard-local read-result stream for segments rescan evidence.
+    /// Opens the shard-local read-result stream for segments evidence.
     fn new(paths: &SegmentScanShardPaths) -> Result<Self> {
         Ok(Self {
             writer: BufWriter::with_capacity(512 * 1024, File::create(&paths.path)?),
@@ -5729,7 +6836,7 @@ fn format_xa_alternatives(alternatives: &[XaAlternative]) -> String {
     out
 }
 
-/// Parses XA alternatives previously written by a segments rescan shard.
+/// Parses XA alternatives previously written by a segments evidence shard.
 fn parse_xa_alternatives_field(raw: &str) -> Vec<XaAlternative> {
     raw.split(';')
         .filter_map(|entry| {
@@ -5946,191 +7053,6 @@ fn parse_optional_field(value: &str) -> Option<String> {
     (value != "*").then(|| value.to_string())
 }
 
-/// Processes the segments BAM rescan in BGZF shards.
-///
-/// This mirrors the Scan1/Scan2 ownership rule: a non-zero shard starts
-/// decoding from the previous BGZF block, skips the leading partial read group,
-/// and then owns each subsequent queryname group until it crosses the shard end.
-fn scan_backward_bam_groups_parallel(
-    path: &str,
-    out_prefix: &str,
-    ctx: &SegmentScanContext<'_>,
-) -> Result<Vec<SegmentScanShardPaths>> {
-    let file = File::open(path).with_context(|| format!("open BAM {}", path))?;
-    let file_size = std::fs::metadata(path)?.len();
-    // SAFETY: the file descriptor remains open while the mapping is created;
-    // the returned `Mmap` owns the mapping for the rest of this scope.
-    let mmap = unsafe { Mmap::map(&file)? };
-    let num_threads = bam_shard_count(mmap.len(), rayon::current_num_threads());
-    let shard_size = mmap.len() / num_threads;
-    let mut reader = bam::io::Reader::new(file);
-    let header = reader.read_header()?;
-    let pb = segment_scan_progress_bar(path)?;
-
-    unsafe {
-        // SAFETY: the pointer and length come from the live mapping, and
-        // `madvise` only changes the kernel's read-ahead/cache policy.
-        libc::madvise(
-            mmap.as_ptr() as *mut libc::c_void,
-            mmap.len(),
-            libc::MADV_SEQUENTIAL,
-        );
-    }
-
-    let header_ref = &header;
-    let shard_paths: Vec<SegmentScanShardPaths> = (0..num_threads)
-        .into_par_iter()
-        .map(|i| {
-            let start = i * shard_size;
-            let end = if i == num_threads - 1 {
-                mmap.len()
-            } else {
-                (i + 1) * shard_size
-            };
-            let paths = SegmentScanShardPaths::new(out_prefix, i);
-            process_backward_bam_shard(i, &mmap, start, end, header_ref, ctx, &pb, &paths)?;
-            Ok(paths)
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    pb.set_position(file_size);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} {msg}",
-            )?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-
-    Ok(shard_paths)
-}
-
-/// Processes one compressed-byte shard for the segments BAM rescan.
-fn process_backward_bam_shard(
-    shard_idx: usize,
-    mmap: &Mmap,
-    start: usize,
-    end: usize,
-    header: &sam::Header,
-    ctx: &SegmentScanContext<'_>,
-    pb: &ProgressBar,
-    paths: &SegmentScanShardPaths,
-) -> Result<()> {
-    let block_start = if start == 0 {
-        0
-    } else {
-        find_next_bgzf_block(mmap, start).unwrap_or(mmap.len())
-    };
-    let pos = if start == 0 {
-        0
-    } else {
-        find_previous_bgzf_block(mmap, block_start).unwrap_or(0)
-    };
-    if pos >= mmap.len() {
-        let mut writer = SegmentScanShardWriter::new(paths)?;
-        writer.flush()?;
-        return Ok(());
-    }
-
-    let mut reader = bam::io::Reader::new(&mmap[pos..]);
-    if start == 0 {
-        let _ = reader.read_header()?;
-    }
-    let mut record = bam::Record::default();
-    let mut current_id: Vec<u8> = Vec::new();
-    let mut group = Vec::with_capacity(8);
-    let mut crossed_start = start == 0;
-    let mut leading_partial_id: Option<Vec<u8>> = None;
-    let mut last_progress_pos = block_start.saturating_sub(pos);
-    let mut last_evicted_pos = pos;
-    let eviction_threshold = 64 * 1024 * 1024;
-    let mut cigar_buf = String::with_capacity(64);
-    let mut seq_buf = String::with_capacity(256);
-    let mut writer = SegmentScanShardWriter::new(paths)?;
-
-    while reader.read_record(&mut record)? != 0 {
-        let curr_c_pos = reader.get_ref().virtual_position().compressed() as usize;
-        if curr_c_pos > last_progress_pos {
-            pb.inc((curr_c_pos - last_progress_pos) as u64);
-            last_progress_pos = curr_c_pos;
-        }
-        if curr_c_pos > last_evicted_pos.saturating_sub(pos) + eviction_threshold {
-            let evicted_rel = last_evicted_pos - pos;
-            advise_segment_mmap_dontneed(mmap, last_evicted_pos, curr_c_pos - evicted_rel);
-            last_evicted_pos = pos + curr_c_pos;
-        }
-
-        let read_id = record
-            .name()
-            .ok_or_else(|| anyhow!("Missing read name in segments BAM shard {shard_idx}"))?;
-        let abs_c_pos = pos + curr_c_pos;
-        if !crossed_start {
-            if abs_c_pos < block_start {
-                leading_partial_id = Some(read_id.to_vec());
-                continue;
-            }
-            crossed_start = true;
-        }
-        if let Some(partial_id) = &leading_partial_id {
-            if read_id == partial_id.as_slice() {
-                continue;
-            }
-            leading_partial_id = None;
-        }
-        if read_id != current_id.as_slice() {
-            if !current_id.is_empty() {
-                let id = String::from_utf8_lossy(&current_id);
-                process_backward_group_to_writer(&id, &group, ctx, &mut writer)?;
-                if pos + curr_c_pos > end {
-                    current_id.clear();
-                    break;
-                }
-                group.clear();
-            }
-            current_id.clear();
-            current_id.extend_from_slice(read_id);
-        }
-        group.push(bam_record_to_as_alignment(
-            &record,
-            header,
-            &mut cigar_buf,
-            &mut seq_buf,
-        )?);
-    }
-    if !current_id.is_empty() {
-        let id = String::from_utf8_lossy(&current_id);
-        process_backward_group_to_writer(&id, &group, ctx, &mut writer)?;
-    }
-    writer.flush()?;
-    let processed_end = (pos + last_progress_pos).min(mmap.len());
-    advise_segment_mmap_dontneed(
-        mmap,
-        last_evicted_pos,
-        processed_end.saturating_sub(last_evicted_pos),
-    );
-    Ok(())
-}
-
-/// Returns the first BGZF block header at or after `start`.
-fn find_next_bgzf_block(mmap: &Mmap, start: usize) -> Option<usize> {
-    (start..mmap.len().saturating_sub(3)).find(|&i| &mmap[i..i + 4] == b"\x1f\x8b\x08\x04")
-}
-
-/// Returns the nearest BGZF block header at or before `start`.
-fn find_previous_bgzf_block(mmap: &Mmap, start: usize) -> Option<usize> {
-    let mut i = start.saturating_sub(1).min(mmap.len().saturating_sub(4));
-    loop {
-        if i + 3 < mmap.len() && &mmap[i..i + 4] == b"\x1f\x8b\x08\x04" {
-            return Some(i);
-        }
-        if i == 0 {
-            return None;
-        }
-        i -= 1;
-    }
-}
-
 /// Advises the kernel that an already-processed segments shard range is cold.
 fn advise_segment_mmap_dontneed(mmap: &Mmap, offset: usize, len: usize) {
     if len == 0 {
@@ -6145,90 +7067,6 @@ fn advise_segment_mmap_dontneed(mmap: &Mmap, offset: usize, len: usize) {
         let ptr = mmap.as_ptr().add(aligned_offset);
         libc::madvise(ptr as *mut libc::c_void, aligned_len, libc::MADV_DONTNEED);
     }
-}
-
-/// Converts one BAM record into the lightweight segments alignment form.
-fn bam_record_to_as_alignment(
-    record: &bam::Record,
-    header: &sam::Header,
-    cigar_buf: &mut String,
-    seq_buf: &mut String,
-) -> Result<AsAlignment> {
-    use noodles::sam::alignment::Record as _;
-
-    let chr = match record.reference_sequence(header) {
-        Some(Ok((name, _))) => String::from_utf8_lossy(name).to_string(),
-        _ => "*".to_string(),
-    };
-    let flag = i32::from(u16::from(record.flags()));
-    let pos = record
-        .alignment_start()
-        .transpose()?
-        .map(|p| p.get() as i32)
-        .unwrap_or(0);
-    let mapq = record.mapping_quality().map(u8::from).unwrap_or(0) as i32;
-    cigar_buf.clear();
-    for result in record.cigar().iter() {
-        let op = result?;
-        use noodles::sam::alignment::record::cigar::op::Kind;
-        let op_char = match op.kind() {
-            Kind::Match => 'M',
-            Kind::Insertion => 'I',
-            Kind::Deletion => 'D',
-            Kind::Skip => 'N',
-            Kind::SoftClip => 'S',
-            Kind::HardClip => 'H',
-            Kind::Pad => 'P',
-            Kind::SequenceMatch => '=',
-            Kind::SequenceMismatch => 'X',
-        };
-        let _ = write!(cigar_buf, "{}{}", op.len(), op_char);
-    }
-    seq_buf.clear();
-    for b in record.sequence().iter() {
-        seq_buf.push(char::from(b));
-    }
-    Ok(AsAlignment {
-        flag,
-        chr,
-        pos,
-        mapq,
-        cigar: cigar_buf.clone(),
-        seq: seq_buf.clone(),
-        cs: "*".to_string(),
-        from_local_clip: false,
-        xa_alternatives: parse_xa_from_bam_record(record)?,
-    })
-}
-
-/// Parses `XA:Z` alternatives from raw SAM optional columns.
-///
-/// The parser intentionally accepts only BWA's four-field entries
-/// `chr,[+-]pos,cigar,NM;`. Malformed entries are ignored because XA is a
-/// sidecar-only negative signal and must never make alignment parsing fail.
-fn parse_xa_from_sam_fields<'a>(fields: impl Iterator<Item = &'a str>) -> Vec<XaAlternative> {
-    for field in fields {
-        if let Some(raw) = field.strip_prefix("XA:Z:") {
-            return parse_xa_tag(raw);
-        }
-    }
-    Vec::new()
-}
-
-/// Parses `XA:Z` alternatives from one BAM record.
-fn parse_xa_from_bam_record(record: &bam::Record) -> Result<Vec<XaAlternative>> {
-    let tag = Tag::new(b'X', b'A');
-    let data = record.data();
-    let Some(value) = data.get(&tag).transpose()? else {
-        return Ok(Vec::new());
-    };
-    let Value::String(raw) = value else {
-        return Ok(Vec::new());
-    };
-    let Ok(raw) = std::str::from_utf8(raw.as_ref()) else {
-        return Ok(Vec::new());
-    };
-    Ok(parse_xa_tag(raw))
 }
 
 /// Parses one BWA `XA:Z` payload into alternative alignment records.
@@ -6258,135 +7096,6 @@ fn parse_xa_tag(raw: &str) -> Vec<XaAlternative> {
             })
         })
         .collect()
-}
-
-/// Processes one queryname group through CIRI-AS known/non-known read paths.
-fn process_group(read_id: &str, records: &[AsAlignment], state: &mut ScanState) -> Result<()> {
-    if records.is_empty() {
-        return Ok(());
-    }
-    if state.junction_read_to_circ.contains_key(read_id) {
-        state
-            .segment_groups
-            .insert(read_id.to_string(), records.to_vec());
-        mapping_check1(read_id, records, true, state)?;
-    } else if records.len() > 2 && overlaps_any_circ_cluster(records, state) {
-        state
-            .segment_groups
-            .insert(read_id.to_string(), records.to_vec());
-        mapping_check1(read_id, records, false, state)?;
-    }
-    Ok(())
-}
-
-/// Processes one non-BSJ read group for backward candidate discovery.
-///
-/// This is the sidecar-mode counterpart of the non-BSJ branch in
-/// `process_group`. Confirmed BSJ reads are skipped because their final chains
-/// must come from `.segments1/2`; non-BSJ groups are only retained when they
-/// show read-level backward or outward topology. These supplemental rows do not
-/// require a known circRNA span or a matching BSJ; downstream graph construction
-/// can later project them onto compatible circRNA hypotheses.
-fn process_backward_group(
-    read_id: &str,
-    records: &[AsAlignment],
-    ctx: &SegmentScanContext<'_>,
-    accum: &mut SegmentScanAccum,
-) -> Result<()> {
-    if records.is_empty() || ctx.junction_read_to_circ.contains_key(read_id) {
-        return Ok(());
-    }
-    let is_outward = is_outward_pair_group_ctx(records, ctx);
-    let may_backward = may_have_backward_candidate_shape(records);
-    if !is_outward && !may_backward {
-        return Ok(());
-    }
-
-    let candidates = if may_backward {
-        mapping_check1_backward_candidates(read_id, records, ctx)
-    } else {
-        Vec::new()
-    };
-    let mut candidates = validate_splice_candidates(candidates, ctx.reference, ctx.annotation);
-    let (segment_records, enriched_records) =
-        prebuild_non_bsj_segment_records(read_id, records, is_outward, &candidates, ctx);
-    if is_outward {
-        accum
-            .segment_groups
-            .entry(read_id.to_string())
-            .or_insert_with(|| enriched_records.unwrap_or_else(|| records.to_vec()));
-        accum.outward_read_ids.insert(read_id.to_string());
-    }
-    if !candidates.is_empty() {
-        accum
-            .segment_groups
-            .entry(read_id.to_string())
-            .or_insert_with(|| records.to_vec());
-        accum.candidates.append(&mut candidates);
-    }
-    accum.prebuilt_segment_records.extend(segment_records);
-    Ok(())
-}
-
-/// Streams one non-BSJ read group into shard-local spill files.
-fn process_backward_group_to_writer(
-    read_id: &str,
-    records: &[AsAlignment],
-    ctx: &SegmentScanContext<'_>,
-    writer: &mut SegmentScanShardWriter,
-) -> Result<()> {
-    if records.is_empty() || ctx.junction_read_to_circ.contains_key(read_id) {
-        return Ok(());
-    }
-    let is_outward = is_outward_pair_group_ctx(records, ctx);
-    let may_backward = may_have_backward_candidate_shape(records);
-    if !is_outward && !may_backward {
-        return Ok(());
-    }
-
-    let candidates = if may_backward {
-        mapping_check1_backward_candidates(read_id, records, ctx)
-    } else {
-        Vec::new()
-    };
-    let candidates = validate_splice_candidates(candidates, ctx.reference, ctx.annotation);
-    let (segment_records, enriched_records) =
-        prebuild_non_bsj_segment_records(read_id, records, is_outward, &candidates, ctx);
-    if is_outward {
-        let retained_records = enriched_records.as_deref().unwrap_or(records);
-        writer.write_read_result(
-            read_id,
-            retained_records,
-            true,
-            &candidates,
-            &segment_records,
-        )?;
-    } else if !candidates.is_empty() {
-        writer.write_read_result(read_id, records, false, &candidates, &segment_records)?;
-    }
-    Ok(())
-}
-
-/// Cheap read-level prefilter for CIRI-AS-style backward split evidence.
-///
-/// This intentionally does not consult circRNA spans. It only asks whether the
-/// group has at least two same-strand same-chromosome alignments with a clipped
-/// CIGAR shape that could later produce a backward junction candidate.
-fn may_have_backward_candidate_shape(records: &[AsAlignment]) -> bool {
-    let mut buckets: HashMap<(&str, i32), (usize, bool)> = HashMap::new();
-    for record in records {
-        if record.chr == "*" || record.cigar == "*" {
-            continue;
-        }
-        let key = (record.chr.as_str(), reverse_bit(record.flag));
-        let entry = buckets.entry(key).or_insert((0, false));
-        entry.0 += 1;
-        entry.1 |= record.cigar.contains('S') || record.cigar.contains('H');
-        if entry.0 >= 2 && entry.1 {
-            return true;
-        }
-    }
-    false
 }
 
 /// Validates one read group's splice candidates before shard-local materialization.
@@ -7043,44 +7752,6 @@ fn local_clip_distance_to_group(
         .unwrap_or(i32::MAX / 4)
 }
 
-/// Tests membership in Perl's materialized `circ_cluster_range` hash.
-fn point_in_cluster_range(pos: i32, cluster: &CircCluster) -> bool {
-    pos >= cluster.start - MIN_INTRON && pos <= cluster.end + MIN_INTRON
-}
-
-/// True if any alignment start/end falls inside a clustered circRNA locus.
-fn overlaps_any_circ_cluster(records: &[AsAlignment], state: &ScanState) -> bool {
-    overlaps_any_circ_cluster_ctx(records, &SegmentScanContext::from_state(state))
-}
-
-/// True if any alignment start/end falls inside a clustered circRNA locus.
-fn overlaps_any_circ_cluster_ctx(records: &[AsAlignment], ctx: &SegmentScanContext<'_>) -> bool {
-    for record in records {
-        if record.mapq < MAPQ_THRES {
-            continue;
-        }
-        let msid = msid(&record.cigar, ctx.read_len);
-        if msid.ref_len < 0 {
-            continue;
-        }
-        let map_end = record.pos + msid.ref_len - 1;
-        if let Some(clusters) = ctx.clusters_by_chr.get(&record.chr) {
-            for cluster in overlapping_circ_clusters(
-                clusters,
-                record.pos.min(map_end) - MIN_INTRON,
-                record.pos.max(map_end) + MIN_INTRON,
-            ) {
-                if point_in_cluster_range(record.pos, cluster)
-                    || point_in_cluster_range(map_end, cluster)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Returns whether one non-BSJ read group is pair-level outward circ evidence.
 ///
 /// Unlike `type=backward`, this detector does not require a mate-internal read
@@ -7091,17 +7762,26 @@ fn overlaps_any_circ_cluster_ctx(records: &[AsAlignment], ctx: &SegmentScanConte
 /// on both mates so fully overlapping artifacts are not promoted. The row
 /// remains `circ_id=NA`; later graph construction may project it onto every
 /// compatible circRNA instead of forcing a read-level unique assignment.
+///
+/// The production prefilter runs on borrowed sidecar views
+/// (`is_outward_pair_group_view`); this owned-record adapter exists only so
+/// unit tests can express fixtures as `AsAlignment` values while still
+/// exercising the live borrowed decision path rather than a second copy of it.
 #[cfg(test)]
 fn is_outward_pair_group(records: &[AsAlignment], state: &ScanState) -> bool {
-    is_outward_pair_group_ctx(records, &SegmentScanContext::from_state(state))
-}
-
-/// Shared-context form of outward pair detection for parallel segments shards.
-fn is_outward_pair_group_ctx(records: &[AsAlignment], ctx: &SegmentScanContext<'_>) -> bool {
-    if has_linear_mate_pair_mapping(records, ctx) {
-        return false;
-    }
-    select_outward_mate_pair(records, ctx.read_len, ctx.min_mapq).is_some()
+    let views: Vec<NonBsjAlignmentView<'_>> = records
+        .iter()
+        .map(|record| NonBsjAlignmentView {
+            flag: record.flag,
+            chr: &record.chr,
+            pos: record.pos,
+            mapq: record.mapq,
+            cigar: &record.cigar,
+            seq: &record.seq,
+            cs: &record.cs,
+        })
+        .collect();
+    is_outward_pair_group_view(&views, &SegmentScanContext::from_state(state))
 }
 
 /// Selects the R1/R2 pair used to materialize one outward segment row.
@@ -7369,67 +8049,6 @@ fn outward_pair_mapq_pass(
     }
 }
 
-/// Returns whether any R1/R2 alignment pair can explain the read as linear.
-///
-/// Outward is weaker than backward because it is inferred from mate orientation
-/// rather than a read-internal wrap. Before accepting the primary outward pair,
-/// inspect all retained mapper alignments, including secondary/supplementary
-/// alternatives, and reject the read if any mate pair forms a conventional
-/// forward-left / reverse-right linear mapping within the allowed span.
-fn has_linear_mate_pair_mapping(records: &[AsAlignment], ctx: &SegmentScanContext<'_>) -> bool {
-    for i in 0..records.len() {
-        let left = &records[i];
-        if left.flag & 0x4 != 0 || left.chr == "*" || left.mapq < ctx.min_mapq {
-            continue;
-        }
-        for right in &records[i + 1..] {
-            if right.flag & 0x4 != 0
-                || right.chr == "*"
-                || right.mapq < ctx.min_mapq
-                || left.chr != right.chr
-                || mate_bucket(left.flag) == mate_bucket(right.flag)
-            {
-                continue;
-            }
-            let Some(left_span) = alignment_ref_span(left, ctx.read_len) else {
-                continue;
-            };
-            let Some(right_span) = alignment_ref_span(right, ctx.read_len) else {
-                continue;
-            };
-            let span = left_span.0.min(right_span.0)..=left_span.1.max(right_span.1);
-            if *span.end() - *span.start() < BACKWARD_MAX_SPAN
-                && has_linear_pair_geometry(left, left_span, right, right_span)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Tests whether two mate alignments look like an ordinary linear pair.
-fn has_linear_pair_geometry(
-    left: &AsAlignment,
-    left_span: (i32, i32),
-    right: &AsAlignment,
-    right_span: (i32, i32),
-) -> bool {
-    let left_reverse = is_reverse_strand(left.flag);
-    let right_reverse = is_reverse_strand(right.flag);
-    if left_reverse == right_reverse {
-        return false;
-    }
-    let (forward_span, reverse_span) = if left_reverse {
-        (right_span, left_span)
-    } else {
-        (left_span, right_span)
-    };
-    forward_span != reverse_span
-        && forward_span.0 <= reverse_span.0
-        && forward_span.1 <= reverse_span.1
-}
-
 /// Tests broad outward-facing geometry for a primary R1/R2 pair.
 ///
 /// A valid pair has one reverse and one forward primary alignment. The reverse
@@ -7564,48 +8183,6 @@ fn alignment_ref_span(record: &AsAlignment, read_len: i32) -> Option<(i32, i32)>
     Some((start, end))
 }
 
-/// Splits one read group by reverse-strand flag and runs CIRI-AS pair matching.
-///
-/// The bucket is SAM flag bit 0x10, exactly Perl `ten2b(flag, 5)`. It is easy to
-/// confuse with first/second mate bits because CIRI3's Scan1 grouping is mate
-/// oriented; CIRI-AS splice detection is alignment-strand oriented.
-fn mapping_check1(
-    read_id: &str,
-    records: &[AsAlignment],
-    from_bsj: bool,
-    state: &mut ScanState,
-) -> Result<()> {
-    let mut by_reverse: [Vec<&AsAlignment>; 2] = [Vec::new(), Vec::new()];
-    for record in records {
-        let idx = if record.flag & 0x10 != 0 { 1 } else { 0 };
-        by_reverse[idx].push(record);
-    }
-    mapping_check2(read_id, &by_reverse[1], from_bsj, state)?;
-    mapping_check2(read_id, &by_reverse[0], from_bsj, state)?;
-    Ok(())
-}
-
-/// Runs the non-BSJ mapping check against shard-local segments state.
-///
-/// In sidecar mode BSJ reads already came from Scan1/Scan2 segment evidence, so
-/// the parallel rescan only needs the `from_bsj=false` branch. Keeping this
-/// accumulator-specific copy avoids cloning the full `ScanState` per BAM shard.
-fn mapping_check1_backward_candidates(
-    read_id: &str,
-    records: &[AsAlignment],
-    ctx: &SegmentScanContext<'_>,
-) -> Vec<PositiveCandidate> {
-    let mut by_reverse: [Vec<&AsAlignment>; 2] = [Vec::new(), Vec::new()];
-    for record in records {
-        let idx = if record.flag & 0x10 != 0 { 1 } else { 0 };
-        by_reverse[idx].push(record);
-    }
-    let mut candidates = Vec::new();
-    mapping_check2_backward(read_id, &by_reverse[1], ctx, &mut candidates);
-    mapping_check2_backward(read_id, &by_reverse[0], ctx, &mut candidates);
-    candidates
-}
-
 /// Borrowed sidecar counterpart of `mapping_check1_backward_candidates`.
 ///
 /// Keeping this path allocation-light matters because most compact non-BSJ
@@ -7626,60 +8203,6 @@ fn mapping_check1_backward_candidate_views(
     mapping_check2_backward_views(read_id, &by_reverse[1], ctx, &mut candidates);
     mapping_check2_backward_views(read_id, &by_reverse[0], ctx, &mut candidates);
     candidates
-}
-
-/// Accumulator-backed form of CIRI-AS `mapping_check2_add`.
-fn mapping_check2_backward(
-    read_id: &str,
-    records: &[&AsAlignment],
-    ctx: &SegmentScanContext<'_>,
-    candidates: &mut Vec<PositiveCandidate>,
-) {
-    if records.len() < 2 {
-        return;
-    }
-
-    let mut matches = Vec::with_capacity(records.len());
-    for record in records {
-        matches.push(msid(&record.cigar, ctx.read_len));
-    }
-
-    let initial_len = candidates.len();
-    let mut candidate_chr: Option<String> = None;
-    let mut na_tag = false;
-    'read: for i in 0..records.len() - 1 {
-        for j in i + 1..records.len() {
-            let ri = records[i];
-            let rj = records[j];
-            if ri.chr != rj.chr || reverse_bit(ri.flag) != reverse_bit(rj.flag) {
-                continue;
-            }
-            if let Some(existing_chr) = &candidate_chr {
-                if existing_chr != &ri.chr {
-                    na_tag = true;
-                    break 'read;
-                }
-            }
-            if let Some(candidate) = candidate_from_pair(
-                read_id,
-                ri,
-                rj,
-                matches[i],
-                matches[j],
-                i,
-                j,
-                None,
-                ctx.read_len,
-            ) {
-                candidate_chr.get_or_insert_with(|| candidate.chr.clone());
-                candidates.push(candidate);
-            }
-        }
-    }
-
-    if na_tag {
-        candidates.truncate(initial_len);
-    }
 }
 
 /// Borrowed sidecar form of CIRI-AS `mapping_check2_add`.
@@ -7733,195 +8256,6 @@ fn mapping_check2_backward_views(
     if na_tag {
         candidates.truncate(initial_len);
     }
-}
-
-/// Mirrors CIRI-AS `mapping_check2` and `mapping_check2_add`.
-///
-/// The two Perl routines differ only by circRNA boundary checks and counters.
-/// `from_bsj=true` enforces the original circRNA interval for known junction
-/// reads; non-BSJ add-on reads are only pre-gated by clustered circ overlap.
-fn mapping_check2(
-    read_id: &str,
-    records: &[&AsAlignment],
-    from_bsj: bool,
-    state: &mut ScanState,
-) -> Result<()> {
-    if records.len() < 2 {
-        return Ok(());
-    }
-    let circ = if from_bsj {
-        let circ_id = state
-            .junction_read_to_circ
-            .get(read_id)
-            .ok_or_else(|| anyhow!("missing circ for junction read {}", read_id))?;
-        Some(
-            state
-                .circ_by_id
-                .get(circ_id)
-                .ok_or_else(|| anyhow!("missing circ record {}", circ_id))?,
-        )
-    } else {
-        None
-    };
-
-    let mut matches = Vec::with_capacity(records.len());
-    for record in records {
-        matches.push(msid(&record.cigar, state.read_len));
-    }
-
-    let initial_len = state.candidates.len();
-    let mut candidate_chr: Option<String> = None;
-    let mut na_tag = false;
-    'read: for i in 0..records.len() - 1 {
-        for j in i + 1..records.len() {
-            let ri = records[i];
-            let rj = records[j];
-            if ri.chr != rj.chr {
-                continue;
-            }
-            if let Some(circ) = circ {
-                if ri.chr != circ.chr {
-                    continue;
-                }
-            }
-            if reverse_bit(ri.flag) != reverse_bit(rj.flag) {
-                continue;
-            }
-            if let Some(existing_chr) = &candidate_chr {
-                if existing_chr != &ri.chr {
-                    na_tag = true;
-                    break 'read;
-                }
-            }
-            if let Some(candidate) = candidate_from_pair(
-                read_id,
-                ri,
-                rj,
-                matches[i],
-                matches[j],
-                i,
-                j,
-                circ,
-                state.read_len,
-            ) {
-                candidate_chr.get_or_insert_with(|| candidate.chr.clone());
-                state.candidates.push(candidate);
-            }
-        }
-    }
-
-    if na_tag {
-        state.candidates.truncate(initial_len);
-    }
-    Ok(())
-}
-
-/// Builds one candidate from a pair of CIRI-AS classified alignments.
-fn candidate_from_pair(
-    read_id: &str,
-    ri: &AsAlignment,
-    rj: &AsAlignment,
-    mi: Msid,
-    mj: Msid,
-    i: usize,
-    j: usize,
-    circ: Option<&CircRecord>,
-    read_len: i32,
-) -> Option<PositiveCandidate> {
-    let product = mi.kind * mj.kind;
-    if product == -1 {
-        let cir_scale = mi.kind * (ri.pos + mi.clip2) + mj.kind * (rj.pos + mj.clip2);
-        if (mi.clip1 - mj.clip1).abs() <= 6
-            && cir_scale < 0
-            && boundary_ok(ri, mi, circ)
-            && boundary_ok(rj, mj, circ)
-            && ri.mapq >= MAPQ_UNI
-            && rj.mapq >= MAPQ_UNI
-            && ri.mapq + rj.mapq >= MAPQ_BOTH
-        {
-            let mut pos_com = [ri.pos + mi.clip2, rj.pos + mj.clip2];
-            pos_com.sort_unstable();
-            let end_adjustment1 = div_trunc(mi.clip1 * mi.kind + mj.clip1 * mj.kind, 2);
-            let end_adjustment2 = mi.clip1 * mi.kind + mj.clip1 * mj.kind - end_adjustment1;
-            let (x_record, y_record) = if mi.kind.cmp(&mj.kind) == Ordering::Greater {
-                (rj, ri)
-            } else {
-                (ri, rj)
-            };
-            return Some(PositiveCandidate {
-                read_id: read_id.to_string(),
-                index: 0,
-                chr: ri.chr.clone(),
-                site2: pos_com[0] - end_adjustment2,
-                site1: pos_com[1] + end_adjustment1,
-                adjust1: end_adjustment1,
-                adjust2: end_adjustment2,
-                strand_hint: 0,
-                cigars: [
-                    Some(x_record.cigar.clone()),
-                    Some(y_record.cigar.clone()),
-                    None,
-                ],
-            });
-        }
-    } else if product.abs() == 10 {
-        let (x, y, mx, my, rx, ry) = if mi.kind <= mj.kind {
-            (i, j, mi, mj, ri, rj)
-        } else {
-            (j, i, mj, mi, rj, ri)
-        };
-        let _ = (x, y);
-        if mx.kind == -1 {
-            let cir_scale = ry.pos + my.ref_len - 1 - rx.pos;
-            if (read_len - my.clip2 - mx.clip1).abs() <= 6
-                && cir_scale < 0
-                && boundary_start_ok(ry, circ)
-                && boundary_end_ok(rx, mx, circ)
-                && ri.mapq >= MAPQ_UNI
-                && rj.mapq >= MAPQ_UNI
-                && ri.mapq + rj.mapq >= MAPQ_BOTH
-            {
-                let end_adjustment1 = div_trunc(my.clip1 + my.ref_len - mx.clip1, 2);
-                let end_adjustment2 = my.clip1 + my.ref_len - mx.clip1 - end_adjustment1;
-                return Some(PositiveCandidate {
-                    read_id: read_id.to_string(),
-                    index: 0,
-                    chr: rx.chr.clone(),
-                    site2: ry.pos + my.ref_len - 1 - end_adjustment2,
-                    site1: rx.pos + end_adjustment1,
-                    adjust1: end_adjustment1,
-                    adjust2: end_adjustment2,
-                    strand_hint: 0,
-                    cigars: [Some(rx.cigar.clone()), None, Some(ry.cigar.clone())],
-                });
-            }
-        } else {
-            let cir_scale = rx.pos + mx.ref_len - 1 - ry.pos;
-            if (mx.clip1 - my.clip1).abs() <= 6
-                && cir_scale < 0
-                && boundary_start_ok(rx, circ)
-                && boundary_end_ok(ry, my, circ)
-                && ri.mapq >= MAPQ_UNI
-                && rj.mapq >= MAPQ_UNI
-                && ri.mapq + rj.mapq >= MAPQ_BOTH
-            {
-                let end_adjustment1 = div_trunc(mx.clip1 - my.clip1, 2);
-                let end_adjustment2 = mx.clip1 - my.clip1 - end_adjustment1;
-                return Some(PositiveCandidate {
-                    read_id: read_id.to_string(),
-                    index: 0,
-                    chr: rx.chr.clone(),
-                    site2: rx.pos + mx.ref_len - 1 - end_adjustment2,
-                    site1: ry.pos + end_adjustment1,
-                    adjust1: end_adjustment1,
-                    adjust2: end_adjustment2,
-                    strand_hint: 0,
-                    cigars: [None, Some(rx.cigar.clone()), Some(ry.cigar.clone())],
-                });
-            }
-        }
-    }
-    None
 }
 
 /// Builds one candidate from a borrowed compact sidecar alignment pair.
@@ -8042,23 +8376,6 @@ fn reverse_bit(flag: i32) -> i32 {
 /// Returns whether the SAM reverse-complement flag is set.
 fn is_reverse_strand(flag: i32) -> bool {
     flag & 0x10 != 0
-}
-
-/// Checks the full circ-boundary predicate used by the product `-1` branch.
-fn boundary_ok(record: &AsAlignment, msid: Msid, circ: Option<&CircRecord>) -> bool {
-    circ.is_none_or(|circ| {
-        record.pos >= circ.start - 6 && record.pos + msid.ref_len - 1 <= circ.end + 6
-    })
-}
-
-/// Checks start-side circ-boundary predicates from CIRI-AS branch `abs(product)==10`.
-fn boundary_start_ok(record: &AsAlignment, circ: Option<&CircRecord>) -> bool {
-    circ.is_none_or(|circ| record.pos >= circ.start - 6)
-}
-
-/// Checks end-side circ-boundary predicates from CIRI-AS branch `abs(product)==10`.
-fn boundary_end_ok(record: &AsAlignment, msid: Msid, circ: Option<&CircRecord>) -> bool {
-    circ.is_none_or(|circ| record.pos + msid.ref_len - 1 <= circ.end + 6)
 }
 
 /// Mirrors the CIRI-AS `MSID` CIGAR classifier.
@@ -8213,34 +8530,6 @@ fn sum_md(styles: &[char], counts: &[i32]) -> (i32, i32) {
         }
     }
     (m_sum, d_sum)
-}
-
-/// Applies CIRI-AS splice-signal motif checking and coordinate adjustment.
-fn validate_splice_motifs(
-    candidates: &mut Vec<PositiveCandidate>,
-    reference: &HashMap<String, String>,
-    annotation: Option<&Annotation>,
-) -> Result<()> {
-    // Motif validation is read-local and reference/annotation are immutable, so
-    // this can run on Rayon workers without changing the final CIRI-AS ordering.
-    let mut validated: Vec<(usize, PositiveCandidate)> = std::mem::take(candidates)
-        .into_par_iter()
-        .enumerate()
-        .filter_map(|(idx, candidate)| {
-            validate_splice_candidate(candidate, reference, annotation)
-                .map(|candidate| (idx, candidate))
-        })
-        .collect();
-    validated.sort_by_key(|(idx, _)| *idx);
-    let mut validated: Vec<PositiveCandidate> = validated
-        .into_iter()
-        .map(|(_, candidate)| candidate)
-        .collect();
-    for (idx, candidate) in validated.iter_mut().enumerate() {
-        candidate.index = idx;
-    }
-    *candidates = validated;
-    Ok(())
 }
 
 /// Validates and motif-adjusts one splice candidate independently.
@@ -8462,80 +8751,6 @@ fn annotation_offset_score(
     score
 }
 
-/// Converts validated read classes into `<prefix>.segments` rows.
-///
-/// The current phase emits only BSJ reads and non-BSJ backward reads. The
-/// classification itself still comes from the existing CIRI-AS-style scan; this
-/// helper is only responsible for selecting the best alignment chain and
-/// materializing it as simulator-compatible segments.
-fn build_segment_records(state: &ScanState) -> Result<Vec<SegmentRecord>> {
-    let profile = segments_profile_enabled();
-    let backward_ids: HashSet<&str> = state
-        .candidates
-        .iter()
-        .map(|candidate| candidate.read_id.as_str())
-        .filter(|read_id| !state.junction_read_to_circ.contains_key(*read_id))
-        .collect();
-    let read_strand_hints = build_read_strand_hints(state);
-    let read_junction_hints = build_read_junction_hints(state);
-    let correction = SegmentCorrectionContext {
-        reference: state.reference,
-        annotation: state.annotation,
-        junction_support: None,
-    };
-    let mut read_ids: Vec<&str> = state.segment_groups.keys().map(String::as_str).collect();
-    read_ids.sort_unstable();
-
-    let mut out = Vec::new();
-    for read_id in read_ids {
-        let Some(records) = state.segment_groups.get(read_id) else {
-            continue;
-        };
-        if let Some(circ_id) = state.junction_read_to_circ.get(read_id) {
-            let circ = state
-                .circ_by_id
-                .get(circ_id)
-                .ok_or_else(|| anyhow!("missing circ record {}", circ_id))?;
-            if let Some(record) = build_bsj_segment_record(
-                read_id,
-                records,
-                circ,
-                state
-                    .mate_bsj_evidence
-                    .get(read_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                read_junction_hints
-                    .get(read_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                Some(&correction),
-                state.read_len,
-            ) {
-                out.push(record);
-            }
-        } else if backward_ids.contains(read_id) {
-            if let Some(record) = build_backward_segment_record(
-                read_id,
-                records,
-                read_strand_hints.get(read_id).copied().flatten(),
-                read_junction_hints
-                    .get(read_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                Some(&correction),
-                state.read_len,
-            ) {
-                out.push(record);
-            }
-        }
-    }
-    let phase_started = profile.then(Instant::now);
-    sort_segment_records(&mut out);
-    log_segments_profile(profile, "sort_segment_records", phase_started);
-    Ok(out)
-}
-
 /// Builds the default sidecar-mode `<prefix>.segments` rows.
 ///
 /// Confirmed BSJ reads are materialized from Scan1/Scan2 sidecar alignments so
@@ -8547,7 +8762,7 @@ fn build_segment_records(state: &ScanState) -> Result<Vec<SegmentRecord>> {
 fn build_sidecar_segment_records(
     state: &mut ScanState,
     bsj_segment_shard_paths: Vec<SegmentScanShardPaths>,
-    rescan_group_shard_paths: Vec<SegmentScanShardPaths>,
+    non_bsj_group_shard_paths: Vec<SegmentScanShardPaths>,
     keep_temp_files: bool,
     mut on_correction_start: impl FnMut() -> Result<()>,
 ) -> Result<Vec<SegmentRecord>> {
@@ -8562,7 +8777,7 @@ fn build_sidecar_segment_records(
     let junction_support = collect_sidecar_junction_support_from_shards(
         state,
         &bsj_segment_shard_paths,
-        &rescan_group_shard_paths,
+        &non_bsj_group_shard_paths,
         &first_pass_correction,
     )?;
     log_segments_profile(profile, "unified_collect_junction_support", phase_started);
@@ -8583,7 +8798,7 @@ fn build_sidecar_segment_records(
     let mut out = build_corrected_sidecar_records_from_shards(
         state,
         &bsj_segment_shard_paths,
-        &rescan_group_shard_paths,
+        &non_bsj_group_shard_paths,
         &junction_support_index,
         &first_pass_correction,
         &correction,
@@ -8604,7 +8819,7 @@ fn build_sidecar_segment_records(
     log_segments_profile(profile, "sort_segment_records", phase_started);
     if !keep_temp_files {
         cleanup_segment_shards(&bsj_segment_shard_paths);
-        cleanup_segment_shards(&rescan_group_shard_paths);
+        cleanup_segment_shards(&non_bsj_group_shard_paths);
     }
     Ok(out)
 }
@@ -11584,46 +11799,6 @@ fn block_sequence_score(
     Some(score - length_delta * 8)
 }
 
-/// Chooses a nearby annotated exon end/start pair for one internal junction.
-#[allow(dead_code)]
-fn choose_annotation_splice_boundary(
-    annotation: Option<&Annotation>,
-    chrom: &str,
-    left: &SegmentBlock,
-    right: &SegmentBlock,
-    token_strand: char,
-    window: i32,
-) -> Option<(i32, i32)> {
-    let mut best: Option<(i32, i32, i32, i32)> = None;
-    for end in left.ref_end - window..=left.ref_end + window {
-        if end < left.ref_start || end >= right.ref_start {
-            continue;
-        }
-        for start in right.ref_start - window..=right.ref_start + window {
-            if start > right.ref_end || end >= start {
-                continue;
-            }
-            let Some((transcript_score, annotation_score)) =
-                annotation_splice_pair_score(annotation, chrom, end, start, token_strand)
-            else {
-                continue;
-            };
-            let movement = (end - left.ref_end).abs() + (start - right.ref_start).abs();
-            let score = transcript_score * 1000 + annotation_score;
-            let key = (
-                score,
-                -movement,
-                -(end.abs_diff(left.ref_end) as i32),
-                -(start.abs_diff(right.ref_start) as i32),
-            );
-            if best.is_none_or(|current| key > current) {
-                best = Some((key.0, key.1, end, start));
-            }
-        }
-    }
-    best.map(|(_, _, end, start)| (end, start))
-}
-
 /// Scores one annotation-supported internal splice boundary candidate.
 fn annotation_splice_pair_score(
     annotation: Option<&Annotation>,
@@ -12273,47 +12448,6 @@ fn chain_text(chain: Option<&MateChain>) -> (String, String, String, usize) {
     )
 }
 
-/// Precomputes one RNA-strand hint per read ID from validated splice candidates.
-///
-/// Re-scanning `state.candidates` for every backward read turns segments writing
-/// into an accidental O(reads * candidates) pass on large fixtures. The strand
-/// hints are cheap to summarize once after motif validation, so we cache them
-/// into a read-keyed map before building the output rows.
-fn build_read_strand_hints(state: &ScanState) -> HashMap<String, Option<char>> {
-    let mut raw_hints: HashMap<&str, i32> = HashMap::new();
-    let mut conflicted: HashSet<&str> = HashSet::new();
-    for candidate in &state.candidates {
-        if candidate.strand_hint == 0 {
-            continue;
-        }
-        let read_id = candidate.read_id.as_str();
-        match raw_hints.get(read_id).copied() {
-            Some(existing) if existing != candidate.strand_hint => {
-                conflicted.insert(read_id);
-            }
-            Some(_) => {}
-            None => {
-                raw_hints.insert(read_id, candidate.strand_hint);
-            }
-        }
-    }
-
-    let mut out = HashMap::with_capacity(raw_hints.len());
-    for (read_id, hint) in raw_hints {
-        let strand = if conflicted.contains(read_id) {
-            None
-        } else {
-            Some(match hint {
-                -1 => '+',
-                1 => '-',
-                _ => '?',
-            })
-        };
-        out.insert(read_id.to_string(), strand);
-    }
-    out
-}
-
 /// Summarizes a streamed read group's validated candidate strand hint.
 fn read_strand_hint_from_candidates(candidates: &[PositiveCandidate]) -> Option<char> {
     let mut hint = 0;
@@ -12333,21 +12467,6 @@ fn read_strand_hint_from_candidates(candidates: &[PositiveCandidate]) -> Option<
     }
 }
 
-/// Precomputes corrected splice-boundary hints for each read.
-///
-/// Each candidate contributes one `(site2, site1)` pair, matching the downstream
-/// convention that segment `end -> site2` and following segment `start -> site1`
-/// represent the validated splice boundary after motif/annotation adjustment.
-fn build_read_junction_hints(state: &ScanState) -> HashMap<String, Vec<(i32, i32)>> {
-    let mut out: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
-    for candidate in &state.candidates {
-        out.entry(candidate.read_id.clone())
-            .or_default()
-            .push((candidate.site2, candidate.site1));
-    }
-    out
-}
-
 /// Returns local `(site2, site1)` hints for one streamed retained read group.
 fn read_junction_hints_from_candidates(candidates: &[PositiveCandidate]) -> Vec<(i32, i32)> {
     candidates
@@ -12357,8 +12476,12 @@ fn read_junction_hints_from_candidates(candidates: &[PositiveCandidate]) -> Vec<
 }
 
 /// Writes the simplified `<prefix>.segments` protocol.
+///
+/// Stages to a sibling temporary file before publishing via `rename()` so a
+/// failed run never truncates an existing `.segments` file used by `--continue`
+/// or `ciri-assemble`.
 fn write_segments(path: &str, records: &[SegmentRecord]) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
+    let mut writer = StagedOutputFile::create(path, 1024 * 1024)?;
     writeln!(
         writer,
         "read_id\ttype\tcirc_id\tchrom\tstart\tend\tstrand\tis_circular\tis_r1_bsj\tis_r2_bsj\tr1_align_strand\tr2_align_strand\tr1_cigar\tr1_cs\tr1_segments\tr2_cigar\tr2_cs\tr2_segments"
@@ -12387,22 +12510,10 @@ fn write_segments(path: &str, records: &[SegmentRecord]) -> Result<()> {
             record.r2_segments
         )?;
     }
+    writer.commit()?;
     Ok(())
 }
 
-/// Builds and writes the single-sample isoform outputs as the n=1 instance of
-/// the cohort pseudo-all + EM protocol (docs/07 sections 12.7/12.8).
-///
-/// Evidence and candidate semantics are shared with `run_ciri_assemble`:
-/// `collect_major_isoform_support` gathers BSJ/backward/outward edge, link and
-/// span support plus per-read BSJ observations; `select_pseudo_all_candidates`
-/// enumerates the pseudo-all candidate set with structure-key dedup. EM
-/// expected-read mass then decides which candidates are expressed, so
-/// numbering, GTF/FASTA and the usage sidecar are all written from the same
-/// filtered, usage-ranked candidate list. Outward reads remain weak circular
-/// support for coverage and mature-link auditing, but they never choose splice
-/// edges because pair-level outward evidence is not phased enough to define
-/// exon chains.
 /// Returns whether an EM usage value is distinguishable from zero at the
 /// reported 4-decimal precision.
 ///
@@ -12415,59 +12526,35 @@ fn em_usage_prints_nonzero(usage: f64) -> bool {
     format!("{:.4}", usage) != "0.0000"
 }
 
+/// Builds and writes the single-sample isoform outputs as the n=1 instance of
+/// the cohort pseudo-all + EM protocol (docs/07 sections 12.7/12.8).
+///
+/// Evidence and candidate semantics are shared with `run_ciri_assemble`:
+/// `collect_major_isoform_support` gathers BSJ/backward/outward edge, link and
+/// span support plus per-read BSJ observations; `select_pseudo_all_candidates`
+/// enumerates the pseudo-all candidate set with structure-key dedup. The
+/// per-locus loop delegates to `assemble_cohort_locus` with a one-sample
+/// evidence view, so candidate enumeration, EM, zero-usage filtering, rank
+/// numbering and `bsj_reads` reporting are the same code the cohort runs.
+/// EM expected-read mass decides which candidates are expressed, so
+/// numbering, GTF/FASTA and the usage sidecar are all written from the same
+/// filtered, usage-ranked candidate list. Outward reads remain weak circular
+/// support for coverage and mature-link auditing, but they never choose splice
+/// edges because pair-level outward evidence is not phased enough to define
+/// exon chains.
 fn build_major_isoforms_from_segments_file(
     circ_records: &[CircRecord],
     segments_path: &str,
     out_prefix: &str,
     reference: &HashMap<String, String>,
     annotation: Option<&Annotation>,
-    forward_junctions: Option<&ForwardJunctionTable>,
 ) -> Result<IsoformRunSummary> {
     // Shared evidence collection with the cohort protocol: one pass builds
     // edge/link/span support plus per-read BSJ observations, so the single
     // sample is the n=1 instance of the same pseudo-all + EM pipeline
     // (docs/07 section 12.7/12.8) instead of a separate major+minor builder.
     let circ_lookup = build_major_circ_lookup(circ_records);
-    let mut support_bundle =
-        collect_major_isoform_support(circ_records, &circ_lookup, segments_path)?;
-
-    // Forward junction evidence injection (see ForwardJunctionTable): linear
-    // spliced reads are locus-level evidence, not read-assigned chains, so they
-    // enter the edge-support map as a separate `fsj` tier. Block edge inference
-    // consumes that tier (see major_block_edge_weight) so unphased blocks follow
-    // read-supported junctions instead of annotation projection; mature link
-    // gating deliberately ignores this tier.
-    if let Some(table) = forward_junctions {
-        for (idx, circ) in circ_records.iter().enumerate() {
-            for (donor, acceptor, plus, minus) in
-                table.junctions_within(&circ.chr, circ.start, circ.end)
-            {
-                // CircRecord stores strand as a String; the graph works on the
-                // first orientation character like every other tier.
-                let locus_strand = circ.strand.chars().next().unwrap_or('+');
-                let count = match locus_strand {
-                    '-' => minus,
-                    '+' => plus,
-                    _ => plus + minus,
-                };
-                if count == 0 {
-                    continue;
-                }
-                let edge = MajorEdge {
-                    donor_end: donor,
-                    acceptor_start: acceptor,
-                    strand: locus_strand,
-                };
-                let support = support_bundle
-                    .edge_support_by_circ
-                    .entry(idx)
-                    .or_default()
-                    .entry(edge)
-                    .or_default();
-                support.fsj += count as f64;
-            }
-        }
-    }
+    let support_bundle = collect_major_isoform_support(circ_records, &circ_lookup, segments_path)?;
 
     let sample_id = major_sample_id(out_prefix);
     let mut isoforms = Vec::new();
@@ -12477,112 +12564,71 @@ fn build_major_isoforms_from_segments_file(
     let mut na_loci = 0usize;
     let em_params = crate::em::InsertModelParams::default();
     for (idx, circ) in circ_records.iter().enumerate() {
-        // Pseudo-all enumeration with structure-key dedup + fallback major:
-        // the same materializer the cohort path uses, so single-sample and
-        // multi-sample produce identical candidate sets for identical input.
-        let candidates =
-            select_pseudo_all_candidates(idx, circ, &support_bundle, &sample_id, annotation);
-        if candidates.is_empty() {
-            continue;
-        }
-        let n = candidates.len();
-        let em_candidates: Vec<crate::em::EmCandidate> = candidates
-            .iter()
-            .map(|record| crate::em::EmCandidate {
-                isoform_id: String::new(),
-                edges: major_edges_from_isoform(record).into_iter().collect(),
-                // B2 (docs/10 §3.2): EM length = covered_len (detected bases).
-                length: record.covered_len as i32,
-            })
-            .collect();
-        let placeholder_ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        // NA-skip accounting (user decision, 2026-11-26): a single-sample
+        // locus always originates from this sample's own Summary BSJ, so a
+        // locus with candidates but without BSJ segment observations is
+        // theoretically impossible. The shared core skips such samples
+        // (no EM prior, no output) exactly like a cohort NA sample; here the
+        // case is additionally counted in `em_na_loci` so a nonzero count
+        // surfaces the anomaly instead of being silently dropped.
         let observations = support_bundle
             .bsj_reads_by_circ
             .get(&idx)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        // NA-skip (user decision, 2026-11-26): a single-sample locus always
-        // originates from this sample's own Summary BSJ, so a locus without
-        // BSJ segment observations is theoretically impossible. Instead of
-        // quantifying it against the EM uniform prior (the old behavior,
-        // which emitted every candidate with 1/n usage), the locus is skipped
-        // and counted in `em_na_loci` so a nonzero count surfaces the
-        // anomaly. This keeps the single-sample path consistent with the
-        // cohort NA contract for the n=1 instance.
-        if observations.is_empty() {
-            na_loci += 1;
-            continue;
-        }
-        let em_observations: Vec<crate::em::EmObservation> = observations
-            .iter()
-            .map(|observation| crate::em::EmObservation {
-                edges: observation.edges.iter().copied().collect(),
-                spans: observation.spans.clone(),
-                // Single-sample ingest runs through the same pattern-dedup
-                // helper, so the multiplicity must reach the EM unchanged.
-                count: observation.count,
-            })
-            .collect();
-        let result = crate::em::em_assign(
-            &placeholder_ids,
-            &em_candidates,
-            &em_observations,
+        // Raw BSJ read total of the locus feeds the switching gate inside the
+        // core; with one sample the gate can never fire, but the evidence view
+        // stays semantically identical to a one-sample cohort bin.
+        let total_reads = circ.junction_read_count;
+        let evidence = CohortBinEvidence::single_sample(observations, total_reads);
+        // Same pseudo-all enumeration, EM, zero-usage filter, rank numbering
+        // and `bsj_reads` reporting as the cohort loop (the single sample is
+        // the n=1 instance of the cohort protocol, docs/07 section 12.7/12.8).
+        let output = assemble_cohort_locus(
+            idx,
+            circ,
+            &evidence,
+            &support_bundle,
+            &sample_id,
+            annotation,
             &em_params,
-            200,
-            1e-9,
+            // `None`: the locus profile is cohort phase-3-only (bin-level
+            // slow-locus diagnosis). This single-sample path has no bin
+            // concept, so it stays zero-overhead with no log surface.
+            None,
         );
-        // Filter EM-zero candidates BEFORE numbering (user contract): a
-        // candidate with no expected BSJ read mass is not numbered, not
-        // written to GTF/FASTA/usage, and cannot shift iso1/iso2 naming of
-        // the expressed isoforms. Filtering first also removes the duplicate
-        // structures the old post-hoc numbering kept alive.
-        // The threshold matches the 4-decimal usage display so a kept
-        // candidate always prints a nonzero usage row.
-        let kept: Vec<usize> = (0..n)
-            .filter(|&i| em_usage_prints_nonzero(result.usage[i]))
-            .collect();
-        if kept.is_empty() {
+        let Some(usage_entry) = output.usage_entry else {
+            if output.candidate_count > 0 && observations.is_empty() {
+                na_loci += 1;
+            }
             continue;
-        }
+        };
         loci_quantified += 1;
-        if kept.len() > 1 {
+        if usage_entry.isoform_ids.len() > 1 {
             multi_iso_loci += 1;
         }
-        // Rank expressed candidates by expected BSJ reads (descending), ties
-        // by structure key - the same rule the cohort writers use.
-        let mut order: Vec<usize> = kept;
-        order.sort_by(|&a, &b| {
-            result.expected_reads[b]
-                .partial_cmp(&result.expected_reads[a])
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| {
-                    major_isoform_structure_key(&candidates[a])
-                        .cmp(&major_isoform_structure_key(&candidates[b]))
-                })
-        });
-        let mut usage_entries = Vec::with_capacity(order.len());
-        for (rank, &cidx) in order.iter().enumerate() {
-            let mut record = candidates[cidx].clone();
-            major_set_isoform_identity(&mut record, rank + 1);
-            record.sample_id = sample_id.clone();
-            // Mirror the cohort record fields: expected read mass doubles as
-            // the audit score so downstream review sees one consistent metric.
-            record.path_score = result.expected_reads[cidx];
-            record.cov = result.expected_reads[cidx];
-            record.bsj_reads = result.expected_reads[cidx].round().max(0.0) as usize;
-            usage_entries.push((record.isoform_id.clone(), result.usage[cidx]));
-            isoforms.push(record);
-        }
+        // Exactly one measured sample exists here (observations non-empty),
+        // so the single-sample usage sidecar is the locus row of that sample.
+        let (_, single_usage) = usage_entry
+            .per_sample_usage
+            .first()
+            .expect("a quantified single-sample locus carries its own usage row");
+        let usage_entries = usage_entry
+            .isoform_ids
+            .iter()
+            .cloned()
+            .zip(single_usage.iter().copied())
+            .collect();
         usage_rows.push((circ.id.clone(), usage_entries));
+        isoforms.extend(output.records);
     }
-    // Cohort-identical output ordering with the numeric-aware chromosome key
-    // (chr1..chr22, X/Y/M, then scaffolds) used by `.out` and the cohort
-    // matrices: raw string order would put `GL000008.2` before `chr1` and
-    // `chr10` before `chr2`, so isoform rows would not line up with the rest
-    // of the output suite.
+    // Cohort-identical output ordering with the human-readable chromosome key
+    // (digit-led, `chr*` letter-led, then unprefixed scaffolds) used by `.out`
+    // and the cohort matrices: raw string order would put `GL000008.2` before
+    // `chr1` and `chr10` before `chr2`, so isoform rows would not line up with
+    // the rest of the output suite.
     isoforms.sort_by(|a, b| {
-        cohort_chrom_sort_key(&a.chr)
-            .cmp(&cohort_chrom_sort_key(&b.chr))
+        compare_human_chrom(&a.chr, &b.chr)
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.circ_id.cmp(&b.circ_id))
@@ -12598,12 +12644,9 @@ fn build_major_isoforms_from_segments_file(
     // Locus-level Summary junction reads for the gene-level circRNA row.
     let mut locus_bsj_reads: HashMap<String, i64> = HashMap::new();
     for circ in circ_records {
-        locus_bsj_reads.insert(
-            circ.id.clone(),
-            circ.junction_read_count.parse::<i64>().unwrap_or(0),
-        );
+        locus_bsj_reads.insert(circ.id.clone(), circ.junction_read_count as i64);
     }
-    write_major_isoform_gtf(
+    let gtf_staged = write_major_isoform_gtf_staged(
         &format!("{}.isoforms.gtf", out_prefix),
         &isoforms,
         &locus_bsj_reads,
@@ -12614,12 +12657,12 @@ fn build_major_isoforms_from_segments_file(
     // isoforms.mature.fa carries the mature subset (2026-11-27 ladder tiers 1-4)
     // functional annotation. Records are already filtered to expressed
     // candidates, so mature = structural confidence AND expression.
-    let _all_summary = write_all_isoform_fasta(
+    let (_all_summary, all_fa_staged) = write_all_isoform_fasta_staged(
         &format!("{}.isoforms.all.fa", out_prefix),
         &isoforms,
         reference,
     )?;
-    let mature_summary = write_major_isoform_fasta(
+    let (mature_summary, mature_fa_staged) = write_major_isoform_fasta_staged(
         &format!("{}.isoforms.mature.fa", out_prefix),
         &isoforms,
         reference,
@@ -12628,22 +12671,34 @@ fn build_major_isoforms_from_segments_file(
     // docs/07 section 12.8): one usage row per expressed isoform, written
     // from the in-memory EM result so numbering and usage stay in lockstep.
     let usage_path = format!("{}.isoforms.usage.tsv", out_prefix);
-    {
-        let mut writer = BufWriter::new(File::create(&usage_path)?);
+    let usage_staged = {
+        let mut writer = StagedOutputFile::create(&usage_path, 256 * 1024)?;
         writeln!(writer, "circRNA_id\tisoform_id\tusage")?;
         for (circ_id, entries) in &usage_rows {
             for (isoform_id, usage) in entries {
                 writeln!(writer, "{circ_id}\t{isoform_id}\t{usage:.4}")?;
             }
         }
-        writer.flush()?;
-    }
+        writer.finish_staged()?
+    };
     // BSJ-only review track (shared writer with ciri-assemble): refresh the
     // `.bedpe` written at .out time with locus-level BSJ arcs scored by EM
     // expected reads, so --continue and full runs end with the same protocol
     // as the cohort output. Internal junctions stay out of BEDPE on purpose:
     // they remain reviewable via `.segments.bam` and `.isoforms.gtf`.
-    write_isoform_bedpe(&format!("{}.bedpe", out_prefix), &isoforms)?;
+    let (_bedpe_rows, bedpe_staged) =
+        write_isoform_bedpe_staged(&format!("{}.bedpe", out_prefix), &isoforms)?;
+    // Publish all five isoform artifacts together only after every write has
+    // flushed and closed cleanly, preserving prior outputs on any mid-stage error.
+    for staged in [
+        gtf_staged,
+        all_fa_staged,
+        mature_fa_staged,
+        usage_staged,
+        bedpe_staged,
+    ] {
+        staged.commit()?;
+    }
     Ok(IsoformRunSummary {
         total_isoforms,
         circ_rnas,
@@ -12658,7 +12713,7 @@ fn build_major_isoforms_from_segments_file(
 /// Loads the matrix fields and circRNA records needed by cohort assembly.
 /// Per-sample matrix values keyed by circ id: the transient phase-C form
 /// between the `.out` re-read and the columnar conversion.
-type MajorCircSampleValues = HashMap<String, (f64, f64)>;
+type MajorCircSampleValues = HashMap<String, (u64, f64)>;
 
 /// Resolved `.out` column indexes (header-name based).
 struct MajorCircOutColumns {
@@ -12696,44 +12751,52 @@ fn major_circ_out_columns(header: &str, path: &str) -> Result<MajorCircOutColumn
 /// Parses one `.out` data row into its CircRecord plus numeric BSJ/ratio
 /// values. Shared by both `.out` passes so the cohort union (phase A) and the
 /// per-sample columnar values (phase C) see identical parsing.
+///
+/// `#junction_reads` is parsed strictly (see [`parse_junction_read_count`]);
+/// coordinate parse errors carry the file and row for the same reason.
+/// `junction_reads_ratio` keeps its historical lenient fallback: the ratio is
+/// display-only matrix data and was never gated, so changing a malformed
+/// cell from 0 into a hard error is out of scope here.
 fn major_circ_out_row(
     cols: &[&str],
     path: &str,
     line: &str,
     columns: &MajorCircOutColumns,
-) -> Result<(CircRecord, f64, f64)> {
+) -> Result<(CircRecord, u64, f64)> {
     let get = |i: usize| -> Result<&str> {
         cols.get(i)
             .copied()
             .ok_or_else(|| anyhow!("malformed circ row in {}: {}", path, line))
     };
+    let row_err = |error: std::num::ParseIntError| circ_row_error(error, path, line);
     let circ = CircRecord {
         id: get(columns.id)?.to_string(),
         chr: get(columns.chr)?.to_string(),
-        start: get(columns.start)?.parse::<i32>()?,
-        end: get(columns.end)?.parse::<i32>()?,
-        junction_read_count: get(columns.junc_count)?.to_string(),
+        start: get(columns.start)?.parse::<i32>().map_err(row_err)?,
+        end: get(columns.end)?.parse::<i32>().map_err(row_err)?,
+        junction_read_count: parse_junction_read_count(get(columns.junc_count)?, path, line)?,
         gene_id: get(columns.gene)?.to_string(),
         strand: get(columns.strand)?.to_string(),
     };
-    let bsj_reads = get(columns.junc_count)?.parse::<f64>().unwrap_or(0.0);
     let junction_ratio = get(columns.ratio)?.parse::<f64>().unwrap_or(0.0);
+    let bsj_reads = circ.junction_read_count;
     Ok((circ, bsj_reads, junction_ratio))
 }
 
 /// Loads one sample's matrix-ready circRNA values (phase C of the two-pass
-/// `.out` read). The returned records vector is legacy compatibility (the
-/// cohort union no longer reads it); the values map feeds the columnar
-/// conversion at the call site.
-fn load_major_circ_sample_values(path: &str) -> Result<(Vec<CircRecord>, MajorCircSampleValues)> {
+/// `.out` read). The cohort union was fixed in phase B, so this pass only
+/// needs the `circ_id -> (bsj_reads, junction_ratio)` map that feeds the
+/// columnar conversion at the call site; circRNA records are not retained.
+fn load_major_circ_sample_values(path: &str) -> Result<MajorCircSampleValues> {
     let file = File::open(path).with_context(|| format!("open circ table {}", path))?;
-    let mut lines = BufReader::new(file).lines();
+    // 1 MiB fills: pass C reads every sample `.out` once; the default 8 KiB
+    // fills cost ~160 reads per sample (see `COHORT_TEXT_READ_BUFFER_BYTES`).
+    let mut lines = BufReader::with_capacity(COHORT_TEXT_READ_BUFFER_BYTES, file).lines();
     let header = lines
         .next()
         .transpose()?
         .ok_or_else(|| anyhow!("empty circ table: {}", path))?;
     let columns = major_circ_out_columns(&header, path)?;
-    let mut records = Vec::new();
     let mut values = HashMap::new();
     for line in lines {
         let line = line?;
@@ -12743,19 +12806,10 @@ fn load_major_circ_sample_values(path: &str) -> Result<(Vec<CircRecord>, MajorCi
         let cols: Vec<&str> = line.split('\t').collect();
         let (circ, bsj_reads, junction_ratio) = major_circ_out_row(&cols, path, &line, &columns)?;
         values.insert(circ.id.clone(), (bsj_reads, junction_ratio));
-        records.push(circ);
     }
-    Ok((records, values))
+    Ok(values)
 }
 
-/// Collects the support maps used by the major-isoform graph builder.
-///
-/// The returned bundle is keyed by indexes into `circ_records`, so callers
-/// decide the assignment universe by what they pass in. The single-sample
-/// path passes its own `.out` circRNAs; cohort ingest passes the cohort
-/// circRNA set (the union of every sample `.out`) precisely so backward and
-/// outward rows from samples that did not call a locus in their own `.out`
-/// still contribute structural evidence to that locus (user fix, 2026-11-29).
 /// Evidence tier of one `.segments` row (cohort accumulator input).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MajorEvidenceTier {
@@ -12765,8 +12819,8 @@ enum MajorEvidenceTier {
 }
 
 impl MajorEvidenceTier {
-    /// Maps the row `type` string; unknown tiers never reach the accumulators
-    /// (the caller skips them before calling `absorb`).
+    /// Maps the row `type` string; unknown tiers are rejected by
+    /// [`parse_major_segments_data_row`] before reaching the accumulators.
     fn from_type_name(type_name: &str) -> Option<Self> {
         match type_name {
             "bsj" => Some(Self::Bsj),
@@ -13005,6 +13059,14 @@ fn major_row_link_set(
         .collect()
 }
 
+/// Collects the support maps used by the major-isoform graph builder.
+///
+/// The returned bundle is keyed by indexes into `circ_records`, so callers
+/// decide the assignment universe by what they pass in. The single-sample
+/// path passes its own `.out` circRNAs; cohort ingest passes the cohort
+/// circRNA set (the union of every sample `.out`) precisely so backward and
+/// outward rows from samples that did not call a locus in their own `.out`
+/// still contribute structural evidence to that locus (user fix, 2026-11-29).
 fn collect_major_isoform_support(
     circ_records: &[CircRecord],
     circ_lookup: &MajorCircLookup,
@@ -13020,18 +13082,20 @@ fn collect_major_isoform_support(
         .transpose()?
         .ok_or_else(|| anyhow!("empty segments file: {}", segments_path))?;
     let columns = major_segments_columns(&header, segments_path)?;
-    for line_result in lines {
+    for (idx, line_result) in lines.enumerate() {
         let line = line_result?;
         if line.trim().is_empty() {
             continue;
         }
+        let line_no = idx + 2;
         let cols: Vec<&str> = line.split('\t').collect();
-        let Some(row) = major_segment_row(&cols, columns) else {
-            continue;
-        };
-        let Some(tier) = MajorEvidenceTier::from_type_name(row.type_name) else {
-            continue;
-        };
+        let (row, tier) = parse_major_segments_data_row(
+            &cols,
+            columns,
+            &circ_lookup.circ_by_id,
+            segments_path,
+            line_no,
+        )?;
         let assignments = assign_major_circs_from_segments(
             row.type_name,
             row.circ_id,
@@ -13124,20 +13188,77 @@ pub(crate) fn major_segments_columns(header: &str, path: &str) -> Result<MajorSe
     })
 }
 
-/// Projects a parsed column slice into the fields needed for graph building.
-pub(crate) fn major_segment_row<'a>(
+/// Validates and projects one non-empty `<prefix>.segments` data row.
+///
+/// Shared by single-sample (`ciri` / `--continue`) and cohort (`ciri-assemble`)
+/// isoform evidence loading so corrupt checkpoints, truncated rows, unknown
+/// `type` tags, unparseable coordinates, or `bsj` rows whose `circ_id` is
+/// absent from the companion `.out` catalog fail with a located error instead
+/// of being silently dropped. `backward` and `outward` rows carry
+/// `circ_id = NA` by design and are matched to circRNAs by coordinates rather
+/// than ID.
+fn parse_major_segments_data_row<'a>(
     cols: &'a [&'a str],
     indexes: MajorSegmentsColumns,
-) -> Option<MajorSegmentRow<'a>> {
-    Some(MajorSegmentRow {
-        type_name: cols.get(indexes.type_name)?,
-        circ_id: cols.get(indexes.circ_id)?,
-        chrom: cols.get(indexes.chrom)?,
-        start: cols.get(indexes.start)?,
-        end: cols.get(indexes.end)?,
-        r1_segments: cols.get(indexes.r1_segments)?,
-        r2_segments: cols.get(indexes.r2_segments)?,
-    })
+    circ_by_id: &HashMap<&str, usize>,
+    path: &str,
+    line_no: usize,
+) -> Result<(MajorSegmentRow<'a>, MajorEvidenceTier)> {
+    let field = |index: usize, name: &str| -> Result<&'a str> {
+        cols.get(index).copied().ok_or_else(|| {
+            anyhow!(
+                "{}:{} truncated .segments row: missing `{}` column (found {} columns)",
+                path,
+                line_no,
+                name,
+                cols.len()
+            )
+        })
+    };
+    let row = MajorSegmentRow {
+        type_name: field(indexes.type_name, "type")?,
+        circ_id: field(indexes.circ_id, "circ_id")?,
+        chrom: field(indexes.chrom, "chrom")?,
+        start: field(indexes.start, "start")?,
+        end: field(indexes.end, "end")?,
+        r1_segments: field(indexes.r1_segments, "r1_segments")?,
+        r2_segments: field(indexes.r2_segments, "r2_segments")?,
+    };
+    let Some(tier) = MajorEvidenceTier::from_type_name(row.type_name) else {
+        bail!(
+            "{}:{} invalid .segments row type {:?} (expected bsj, backward, or outward); \
+             regenerate .segments from the alignment before re-running",
+            path,
+            line_no,
+            row.type_name
+        );
+    };
+    if row.start.parse::<i32>().is_err() {
+        bail!(
+            "{}:{} invalid .segments `start` coordinate {:?}",
+            path,
+            line_no,
+            row.start
+        );
+    }
+    if row.end.parse::<i32>().is_err() {
+        bail!(
+            "{}:{} invalid .segments `end` coordinate {:?}",
+            path,
+            line_no,
+            row.end
+        );
+    }
+    if tier == MajorEvidenceTier::Bsj && !circ_by_id.contains_key(row.circ_id) {
+        bail!(
+            "{}:{} bsj row references circ_id {:?} which is absent from the companion .out catalog \
+             (.segments and .out may come from different runs; regenerate both together)",
+            path,
+            line_no,
+            row.circ_id
+        );
+    }
+    Ok((row, tier))
 }
 
 /// Builds a start-sorted exact circRNA span index for non-BSJ row assignment.
@@ -13533,6 +13654,244 @@ fn major_union_chain_edges(
     major_union_chain(seed_edges, phase_edges)
 }
 
+/// Per-locus read-span lookup index for major-isoform assembly (F1a,
+/// 2026-12-16; design and profiling evidence in `docs/03` "F1 单 locus
+/// straggler 算法修复").
+///
+/// Why: the former slice-based helpers re-collected and re-sorted the full
+/// `span_support` list for *every* exon of *every* candidate chain
+/// (`major_exon_covered_bases` alone was called 3x per exon per chain via
+/// `covered_len` / `major_segment_coverage_pct` / `major_exon_coverage_fractions`,
+/// plus `major_high_conf_spans_cover_block` per block and
+/// `major_edge_has_high_conf_exclusion` per annotation edge). On the 5086-sample
+/// cohort's dense loci (`|span_support|` ~1e5-1e6, ~100-128 chains) that made
+/// `select_pseudo_all_candidates` a single-thread 220 s straggler, 63% of it
+/// in the collect + quicksort pairs. This index builds each derived interval
+/// structure once per locus and answers the per-exon / per-block / per-edge
+/// queries by binary search.
+///
+/// Construction and equivalence per field (every query below is byte-identical
+/// to the slice implementation it replaces, `*_reference` copies live under
+/// `#[cfg(test)]`):
+///
+/// - `detected`: spans with `weight = bsj + backward + outward > 0.0`, sorted
+///   by `(start, end)` and merged with the same adjacency rule as the old
+///   `major_exon_covered_bases` open-interval walk (`start <= open_end + 1`).
+///   `covered_bases(exon)` clips merged intervals against the exon and sums
+///   lengths as i64. Clip distributes over the union and adjacency-merging
+///   touching spans never changes the union, so the integer sum is identical.
+/// - `high_conf_tiling`: spans with `max_bsj_backward >=
+///   MAJOR_MIN_MATURE_LINK_SUPPORT`, sorted and merged with the original
+///   accumulated expression `start <= last.1 + MIN_INTRON` (unclipped).
+///   `cover_block` reproduces the old clip-then-merge-then-walk exactly: the
+///   walk can never step over a merged-interval gap (>= MIN_INTRON >= 1), so
+///   it succeeds iff the merged interval containing `block_start` reaches
+///   `block_end` — which holds iff (i) that interval contains both block ends
+///   and (ii) `block_start` and `block_end` are each covered by an actual span
+///   of that interval. The two endpoint tests run on the global
+///   start-sorted + prefix-max-end arrays: spans of earlier intervals end
+///   before this interval starts and spans of later intervals start after
+///   `block_end`, so the prefix maxima can only be set by this interval's
+///   spans. (Note the plain containment test alone is NOT equivalent — a
+///   merged interval can bridge into `block_end` through a span that starts
+///   past `block_end`, which the clipped walk never sees; the endpoint
+///   coverage checks are what exclude that case.)
+/// - `high_conf_start` / `high_conf_max_end`: raw high-confidence spans
+///   sorted by start with a running prefix maximum of ends. `excludes(L, R)`
+///   = "last span with `start <= L` has prefix-max end >= R", which is
+///   exactly the old `any(span.start <= L && span.end >= R)`.
+/// - `proven`: high-confidence spans clipped to `[circ_start, circ_end]`,
+///   sorted, overlap-merged (`start <= last.1`) — the chain-independent
+///   prefix of `major_restore_read_proven_bases`, prebuilt once because it
+///   only depends on the circ bounds. The blockers half of that function
+///   stays chain-dependent and untouched.
+///
+/// `spans` keeps the original input order solely for `major_exon_support`,
+/// whose float summation order is part of the output contract and must keep
+/// its linear sweep.
+struct MajorSpanIndex<'a> {
+    /// Original span order; consumed only by the order-sensitive
+    /// `major_exon_support` sum.
+    spans: &'a [MajorAlignedSpan],
+    /// Weight > 0 spans, sorted + adjacency-merged (`start <= end + 1`).
+    detected: Vec<(i32, i32)>,
+    /// High-confidence spans, sorted + merged with `start <= last.1 +
+    /// MIN_INTRON` (accumulated end, unclipped).
+    high_conf_tiling: Vec<(i32, i32)>,
+    /// High-confidence spans sorted by start (raw coordinates).
+    high_conf_start: Vec<i32>,
+    /// `high_conf_max_end[i] = max(end[0..=i])` aligned to `high_conf_start`.
+    high_conf_max_end: Vec<i32>,
+    /// High-confidence spans clipped to the circ bounds and overlap-merged;
+    /// the read-proven restore input (chain-independent).
+    proven: Vec<(i32, i32)>,
+}
+
+impl<'a> MajorSpanIndex<'a> {
+    /// Builds all derived interval structures in one pass over `spans`.
+    fn new(circ_start: i32, circ_end: i32, spans: &'a [MajorAlignedSpan]) -> Self {
+        // Detected (weight > 0) spans: identical filter + sort + adjacency
+        // merge as the old per-exon `major_exon_covered_bases`, done once.
+        let mut detected: Vec<(i32, i32)> = spans
+            .iter()
+            .filter(|span| span.bsj + span.backward + span.outward > 0.0)
+            .map(|span| (span.start, span.end))
+            .collect();
+        detected.sort_unstable();
+        let detected = merge_adjacent_intervals(detected, 1);
+
+        // High-confidence spans: one sort feeds both the merged tiling
+        // structure and the prefix-max exclusion structure.
+        let mut high_conf: Vec<(i32, i32)> = spans
+            .iter()
+            .filter(|span| span.max_bsj_backward >= MAJOR_MIN_MATURE_LINK_SUPPORT)
+            .map(|span| (span.start, span.end))
+            .collect();
+        high_conf.sort_unstable();
+        let mut high_conf_start = Vec::with_capacity(high_conf.len());
+        let mut high_conf_max_end = Vec::with_capacity(high_conf.len());
+        let mut running_max_end = i32::MIN;
+        for (start, end) in &high_conf {
+            high_conf_start.push(*start);
+            running_max_end = running_max_end.max(*end);
+            high_conf_max_end.push(running_max_end);
+        }
+        let high_conf_tiling = merge_adjacent_intervals(high_conf, MIN_INTRON);
+
+        // Read-proven spans (chain-independent restore input): the exact
+        // clip + overlap merge the slice-based restore used to rebuild for
+        // every chain.
+        let proven = clip_and_merge_intervals(circ_start, circ_end, spans);
+
+        Self {
+            spans,
+            detected,
+            high_conf_tiling,
+            high_conf_start,
+            high_conf_max_end,
+            proven,
+        }
+    }
+
+    /// Detected bases inside `[exon_start, exon_end]` (byte-identical to the
+    /// former `major_exon_covered_bases` slice scan).
+    fn covered_bases(&self, exon_start: i32, exon_end: i32) -> f64 {
+        if exon_start > exon_end {
+            // The slice version clipped every span to the degenerate interval
+            // and clipped everything away, so the sum stayed 0.
+            return 0.0;
+        }
+        // Merged detected intervals are disjoint with gaps >= 2, so scan from
+        // the first interval that can reach the exon and stop at the first
+        // one past it.
+        let first = self.detected.partition_point(|&(_, end)| end < exon_start);
+        let mut covered = 0i64;
+        for &(start, end) in &self.detected[first..] {
+            if start > exon_end {
+                break;
+            }
+            let s = start.max(exon_start);
+            let e = end.min(exon_end);
+            covered += (e - s + 1) as i64;
+        }
+        covered as f64
+    }
+
+    /// Whether high-confidence spans tile `[block_start, block_end]`
+    /// (byte-identical to the former `major_high_conf_spans_cover_block`).
+    ///
+    /// See the struct docs for why the containment + endpoint-coverage
+    /// formulation equals the old clip-merge-walk.
+    fn cover_block(&self, block_start: i32, block_end: i32) -> bool {
+        if block_start > block_end {
+            // Degenerate block: the old clip dropped every span, so the walk
+            // never started and returned false.
+            return false;
+        }
+        // The tiling interval that could own the block start.
+        let pos = self
+            .high_conf_tiling
+            .partition_point(|&(start, _)| start <= block_start);
+        if pos == 0 {
+            return false;
+        }
+        let (_, interval_end) = self.high_conf_tiling[pos - 1];
+        if interval_end < block_end {
+            return false;
+        }
+        // `block_start` must sit inside an actual span (the old walk required
+        // the first clipped span to start exactly at `block_start`), and
+        // `block_end` must be covered too (only spans intersecting the block
+        // can end the walk at or past `block_end`).
+        self.coordinate_covered(block_start) && self.coordinate_covered(block_end)
+    }
+
+    /// Whether any high-confidence span covers one coordinate.
+    ///
+    /// Prefix-max lookup over start-sorted spans: every span with
+    /// `start <= x` is a prefix of the sorted list, and one of them covers
+    /// `x` iff the prefix maximum end reaches `x`.
+    fn coordinate_covered(&self, x: i32) -> bool {
+        let count = self.high_conf_start.partition_point(|&start| start <= x);
+        count > 0 && self.high_conf_max_end[count - 1] >= x
+    }
+
+    /// Whether one splice edge is excluded by a high-confidence continuous
+    /// alignment (byte-identical to the former
+    /// `major_edge_has_high_conf_exclusion`).
+    fn edge_excluded(&self, edge: MajorEdge) -> bool {
+        let left_anchor_start = edge.donor_end - MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR + 1;
+        let right_anchor_end = edge.acceptor_start + MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR - 1;
+        // `partition_point` on the start-sorted spans = the old
+        // `span.start <= left && span.end >= right` scan: the prefix maximum
+        // over all spans starting at or left of the anchor equals the max end
+        // of any covering span.
+        let count = self
+            .high_conf_start
+            .partition_point(|&start| start <= left_anchor_start);
+        count > 0 && self.high_conf_max_end[count - 1] >= right_anchor_end
+    }
+}
+
+/// Sorts-and-merges helper shared by `MajorSpanIndex` construction.
+///
+/// `input` must already be sorted by `(start, end)`. Adjacent runs merge while
+/// `next.start <= last.end + max_gap` — the exact accumulated rule the slice
+/// implementations used (`+ 1` for detected coverage, `+ MIN_INTRON` for
+/// high-confidence tiling, and the overlap-only `+ 0` variant via
+/// `clip_and_merge_intervals`).
+fn merge_adjacent_intervals(input: Vec<(i32, i32)>, max_gap: i32) -> Vec<(i32, i32)> {
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(input.len());
+    for (start, end) in input {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 + max_gap => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Clips high-confidence spans to `[circ_start, circ_end]` and merges the
+/// overlapping pieces (`start <= last.1`, no adjacency extension) — the exact
+/// `proven` prebuild of `major_restore_read_proven_bases`.
+fn clip_and_merge_intervals(
+    circ_start: i32,
+    circ_end: i32,
+    spans: &[MajorAlignedSpan],
+) -> Vec<(i32, i32)> {
+    let mut clipped: Vec<(i32, i32)> = spans
+        .iter()
+        .filter(|span| span.max_bsj_backward >= MAJOR_MIN_MATURE_LINK_SUPPORT)
+        .filter_map(|span| {
+            let start = span.start.max(circ_start);
+            let end = span.end.min(circ_end);
+            (start <= end).then_some((start, end))
+        })
+        .collect();
+    clipped.sort_unstable();
+    merge_adjacent_intervals(clipped, 0)
+}
+
 fn select_major_isoform(
     circ: &CircRecord,
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
@@ -13543,47 +13902,48 @@ fn select_major_isoform(
     annotation: Option<&Annotation>,
 ) -> MajorIsoformRecord {
     let union_edges = major_union_chain_edges(circ, support);
+    // F1a (docs/03 "F1 单 locus straggler 算法修复"): the span index and the
+    // chain-independent annotation projection are per-locus state; building
+    // them once here keeps the single-selected-path call byte-identical to
+    // the pre-index behavior while the cohort pseudo-all loop reuses the
+    // same construction pattern across its chains.
+    let index = MajorSpanIndex::new(circ.start, circ.end, span_support);
+    let annotation_exons =
+        major_projection_annotation_exons_for_circ(circ, annotation, span_support);
     let mut record = major_isoform_from_edges(
         circ,
         &union_edges,
         support,
         link_support,
         link_exclusion,
-        span_support,
+        &index,
+        &annotation_exons,
         sample_id,
-        annotation,
     );
     major_set_isoform_identity(&mut record, 1);
     record
 }
 
-/// Selects high-confidence minor isoform chains for one circRNA locus.
-///
-/// Multi-isoform loci (e.g. CIRI-long loci with alternative splicing) carry a
-/// second chain whose read evidence sits alongside the major chain's, but the
-/// single-major output contract drops it. A minor chain is emitted only when:
-/// 1. every edge has direct BSJ/backward read-chain support (>= 1 read chain,
-///    no annotation-only or forward-only edges);
-/// 2. every adjacent junction link — including the implicit BSJ links at the
-///    locus ends — is phased by read chains under the same mature rule;
-/// 3. no adjacent link is contradicted by junction-exclusive evidence.
-///
-/// Chains failing these precision gates are not emitted as minor isoforms.
-///
 /// Builds one isoform record from an already selected internal-edge chain.
+///
+/// F1a (2026-12-16): span-derived queries go through the per-locus
+/// [`MajorSpanIndex`] instead of rescanning `span_support`, and the
+/// chain-independent annotation projection is passed in by the caller so the
+/// pseudo-all chain loop does not recompute it per chain. Both hoists are
+/// pure refactorings: every downstream helper returns byte-identical results
+/// (equivalence proofs in the `MajorSpanIndex` docs; the annotation call is
+/// a pure function of `(circ, annotation, span_support)`).
 fn major_isoform_from_edges(
     circ: &CircRecord,
     union_edges: &[MajorEdge],
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
     link_support: &HashMap<MajorJunctionLink, MajorLinkSupport>,
     link_exclusion: &HashMap<MajorJunctionLink, MajorLinkSupport>,
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
+    annotation_exons: &[(i32, i32)],
     sample_id: &str,
-    annotation: Option<&Annotation>,
 ) -> MajorIsoformRecord {
     let strand = major_isoform_strand(circ, union_edges);
-    let annotation_exons =
-        major_projection_annotation_exons_for_circ(circ, annotation, span_support);
     let chain_is_phased =
         major_chain_has_adjacent_link_support(union_edges, link_support, link_exclusion);
     let exon_build = major_exons_from_edges(
@@ -13591,11 +13951,11 @@ fn major_isoform_from_edges(
         circ.end,
         strand,
         union_edges,
-        &annotation_exons,
+        annotation_exons,
         support,
         link_support,
         link_exclusion,
-        span_support,
+        index,
         chain_is_phased,
     );
     // Legacy origin (structure-source only); kept as the old-estimate marker
@@ -13639,13 +13999,17 @@ fn major_isoform_from_edges(
     // full padded length.
     let covered_len: i64 = exons
         .iter()
-        .map(|&(start, end)| major_exon_covered_bases(start, end, span_support) as i64)
+        .map(|&(start, end)| index.covered_bases(start, end) as i64)
         .sum();
-    let path_score: f64 = union_edges
-        .iter()
-        .filter_map(|edge| support.get(edge))
-        .map(major_edge_weight)
-        .sum();
+    // Positive-zero start (see `sum_nonneg_f64`): a single-exon isoform has
+    // no internal edge, and an empty `Iterator::sum` would fold into `-0.0`,
+    // which the GTF/TSV writers print as `weight "-0.000"`.
+    let path_score: f64 = sum_nonneg_f64(
+        union_edges
+            .iter()
+            .filter_map(|edge| support.get(edge))
+            .map(major_edge_weight),
+    );
     let cov = union_edges
         .iter()
         .filter_map(|edge| support.get(edge))
@@ -13653,11 +14017,11 @@ fn major_isoform_from_edges(
         .fold(None, |best: Option<f64>, value| {
             Some(best.map_or(value, |current| current.min(value)))
         })
-        .unwrap_or_else(|| circ.junction_read_count.parse::<usize>().unwrap_or(0) as f64);
-    let segment_coverage_pct = major_segment_coverage_pct(&exons, span_support);
+        .unwrap_or(circ.junction_read_count as f64);
+    let segment_coverage_pct = major_segment_coverage_pct(&exons, index);
     let low_coverage_long_exon = isoform_origin_old == "estimate"
         && segment_coverage_pct < MAJOR_ESTIMATE_MID_COVERAGE_PCT
-        && major_has_unannotated_long_exon(&exons, &annotation_exons);
+        && major_has_unannotated_long_exon(&exons, annotation_exons);
     if low_coverage_long_exon {
         major_append_estimate_reason(
             &mut estimate_reason,
@@ -13727,13 +14091,13 @@ fn major_isoform_from_edges(
     // boundaries classify each side over {bsj, junc, ref, open}, and the
     // class is the worst-first audit label. Output-only: none of these feed
     // back into tier/type decisions.
-    let exon_covs = major_exon_coverage_fractions(&exons, span_support);
+    let exon_covs = major_exon_coverage_fractions(&exons, index);
     let boundary_sides = major_exon_boundary_sides(
         &exons,
         circ.start,
         circ.end,
         support,
-        &annotation_exons,
+        annotation_exons,
         padded_first,
         padded_last,
     );
@@ -13746,7 +14110,7 @@ fn major_isoform_from_edges(
                 .get(i)
                 .copied()
                 .unwrap_or((Side::Pad, Side::Pad));
-            let tiled = major_high_conf_spans_cover_block(start, end, span_support);
+            let tiled = major_high_conf_spans_cover_block(start, end, index);
             major_exon_class(exon_support.get(i).copied().unwrap_or(0.0), tiled, boundary)
                 .to_string()
         })
@@ -13769,10 +14133,9 @@ fn major_isoform_from_edges(
         cov,
         segment_coverage_pct,
         path_score,
-        bsj_reads: circ.junction_read_count.parse::<usize>().unwrap_or(0),
+        bsj_reads: circ.junction_read_count as usize,
         isoform_len,
         isoform_rank: 0,
-        isoform_class: "candidate".to_string(),
         isoform_origin,
         maturity_tier,
         evidence,
@@ -13784,10 +14147,9 @@ fn major_isoform_from_edges(
     }
 }
 
-/// Assigns stable user-facing rank, class, and ID after candidate sorting.
+/// Assigns stable user-facing rank and isoform ID after candidate sorting.
 fn major_set_isoform_identity(record: &mut MajorIsoformRecord, rank: usize) {
     record.isoform_rank = rank;
-    record.isoform_class = "major".to_string();
     record.isoform_id = format!("{}.iso{}", record.circ_id, rank);
 }
 
@@ -14309,7 +14671,7 @@ fn major_exons_from_edges(
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
     link_support: &HashMap<MajorJunctionLink, MajorLinkSupport>,
     link_exclusion: &HashMap<MajorJunctionLink, MajorLinkSupport>,
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
     chain_is_phased: bool,
 ) -> MajorExonBuild {
     let mut exons = Vec::with_capacity(edges.len() + 1);
@@ -14331,7 +14693,7 @@ fn major_exons_from_edges(
                 false,
                 annotation_exons,
                 support,
-                span_support,
+                index,
             );
             projected_long_block |= status.projected;
             unresolved_long_block |= status.unresolved;
@@ -14350,7 +14712,7 @@ fn major_exons_from_edges(
             is_single_exon_path,
             annotation_exons,
             support,
-            span_support,
+            index,
         );
         projected_long_block |= status.projected;
         unresolved_long_block |= status.unresolved;
@@ -14365,10 +14727,16 @@ fn major_exons_from_edges(
     // circular read coverage. Restore the read-proven remainder so the
     // emitted chain is always a superset of BSJ/backward contiguous spans;
     // see the helper doc for the contiguity and conflict rules.
+    // F1a: `proven` is the per-locus prebuilt slice (`MajorSpanIndex::proven`);
+    // the restore core itself is unchanged and chain-dependent only through
+    // `exons` / `edges`.
     let restored_read_proven =
-        major_restore_read_proven_bases(&mut exons, circ_start, circ_end, edges, span_support);
+        major_restore_read_proven_bases(&mut exons, circ_start, circ_end, edges, &index.proven);
     major_normalize_exons(&mut exons);
-    let exon_support = major_exon_support(&exons, span_support);
+    // `major_exon_support` keeps its original slice signature because its
+    // float summation order over the raw span order is part of the output
+    // contract (never index-merged).
+    let exon_support = major_exon_support(&exons, index.spans);
     // Short-isoform fix 2 (2026-11-26): quantify how many block boundaries in
     // the final chain (including restore-inserted pieces) lack circular
     // junction evidence. Audit-only; see the helper doc.
@@ -14419,40 +14787,30 @@ fn major_exons_from_edges(
 /// record still grades as mature tier 2 (every junction proven) or tier 3
 /// (unproven far-side connections) when the mature gate passes; it can never
 /// fall back to tier 1 just because the bases happen to be phased elsewhere.
+///
+/// F1a (2026-12-16): `proven` is the caller-prebuilt high-confidence clip +
+/// overlap merge (`MajorSpanIndex::proven`), chain-independent and built once
+/// per locus; the `#[cfg(test)]` reference
+/// `major_restore_read_proven_bases_reference` rebuilds it from the span
+/// slice and feeds this same core, so the restore verdict and the emitted
+/// exon chain stay byte-identical to the pre-index behavior.
 fn major_restore_read_proven_bases(
     exons: &mut Vec<(i32, i32)>,
     circ_start: i32,
     circ_end: i32,
     edges: &[MajorEdge],
-    span_support: &[MajorAlignedSpan],
+    proven: &[(i32, i32)],
 ) -> bool {
     if circ_start > circ_end {
         return false;
     }
-    // Raw (unmerged) high-confidence circular spans: the same membership as
-    // estimate anchors, but contiguous coverage only -- no gap merge.
-    let mut proven: Vec<(i32, i32)> = span_support
-        .iter()
-        .filter(|span| span.max_bsj_backward >= MAJOR_MIN_MATURE_LINK_SUPPORT)
-        .filter_map(|span| {
-            let start = span.start.max(circ_start);
-            let end = span.end.min(circ_end);
-            (start <= end).then_some((start, end))
-        })
-        .collect();
+    // F1a: the high-confidence clip + overlap merge only depends on the circ
+    // bounds, so it is prebuilt once per locus in `MajorSpanIndex::proven`
+    // instead of per chain (hot on 5086-sample dense loci, where this
+    // function runs once per candidate chain). The blockers half below stays
+    // chain-dependent and is untouched.
     if proven.is_empty() {
         return false;
-    }
-    proven.sort_unstable();
-    let mut proven_merged: Vec<(i32, i32)> = Vec::with_capacity(proven.len());
-    for (start, end) in proven {
-        if let Some(last) = proven_merged.last_mut() {
-            if start <= last.1 {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        proven_merged.push((start, end));
     }
     // Introns implied by the selected chain stay spliced even when some read
     // spans across them; junction-specific evidence outranks coverage.
@@ -14476,7 +14834,7 @@ fn major_restore_read_proven_bases(
         blockers_merged.push((start, end));
     }
     let mut uncovered: Vec<(i32, i32)> = Vec::new();
-    'proven: for (start, end) in proven_merged {
+    'proven: for &(start, end) in proven.iter() {
         let mut cursor = start;
         for &(blocker_start, blocker_end) in &blockers_merged {
             if blocker_end < cursor {
@@ -14527,6 +14885,19 @@ fn major_normalize_exons(exons: &mut Vec<(i32, i32)>) {
     *exons = normalized;
 }
 
+/// Sums non-negative `f64` weights starting from `+0.0`.
+///
+/// `Iterator::sum::<f64>()` folds from `-0.0`, so an empty iterator (an
+/// isoform without internal edges, an exon without any overlapping read
+/// span) yields `-0.0` and the writers emit `-0.000` / `-0.0`. Starting from
+/// `+0.0` leaves every non-zero sum unchanged and keeps the zero positive.
+fn sum_nonneg_f64<I>(weights: I) -> f64
+where
+    I: IntoIterator<Item = f64>,
+{
+    weights.into_iter().fold(0.0, |acc, weight| acc + weight)
+}
+
 /// Computes per-exon read-evidence weight from the locus span list.
 ///
 /// Each aligned span contributes its assignment weight once when it overlaps
@@ -14534,15 +14905,20 @@ fn major_normalize_exons(exons: &mut Vec<(i32, i32)>) {
 /// segments can touch the same exon once per segment) is a close read-count
 /// proxy because chains carry disjoint intervals; fractional weights come
 /// from multi-assignment reads.
+///
+/// An exon without any overlapping span keeps `+0.0` (`sum_nonneg_f64`
+/// starts from a positive zero) so the `exon_reads` attribute prints `0.0`
+/// rather than `-0.0`.
 fn major_exon_support(exons: &[(i32, i32)], span_support: &[MajorAlignedSpan]) -> Vec<f64> {
     exons
         .iter()
         .map(|&(start, end)| {
-            span_support
-                .iter()
-                .filter(|span| span.start <= end && span.end >= start)
-                .map(|span| span.bsj + span.backward + span.outward)
-                .sum()
+            sum_nonneg_f64(
+                span_support
+                    .iter()
+                    .filter(|span| span.start <= end && span.end >= start)
+                    .map(|span| span.bsj + span.backward + span.outward),
+            )
         })
         .collect()
 }
@@ -14730,7 +15106,7 @@ fn push_major_exon_block(
     is_single_exon_path: bool,
     annotation_exons: &[(i32, i32)],
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
 ) -> MajorBlockBuildStatus {
     let block_len = block_end - block_start + 1;
     let annotation_edges =
@@ -14741,11 +15117,11 @@ fn push_major_exon_block(
         strand,
         annotation_exons,
         support,
-        span_support,
+        index,
     );
     if is_single_exon_path && annotation_edges.is_empty() && candidate_edges.is_empty() {
         out.push((block_start, block_end));
-        if major_single_exon_block_has_mature_support(block_start, block_end, span_support) {
+        if major_single_exon_block_has_mature_support(block_start, block_end, index) {
             return MajorBlockBuildStatus::default();
         }
         return MajorBlockBuildStatus {
@@ -14770,13 +15146,13 @@ fn push_major_exon_block(
             block_end,
             &candidate_edges,
             annotation_exons,
-            span_support,
+            index,
         );
     }
     if !annotation_edges.is_empty() {
         out.push((block_start, block_end));
         let unresolved = block_len > MAJOR_MAX_UNSPLICED_EXON_LEN
-            && !major_high_conf_spans_cover_block(block_start, block_end, span_support);
+            && !major_high_conf_spans_cover_block(block_start, block_end, index);
         // Short-isoform fix 3 (2026-11-26): a block whose every base is
         // tiled by high-confidence BSJ/backward spans is directly
         // read-proven even when it exceeds the unspliced-exon cap; the
@@ -14792,7 +15168,7 @@ fn push_major_exon_block(
     if annotation_exons.is_empty() {
         out.push((block_start, block_end));
         let unresolved = block_len > MAJOR_MAX_UNSPLICED_EXON_LEN
-            && !major_high_conf_spans_cover_block(block_start, block_end, span_support);
+            && !major_high_conf_spans_cover_block(block_start, block_end, index);
         return MajorBlockBuildStatus {
             projected: false,
             unresolved,
@@ -14822,7 +15198,7 @@ fn push_major_exon_block(
         // exon was fully covered by BSJ reads but was still treated as
         // unresolved under the old zero-tolerance rule).
         // A fully tiled block is read-proven, not unexplainable.
-        let tiled = major_high_conf_spans_cover_block(block_start, block_end, span_support);
+        let tiled = major_high_conf_spans_cover_block(block_start, block_end, index);
         MajorBlockBuildStatus {
             projected: false,
             unresolved: !tiled,
@@ -14855,15 +15231,12 @@ fn major_infer_block_edges(
     strand: char,
     annotation_exons: &[(i32, i32)],
     support: &HashMap<MajorEdge, MajorEdgeSupport>,
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
 ) -> Vec<MajorEdge> {
     let mut weighted = Vec::new();
     let mut seen = HashSet::new();
-    // Circular-read edges keep priority: a block that already has BSJ/backward
-    // junction support must never be re-shaped by the forward junction tier,
-    // whose raw counts reflect host-gene linear splicing depth and would
-    // otherwise override weaker (but circular-specific) evidence.
-    let mut has_circular_edge = false;
+    // Circular-read edges (BSJ, backward, and qualified outward support) take
+    // priority over annotation-only edges inside an unphased block.
     for (&edge, counts) in support {
         if edge.donor_end >= block_start
             && edge.acceptor_start <= block_end
@@ -14873,22 +15246,6 @@ fn major_infer_block_edges(
             let weight = major_edge_weight(counts);
             if weight > 0.0 && seen.insert(edge) {
                 weighted.push((edge, weight));
-                has_circular_edge = true;
-            }
-        }
-    }
-    if !has_circular_edge {
-        // No circular-read junction inside this block: forward junction pairs
-        // replace annotation projection. Raw counts rank candidates so real
-        // (multi-read) junctions win over single-read split artifacts.
-        for (&edge, counts) in support {
-            if edge.donor_end >= block_start
-                && edge.acceptor_start <= block_end
-                && edge.donor_end < edge.acceptor_start
-                && counts.fsj > 0.0
-                && seen.insert(edge)
-            {
-                weighted.push((edge, counts.fsj));
             }
         }
     }
@@ -14896,7 +15253,7 @@ fn major_infer_block_edges(
         if seen.contains(&edge) {
             continue;
         }
-        if !major_edge_has_high_conf_exclusion(edge, span_support) {
+        if !major_edge_has_high_conf_exclusion(edge, index) {
             seen.insert(edge);
             weighted.push((edge, 0.01));
         }
@@ -14945,13 +15302,113 @@ fn major_annotation_edges_for_block(
 fn major_single_exon_block_has_mature_support(
     block_start: i32,
     block_end: i32,
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
 ) -> bool {
-    major_high_conf_spans_cover_block(block_start, block_end, span_support)
+    major_high_conf_spans_cover_block(block_start, block_end, index)
 }
 
 /// Returns whether BSJ/backward continuous spans tile the whole block.
 fn major_high_conf_spans_cover_block(
+    block_start: i32,
+    block_end: i32,
+    index: &MajorSpanIndex,
+) -> bool {
+    index.cover_block(block_start, block_end)
+}
+
+/// Returns the percentage of selected exon-chain bases detected by segments.
+///
+/// This is a structural audit metric, not the expression-like `cov` score.
+/// Detection-based base counting (2026-11-30 user decision): a base counts
+/// once when any aggregated span block of this locus overlaps it, regardless
+/// of assignment weight. Integer interval arithmetic keeps the metric
+/// independent of span input order, which is what makes it stable under the
+/// batch-1 span aggregation.
+fn major_segment_coverage_pct(exons: &[(i32, i32)], index: &MajorSpanIndex) -> f64 {
+    let isoform_len: i32 = exons.iter().map(|(start, end)| end - start + 1).sum();
+    if isoform_len <= 0 {
+        return 0.0;
+    }
+    let covered: f64 = exons
+        .iter()
+        .map(|&(start, end)| index.covered_bases(start, end))
+        .sum();
+    covered * 100.0 / isoform_len as f64
+}
+
+/// Detected bases inside one exon interval: integer union of the clipped span
+/// blocks. Shared by the isoform aggregate `score` and the per-exon
+/// `exon_cov` fraction so both attributes use the identical detection count.
+/// Replaces the per-base weighted sweep (weights capped at 1.0): that sweep
+/// was the only order-sensitive consumer of aggregated spans, and its
+/// `cov == 1.0` breakpoint flipped on float summation order (2026-11-30
+/// batch-1 fix, user decision).
+fn major_exon_covered_bases(exon_start: i32, exon_end: i32, index: &MajorSpanIndex) -> f64 {
+    // F1a: the exon-clipped integer union is answered by binary search over
+    // the per-locus merged `detected` intervals instead of a per-exon
+    // collect + sort of the full span list (hot loop on dense loci).
+    index.covered_bases(exon_start, exon_end)
+}
+
+/// Per-exon covered fraction (0-1): `exon_cov` audit attribute. Uses the same
+/// detection count as the isoform aggregate `score`, so per-exon fractions sum
+/// (weighted by exon length) to the aggregate.
+fn major_exon_coverage_fractions(exons: &[(i32, i32)], index: &MajorSpanIndex) -> Vec<f64> {
+    exons
+        .iter()
+        .map(|&(start, end)| {
+            let length = (end - start + 1) as f64;
+            if length <= 0.0 {
+                0.0
+            } else {
+                (major_exon_covered_bases(start, end, index) / length).min(1.0)
+            }
+        })
+        .collect()
+}
+
+/// Appends one estimate reason while preserving stable comma-separated output.
+fn major_append_estimate_reason(reasons: &mut String, reason: &str) {
+    if reasons == "none" || reasons.is_empty() {
+        *reasons = reason.to_string();
+    } else if !reasons.split(',').any(|existing| existing == reason) {
+        reasons.push(',');
+        reasons.push_str(reason);
+    }
+}
+
+/// Returns whether a selected isoform contains a long exon absent from GTF.
+///
+/// The check requires complete containment by one annotation exon. Partial
+/// overlaps are not enough to trust the entire projected sequence because the
+/// uncovered portion may still be an unresolved internal structure.
+fn major_has_unannotated_long_exon(exons: &[(i32, i32)], annotation_exons: &[(i32, i32)]) -> bool {
+    exons.iter().any(|&(start, end)| {
+        end - start + 1 > MAJOR_MAX_UNSPLICED_EXON_LEN
+            && !annotation_exons
+                .iter()
+                .any(|&(anno_start, anno_end)| anno_start <= start && anno_end >= end)
+    })
+}
+
+/// Tests whether high-confidence continuous alignment excludes a splice edge.
+fn major_edge_has_high_conf_exclusion(edge: MajorEdge, index: &MajorSpanIndex) -> bool {
+    index.edge_excluded(edge)
+}
+
+// ---------------------------------------------------------------------------
+// F1a slice-based reference implementations (`#[cfg(test)]` only).
+//
+// These are verbatim copies of the pre-index slice scans; the property tests
+// below compare the `MajorSpanIndex` queries against them bit-for-bit. Keep
+// them in lockstep with the index construction when the underlying evidence
+// contract changes — a divergence means either the index or the reference no
+// longer models the contract.
+// ---------------------------------------------------------------------------
+
+/// Reference: the pre-index `major_high_conf_spans_cover_block` slice scan.
+#[cfg(test)]
+fn major_high_conf_spans_cover_block_reference(
     block_start: i32,
     block_end: i32,
     span_support: &[MajorAlignedSpan],
@@ -14989,34 +15446,24 @@ fn major_high_conf_spans_cover_block(
     false
 }
 
-/// Returns the percentage of selected exon-chain bases detected by segments.
-///
-/// This is a structural audit metric, not the expression-like `cov` score.
-/// Detection-based base counting (2026-11-30 user decision): a base counts
-/// once when any aggregated span block of this locus overlaps it, regardless
-/// of assignment weight. Integer interval arithmetic keeps the metric
-/// independent of span input order, which is what makes it stable under the
-/// batch-1 span aggregation.
-fn major_segment_coverage_pct(exons: &[(i32, i32)], span_support: &[MajorAlignedSpan]) -> f64 {
-    let isoform_len: i32 = exons.iter().map(|(start, end)| end - start + 1).sum();
-    if isoform_len <= 0 {
-        return 0.0;
-    }
-    let covered: f64 = exons
-        .iter()
-        .map(|&(start, end)| major_exon_covered_bases(start, end, span_support))
-        .sum();
-    covered * 100.0 / isoform_len as f64
+/// Reference: the pre-index `major_edge_has_high_conf_exclusion` slice scan.
+#[cfg(test)]
+fn major_edge_has_high_conf_exclusion_reference(
+    edge: MajorEdge,
+    span_support: &[MajorAlignedSpan],
+) -> bool {
+    let left_anchor_start = edge.donor_end - MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR + 1;
+    let right_anchor_end = edge.acceptor_start + MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR - 1;
+    span_support.iter().any(|span| {
+        span.start <= left_anchor_start
+            && span.end >= right_anchor_end
+            && span.max_bsj_backward >= MAJOR_MIN_MATURE_LINK_SUPPORT
+    })
 }
 
-/// Detected bases inside one exon interval: integer union of the clipped span
-/// blocks. Shared by the isoform aggregate `score` and the per-exon
-/// `exon_cov` fraction so both attributes use the identical detection count.
-/// Replaces the per-base weighted sweep (weights capped at 1.0): that sweep
-/// was the only order-sensitive consumer of aggregated spans, and its
-/// `cov == 1.0` breakpoint flipped on float summation order (2026-11-30
-/// batch-1 fix, user decision).
-fn major_exon_covered_bases(
+/// Reference: the pre-index `major_exon_covered_bases` slice scan.
+#[cfg(test)]
+fn major_exon_covered_bases_reference(
     exon_start: i32,
     exon_end: i32,
     span_support: &[MajorAlignedSpan],
@@ -15059,61 +15506,52 @@ fn major_exon_covered_bases(
     covered as f64
 }
 
-/// Per-exon covered fraction (0-1): `exon_cov` audit attribute. Uses the same
-/// detection count as the isoform aggregate `score`, so per-exon fractions sum
-/// (weighted by exon length) to the aggregate.
-fn major_exon_coverage_fractions(
-    exons: &[(i32, i32)],
+/// Reference: the pre-index `proven` prebuild inside
+/// `major_restore_read_proven_bases` (clip to circ bounds + overlap merge).
+#[cfg(test)]
+fn major_proven_spans_reference(
+    circ_start: i32,
+    circ_end: i32,
     span_support: &[MajorAlignedSpan],
-) -> Vec<f64> {
-    exons
+) -> Vec<(i32, i32)> {
+    let mut proven: Vec<(i32, i32)> = span_support
         .iter()
-        .map(|&(start, end)| {
-            let length = (end - start + 1) as f64;
-            if length <= 0.0 {
-                0.0
-            } else {
-                (major_exon_covered_bases(start, end, span_support) / length).min(1.0)
-            }
+        .filter(|span| span.max_bsj_backward >= MAJOR_MIN_MATURE_LINK_SUPPORT)
+        .filter_map(|span| {
+            let start = span.start.max(circ_start);
+            let end = span.end.min(circ_end);
+            (start <= end).then_some((start, end))
         })
-        .collect()
-}
-
-/// Appends one estimate reason while preserving stable comma-separated output.
-fn major_append_estimate_reason(reasons: &mut String, reason: &str) {
-    if reasons == "none" || reasons.is_empty() {
-        *reasons = reason.to_string();
-    } else if !reasons.split(',').any(|existing| existing == reason) {
-        reasons.push(',');
-        reasons.push_str(reason);
+        .collect();
+    proven.sort_unstable();
+    let mut proven_merged: Vec<(i32, i32)> = Vec::with_capacity(proven.len());
+    for (start, end) in proven {
+        if let Some(last) = proven_merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        proven_merged.push((start, end));
     }
+    proven_merged
 }
 
-/// Returns whether a selected isoform contains a long exon absent from GTF.
-///
-/// The check requires complete containment by one annotation exon. Partial
-/// overlaps are not enough to trust the entire projected sequence because the
-/// uncovered portion may still be an unresolved internal structure.
-fn major_has_unannotated_long_exon(exons: &[(i32, i32)], annotation_exons: &[(i32, i32)]) -> bool {
-    exons.iter().any(|&(start, end)| {
-        end - start + 1 > MAJOR_MAX_UNSPLICED_EXON_LEN
-            && !annotation_exons
-                .iter()
-                .any(|&(anno_start, anno_end)| anno_start <= start && anno_end >= end)
-    })
+/// Reference: the pre-index `major_restore_read_proven_bases`, computing the
+/// `proven` spans inline and delegating the (unchanged) blockers logic to the
+/// production function through the same `&[(i32, i32)]` view the production
+/// caller gets from `MajorSpanIndex::proven`.
+#[cfg(test)]
+fn major_restore_read_proven_bases_reference(
+    exons: &mut Vec<(i32, i32)>,
+    circ_start: i32,
+    circ_end: i32,
+    edges: &[MajorEdge],
+    span_support: &[MajorAlignedSpan],
+) -> bool {
+    let proven = major_proven_spans_reference(circ_start, circ_end, span_support);
+    major_restore_read_proven_bases(exons, circ_start, circ_end, edges, &proven)
 }
-
-/// Tests whether high-confidence continuous alignment excludes a splice edge.
-fn major_edge_has_high_conf_exclusion(edge: MajorEdge, span_support: &[MajorAlignedSpan]) -> bool {
-    let left_anchor_start = edge.donor_end - MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR + 1;
-    let right_anchor_end = edge.acceptor_start + MAJOR_EXCLUSIVE_JUNCTION_MIN_ANCHOR - 1;
-    span_support.iter().any(|span| {
-        span.start <= left_anchor_start
-            && span.end >= right_anchor_end
-            && span.max_bsj_backward >= MAJOR_MIN_MATURE_LINK_SUPPORT
-    })
-}
-
 /// Converts inferred internal edges into exon blocks.
 fn push_major_blocks_from_inferred_edges(
     out: &mut Vec<(i32, i32)>,
@@ -15121,7 +15559,7 @@ fn push_major_blocks_from_inferred_edges(
     block_end: i32,
     edges: &[MajorEdge],
     annotation_exons: &[(i32, i32)],
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
 ) -> MajorBlockBuildStatus {
     let before = out.len();
     let mut projected = false;
@@ -15129,21 +15567,15 @@ fn push_major_blocks_from_inferred_edges(
     let mut cursor = block_start;
     for edge in edges {
         if cursor <= edge.donor_end {
-            let status = push_major_resolved_subblock(
-                out,
-                cursor,
-                edge.donor_end,
-                annotation_exons,
-                span_support,
-            );
+            let status =
+                push_major_resolved_subblock(out, cursor, edge.donor_end, annotation_exons, index);
             projected |= status.projected;
             unresolved |= status.unresolved;
         }
         cursor = edge.acceptor_start;
     }
     if cursor <= block_end {
-        let status =
-            push_major_resolved_subblock(out, cursor, block_end, annotation_exons, span_support);
+        let status = push_major_resolved_subblock(out, cursor, block_end, annotation_exons, index);
         projected |= status.projected;
         unresolved |= status.unresolved;
     }
@@ -15170,7 +15602,7 @@ fn push_major_resolved_subblock(
     block_start: i32,
     block_end: i32,
     annotation_exons: &[(i32, i32)],
-    span_support: &[MajorAlignedSpan],
+    index: &MajorSpanIndex,
 ) -> MajorBlockBuildStatus {
     let block_len = block_end - block_start + 1;
     if block_len <= MAJOR_MAX_UNSPLICED_EXON_LEN {
@@ -15181,7 +15613,7 @@ fn push_major_resolved_subblock(
         out.push((block_start, block_end));
         // Short-isoform fix 3 (2026-11-26): a fully BSJ/backward-tiled
         // subblock is read-proven, not unresolved.
-        let tiled = major_high_conf_spans_cover_block(block_start, block_end, span_support);
+        let tiled = major_high_conf_spans_cover_block(block_start, block_end, index);
         return MajorBlockBuildStatus {
             projected: false,
             unresolved: !tiled,
@@ -15203,7 +15635,7 @@ fn push_major_resolved_subblock(
             out.push((start, end));
         }
     }
-    let tiled = major_high_conf_spans_cover_block(block_start, block_end, span_support);
+    let tiled = major_high_conf_spans_cover_block(block_start, block_end, index);
     // Defensive-only branch: resolved subblocks always push at least one exon,
     // so `out.len() == before` cannot currently happen.
     MajorBlockBuildStatus {
@@ -15323,10 +15755,12 @@ fn major_edges_from_isoform(record: &MajorIsoformRecord) -> Vec<MajorEdge> {
 fn accumulate_cohort_circ_union(
     path: &str,
     union_by_id: &mut HashMap<String, CircRecord>,
-    read_counts: &mut HashMap<String, f64>,
+    read_counts: &mut HashMap<String, u64>,
 ) -> Result<()> {
     let file = File::open(path).with_context(|| format!("open circ table {path}"))?;
-    let mut lines = BufReader::new(file).lines();
+    // 1 MiB fills: pass A re-reads every sample `.out`; the default 8 KiB
+    // fills cost ~160 reads per sample (see `COHORT_TEXT_READ_BUFFER_BYTES`).
+    let mut lines = BufReader::with_capacity(COHORT_TEXT_READ_BUFFER_BYTES, file).lines();
     let header = lines
         .next()
         .transpose()?
@@ -15349,17 +15783,19 @@ fn accumulate_cohort_circ_union(
 /// from the phase-A union maps (see [`accumulate_cohort_circ_union`]).
 fn cohort_circ_records_from_union(
     by_id: HashMap<String, CircRecord>,
-    read_counts: HashMap<String, f64>,
+    read_counts: HashMap<String, u64>,
 ) -> Vec<CircRecord> {
     let mut rows: Vec<_> = by_id.into_values().collect();
     for row in &mut rows {
+        // Every union id was inserted by the same `.out` pass that sums the
+        // counts, so the lookup always hits; the `if let` only documents
+        // that a missing sum must not be invented as a count.
         if let Some(reads) = read_counts.get(&row.id) {
-            row.junction_read_count = format!("{:.0}", reads);
+            row.junction_read_count = *reads;
         }
     }
     rows.sort_by(|a, b| {
-        cohort_chrom_sort_key(&a.chr)
-            .cmp(&cohort_chrom_sort_key(&b.chr))
+        compare_human_chrom(&a.chr, &b.chr)
             .then_with(|| a.start.cmp(&b.start))
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.strand.cmp(&b.strand))
@@ -15412,19 +15848,43 @@ fn select_pseudo_all_candidates(
         .span_support_by_circ
         .get(&circ_index)
         .unwrap_or(&empty_spans);
+    // F1a per-locus hoists (docs/03 "F1 单 locus straggler 算法修复"): both
+    // the span index and the annotation projection are chain-independent, so
+    // they are built once here instead of once per candidate chain (the
+    // projection call is a pure function; the index equivalence proof is in
+    // the `MajorSpanIndex` docs).
+    let index = MajorSpanIndex::new(circ.start, circ.end, span_support);
+    let annotation_exons =
+        major_projection_annotation_exons_for_circ(circ, annotation, span_support);
     let mut by_key: HashMap<MajorIsoformStructureKey, MajorIsoformRecord> = HashMap::new();
-    for chain in cohort_pseudo_all_chains(circ, support, link_exclusion) {
-        let mut record = major_isoform_from_edges(
-            circ,
-            &chain,
-            support,
-            link_support,
-            link_exclusion,
-            span_support,
-            sample_id,
-            annotation,
-        );
-        major_set_isoform_identity(&mut record, 1);
+    // F1a chain-level parallelism: `major_isoform_from_edges` reads only
+    // shared `&HashMap` / `&[...]` / `&MajorSpanIndex` state, so chains are
+    // assembled on the rayon pool (nested inside the bin -> locus
+    // `par_iter`; work stealing picks up idle cores while sibling bins run).
+    // `enumerate` + indexed `collect::<Vec<_>>()` returns records in the
+    // original chain order, and the dedup loop below replays that order
+    // serially, so the first-chain-wins `or_insert` semantics and the
+    // resulting `by_key` contents are byte-identical to the serial loop.
+    let chains = cohort_pseudo_all_chains(circ, support, link_exclusion);
+    let assembled: Vec<MajorIsoformRecord> = chains
+        .into_par_iter()
+        .enumerate()
+        .map(|(_chain_index, chain)| {
+            let mut record = major_isoform_from_edges(
+                circ,
+                &chain,
+                support,
+                link_support,
+                link_exclusion,
+                &index,
+                &annotation_exons,
+                sample_id,
+            );
+            major_set_isoform_identity(&mut record, 1);
+            record
+        })
+        .collect::<Vec<_>>();
+    for record in assembled {
         by_key
             .entry(major_isoform_structure_key(&record))
             .or_insert(record);
@@ -15518,28 +15978,38 @@ fn cohort_pseudo_all_chains(
         .collect()
 }
 
-/// Human-friendly chromosome sort key used by cohort matrix rows.
-fn cohort_chrom_sort_key(chrom: &str) -> (u8, u32, String) {
-    let core = chrom.strip_prefix("chr").unwrap_or(chrom);
-    if let Ok(rank) = core.parse::<u32>() {
-        return (0, rank, String::new());
-    }
-    match core {
-        "X" => (0, 23, String::new()),
-        "Y" => (0, 24, String::new()),
-        "M" | "MT" => (0, 25, String::new()),
-        _ => (1, 0, chrom.to_string()),
-    }
-}
-
-/// Writes a circRNA-by-sample BSJ read-count matrix.
-fn write_cohort_bsj_matrix(
+/// Streams a circRNA-by-sample dense TSV matrix into a staged sibling file in
+/// memory-bounded parallel windows.
+///
+/// Why windowed double-buffering instead of `par_chunks(...).collect::<Vec<String>>()`:
+/// materializing the entire formatted table buffered ~5.4 GiB of `ratio.tsv`
+/// text at 883 samples (raising TSV peak RSS to ~11.5 GiB vs ~5.6 GiB for
+/// `--zarr`). Formatting one ~32 MiB window on rayon while the previous window
+/// writes via `rayon::join` caps formatted residency at ~64 MiB regardless of
+/// cohort size while keeping output bytes identical across thread counts.
+///
+/// Per-chunk cursor scan: `sample.circ_values` is sorted ascending by
+/// `cohort_index`, so each chunk runs one `partition_point` per sample at the
+/// chunk start and then advances a linear cursor across the chunk instead of
+/// binary-searching on every cell.
+fn write_cohort_locus_tsv_matrix_staged<F>(
     path: &str,
     sample_ids: &[String],
     circ_infos: &[CohortCircInfo],
     samples: &[MajorSampleAssembly],
-) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
+    pb_label: &'static str,
+    est_cell_bytes: usize,
+    format_cell: F,
+) -> Result<StagedPath>
+where
+    F: Fn(&mut String, Option<(u64, f64)>) + Sync,
+{
+    const MATRIX_TARGET_CHUNK_BYTES: usize = 1024 * 1024;
+    const MATRIX_MAX_ROWS_PER_CHUNK: usize = 256;
+    const MATRIX_WINDOW_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+    const MATRIX_WRITER_BUFFER_BYTES: usize = 1024 * 1024;
+
+    let mut writer = StagedOutputFile::create(path, MATRIX_WRITER_BUFFER_BYTES)?;
     write!(writer, "circRNA_id")?;
     for sample_id in sample_ids {
         write!(writer, "\t{}", sample_id)?;
@@ -15548,38 +16018,84 @@ fn write_cohort_bsj_matrix(
     // Row-count bar: at whole-genome scale these matrices are hundreds of
     // thousands of rows x hundreds of samples, and this write is the only
     // user-visible work between ingest and the EM stage.
-    //
-    // Batch 2 speed: rows format independently (each cell is one binary
-    // lookup), so rows are formatted on rayon in ordered chunks and written
-    // serially - byte-identical text, parallel CPU.
-    let pb = cohort_count_progress_bar(circ_infos.len(), "loci", "bsj matrix");
-    const MATRIX_ROWS_PER_CHUNK: usize = 256;
-    let formatted: Vec<String> = circ_infos
-        .par_chunks(MATRIX_ROWS_PER_CHUNK)
-        .enumerate()
-        .map(|(chunk_idx, chunk)| {
-            let base = chunk_idx * MATRIX_ROWS_PER_CHUNK;
-            let mut buf = String::new();
-            for (i, circ) in chunk.iter().enumerate() {
-                let circ_index = base + i;
-                buf.push_str(&circ.id);
-                for sample in samples {
-                    let value = sample
-                        .circ_value(circ_index)
-                        .map(|(bsj_reads, _ratio)| bsj_reads)
-                        .unwrap_or(0.0);
-                    buf.push_str(&format!("\t{:.0}", value));
+    let pb = cohort_count_progress_bar(circ_infos.len(), "loci", pb_label);
+    let est_row_bytes = 32usize.saturating_add(samples.len().saturating_mul(est_cell_bytes));
+    let rows_per_chunk =
+        (MATRIX_TARGET_CHUNK_BYTES / est_row_bytes.max(1)).clamp(1, MATRIX_MAX_ROWS_PER_CHUNK);
+    let est_chunk_bytes = rows_per_chunk.saturating_mul(est_row_bytes).max(1);
+    let max_window_chunks = rayon::current_num_threads().max(1).saturating_mul(4);
+    let chunks_per_window =
+        (MATRIX_WINDOW_BUDGET_BYTES / est_chunk_bytes).clamp(1, max_window_chunks);
+    let rows_per_window = rows_per_chunk.saturating_mul(chunks_per_window);
+
+    let mut next_row = 0usize;
+    let mut pending: Option<(Vec<String>, u64)> = None;
+    loop {
+        let computes = next_row < circ_infos.len();
+        let window_end = next_row
+            .saturating_add(rows_per_window)
+            .min(circ_infos.len());
+        let pending_window = pending.take();
+        let (computed, written) = rayon::join(
+            || -> Option<(Vec<String>, u64)> {
+                if !computes {
+                    return None;
                 }
-                buf.push('\n');
-            }
-            buf
-        })
-        .collect();
-    for chunk in formatted {
-        writer.write_all(chunk.as_bytes())?;
-        let remaining = circ_infos.len().saturating_sub(pb.position() as usize);
-        pb.inc(MATRIX_ROWS_PER_CHUNK.min(remaining) as u64);
+                let window_slice = &circ_infos[next_row..window_end];
+                let chunks: Vec<String> = window_slice
+                    .par_chunks(rows_per_chunk)
+                    .enumerate()
+                    .map(|(chunk_idx, chunk)| {
+                        let base = next_row + chunk_idx * rows_per_chunk;
+                        let mut cursors: Vec<usize> = samples
+                            .iter()
+                            .map(|sample| {
+                                sample
+                                    .circ_values
+                                    .partition_point(|value| (value.cohort_index as usize) < base)
+                            })
+                            .collect();
+                        let mut buf =
+                            String::with_capacity(chunk.len().saturating_mul(est_row_bytes));
+                        for (i, circ) in chunk.iter().enumerate() {
+                            let circ_index = base + i;
+                            buf.push_str(&circ.id);
+                            for (sample, cursor) in samples.iter().zip(cursors.iter_mut()) {
+                                let matched = sample
+                                    .circ_values
+                                    .get(*cursor)
+                                    .filter(|value| value.cohort_index as usize == circ_index)
+                                    .map(|value| {
+                                        *cursor += 1;
+                                        (value.bsj_reads, value.junction_ratio)
+                                    });
+                                format_cell(&mut buf, matched);
+                            }
+                            buf.push('\n');
+                        }
+                        buf
+                    })
+                    .collect();
+                Some((chunks, (window_end - next_row) as u64))
+            },
+            || -> Result<()> {
+                if let Some((chunks, window_rows)) = pending_window {
+                    for chunk in chunks {
+                        writer.write_all(chunk.as_bytes())?;
+                    }
+                    pb.inc(window_rows);
+                }
+                Ok(())
+            },
+        );
+        written?;
+        if !computes {
+            break;
+        }
+        pending = computed;
+        next_row = window_end;
     }
+    let staged = writer.finish_staged()?;
     pb.set_style(
         ProgressStyle::default_bar()
             .template(
@@ -15588,81 +16104,53 @@ fn write_cohort_bsj_matrix(
             .progress_chars("#>-"),
     );
     pb.finish_with_message("Completed");
-    writer.flush()?;
-    Ok(())
+    Ok(staged)
 }
 
-/// Writes a circRNA-by-sample junction-read-ratio matrix.
-fn write_cohort_ratio_matrix(
+/// Writes a circRNA-by-sample BSJ read-count matrix into a staged sibling file.
+fn write_cohort_bsj_matrix_staged(
     path: &str,
     sample_ids: &[String],
     circ_infos: &[CohortCircInfo],
     samples: &[MajorSampleAssembly],
-) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
-    write!(writer, "circRNA_id")?;
-    for sample_id in sample_ids {
-        write!(writer, "\t{}", sample_id)?;
-    }
-    writeln!(writer)?;
-    let pb = cohort_count_progress_bar(circ_infos.len(), "loci", "ratio matrix");
-    // Same ordered-chunk parallel formatting as the bsj matrix (batch 2).
-    const MATRIX_ROWS_PER_CHUNK: usize = 256;
-    let formatted: Vec<String> = circ_infos
-        .par_chunks(MATRIX_ROWS_PER_CHUNK)
-        .enumerate()
-        .map(|(chunk_idx, chunk)| {
-            let base = chunk_idx * MATRIX_ROWS_PER_CHUNK;
-            let mut buf = String::new();
-            for (i, circ) in chunk.iter().enumerate() {
-                let circ_index = base + i;
-                buf.push_str(&circ.id);
-                for sample in samples {
-                    let value = sample
-                        .circ_value(circ_index)
-                        .map(|(_bsj_reads, ratio)| ratio)
-                        .unwrap_or(0.0);
-                    buf.push_str(&format!("\t{:.6}", value));
-                }
-                buf.push('\n');
+) -> Result<StagedPath> {
+    write_cohort_locus_tsv_matrix_staged(
+        path,
+        sample_ids,
+        circ_infos,
+        samples,
+        "bsj matrix",
+        3,
+        |buf, value| match value {
+            Some((bsj_reads, _ratio)) => {
+                let _ = write!(buf, "\t{bsj_reads}");
             }
-            buf
-        })
-        .collect();
-    for chunk in formatted {
-        writer.write_all(chunk.as_bytes())?;
-        let remaining = circ_infos.len().saturating_sub(pb.position() as usize);
-        pb.inc(MATRIX_ROWS_PER_CHUNK.min(remaining) as u64);
-    }
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} loci {msg}",
-            )?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-    writer.flush()?;
-    Ok(())
+            None => buf.push_str("\t0"),
+        },
+    )
 }
 
-/// Writes the cohort `.isoforms.mature.fa` subset.
-///
-/// Input records are already EM-expressed (zero-mass candidates are dropped
-/// before numbering), so the maturity-ladder tier 1-4 gate here is the final
-/// "structural confidence AND expression" step; major and minor isoforms are
-/// both eligible (user contract, 2026-11-24).
-fn write_cohort_isoforms_mature_fa(
+/// Writes a circRNA-by-sample junction-read-ratio matrix into a staged sibling file.
+fn write_cohort_ratio_matrix_staged(
     path: &str,
-    records: &[MajorIsoformRecord],
-    reference: &HashMap<String, String>,
-) -> Result<MajorIsoformFastaSummary> {
-    let selected: Vec<MajorIsoformRecord> = records
-        .iter()
-        .filter(|record| major_isoform_should_emit_fasta(record))
-        .cloned()
-        .collect();
-    write_major_isoform_fasta(path, &selected, reference)
+    sample_ids: &[String],
+    circ_infos: &[CohortCircInfo],
+    samples: &[MajorSampleAssembly],
+) -> Result<StagedPath> {
+    write_cohort_locus_tsv_matrix_staged(
+        path,
+        sample_ids,
+        circ_infos,
+        samples,
+        "ratio matrix",
+        9,
+        |buf, value| match value {
+            Some((_bsj_reads, ratio)) => {
+                let _ = write!(buf, "\t{ratio:.6}");
+            }
+            None => buf.push_str("\t0.000000"),
+        },
+    )
 }
 
 /// Per-locus EM quantification row consumed by the cohort writers.
@@ -15684,71 +16172,10 @@ struct CohortUsageEntry {
 }
 
 /// Derived switching call: per-sample EM major isoform (empty when the sample
-/// lacks enough BSJ observations or the top candidates tie).
+/// lacks enough BSJ observations or the top candidates tie). Always paired
+/// with the `CohortUsageEntry` of the same locus, which carries the circ id.
 struct CohortSwitchCall {
-    circ_id: String,
     majors: Vec<String>,
-}
-
-/// Writes the full per-locus EM usage matrix (candidates x samples).
-///
-/// Unlike the retired switching-gated writer, every quantified locus is
-/// emitted; switching is derived downstream from these columns.
-/// Cells are `NA` when the sample had no BSJ observations at the locus
-/// (not measured), and 4-decimal usage otherwise with `0.0000` meaning
-/// measured but not expressed (user contract, 2026-11-26).
-fn write_cohort_usage_matrix(
-    path: &str,
-    sample_ids: &[String],
-    entries: &[CohortUsageEntry],
-) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
-    write!(writer, "isoform_id")?;
-    for sample_id in sample_ids {
-        write!(writer, "\t{sample_id}")?;
-    }
-    writeln!(writer)?;
-    // Formatting is the TSV path's dominant serial cost at cohort scale
-    // (630M formatted cells at 883 samples, 12.5B at 5000): entry chunks
-    // format on rayon in ordered windows and the window text is appended
-    // serially, so output bytes are unchanged while resident formatting
-    // memory stays capped (the dense-None writers collected every chunk up
-    // front, which does not scale to wide cohorts).
-    const USAGE_ENTRIES_PER_CHUNK: usize = 256;
-    const USAGE_CHUNKS_PER_WINDOW: usize = 64;
-    let total_rows: usize = entries.iter().map(|entry| entry.isoform_ids.len()).sum();
-    let pb = cohort_count_progress_bar(total_rows, "isoforms", "usage matrix");
-    let entry_chunks: Vec<(usize, usize)> = (0..entries.len())
-        .step_by(USAGE_ENTRIES_PER_CHUNK)
-        .map(|start| (start, (start + USAGE_ENTRIES_PER_CHUNK).min(entries.len())))
-        .collect();
-    for window_start in (0..entry_chunks.len()).step_by(USAGE_CHUNKS_PER_WINDOW) {
-        let window_end = (window_start + USAGE_CHUNKS_PER_WINDOW).min(entry_chunks.len());
-        let formatted: Vec<String> = entry_chunks[window_start..window_end]
-            .par_iter()
-            .map(|(start, end)| format_usage_rows(&entries[*start..*end], sample_ids.len()))
-            .collect();
-        for (chunk_idx, chunk) in formatted.into_iter().enumerate() {
-            writer.write_all(chunk.as_bytes())?;
-            let (start, end) = entry_chunks[window_start + chunk_idx];
-            pb.inc(
-                entries[start..end]
-                    .iter()
-                    .map(|e| e.isoform_ids.len())
-                    .sum::<usize>() as u64,
-            );
-        }
-    }
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
-            )?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-    writer.flush()?;
-    Ok(())
 }
 
 /// Formats the usage rows of one entry chunk: merge-walks the
@@ -15785,188 +16212,602 @@ fn format_usage_rows(entries: &[CohortUsageEntry], sample_count: usize) -> Strin
 /// range at real cohort densities.
 const COHORT_CSR_ROW_BLOCK: usize = 65_536;
 
-/// One contiguous per-locus group of cohort isoform records.
-struct CohortIsoformGroup<'a> {
-    circ_id: &'a str,
-    start: usize,
-    len: usize,
-    /// Minimum maturity tier within the locus (drives the level 1/2/3
-    /// summary, same inputs as the GTF circRNA row).
-    best_tier: u8,
-    /// Locus-level multi-gene gene-id column for the isoforms.tsv table
-    /// (2026-12-01 semantics): comma-joined overlapping same-strand genes in
-    /// genomic order; falls back to the first record's `.out` gene_id when
-    /// no annotation is available. Shared by every isoform row of the locus.
-    /// (isoforms.tsv has no gene_name/gene_type columns, so only the id list
-    /// is carried here.)
-    source_gene_id: String,
-}
-
-/// Sorted group index over the chromosome-sorted cohort isoform records.
+/// Flat CSR rendering of one locus' usage rows (zarr mode).
 ///
-/// The cohort records arrive chromosome-sorted with contiguous per-locus
-/// groups (the same contiguity the GTF group formatter relies on), so a
-/// linear group walk plus binary search over ids replaces a hash map without
-/// adding hundreds of MB at whole-cohort scale (725k loci / 5M+ isoforms at
-/// 5000 samples). Lookup cost is O(log groups) per matrix row, negligible
-/// next to the row formatting itself.
-struct CohortIsoformGroups<'a> {
-    records: &'a [MajorIsoformRecord],
-    groups: Vec<CohortIsoformGroup<'a>>,
-    /// circ-id-sorted lookup index over `groups` (group slot, 16 B/locus).
-    /// The records themselves are chromosome-sorted with numeric-aware chr
-    /// order (chr2 sorts before chr10), which is NOT circ_id lexicographic
-    /// order - binary searching the group vec directly silently misses loci
-    /// on multi-digit chromosomes (caught by the two_sample fixture), so the
-    /// id index is sorted separately.
-    id_index: Vec<(&'a str, u32)>,
+/// Entries are row-major over the numbered candidates: row `r` occupies
+/// `entries[r * row_len..(r + 1) * row_len]`, and every row has exactly
+/// `row_len` = measured-sample entries because kept EM rows always cover
+/// every candidate. The sink appends the entries and pushes one indptr
+/// offset per row, reproducing the former `write_cohort_usage_csr` loop.
+struct RenderedCohortUsageCsr {
+    entries: Vec<(u32, f32)>,
+    row_len: usize,
 }
 
-impl<'a> CohortIsoformGroups<'a> {
-    fn build(records: &'a [MajorIsoformRecord], annotation: Option<&'a Annotation>) -> Self {
-        let mut groups = Vec::new();
-        let mut idx = 0usize;
-        while idx < records.len() {
-            let circ_id = records[idx].circ_id.as_str();
-            let group_len = records[idx..]
-                .iter()
-                .take_while(|record| record.circ_id == circ_id)
-                .count();
-            let group_end = idx + group_len;
-            let best_tier = records[idx..group_end]
-                .iter()
-                .map(|record| record.maturity_tier)
-                .min()
-                .unwrap_or(8);
-            // Same annotation scan as the GTF formatter: the multi-gene
-            // gene-info columns are locus-level, so every isoform row of the
-            // locus joins with the same gene columns.
-            let scan = scan_circ_annotation(
-                annotation,
-                &records[idx].chr,
-                records[idx].start,
-                records[idx].end,
-                records[idx].strand,
-            );
-            // isoforms.tsv only carries the gene-id list, so the name/type
-            // joins are not needed here.
-            let source_gene_id = if annotation.is_some() && !scan.genes.is_empty() {
-                scan.genes
-                    .iter()
-                    .map(|(id, _, _)| *id)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            } else {
-                records[idx].source_gene_id.clone()
-            };
-            groups.push(CohortIsoformGroup {
-                circ_id,
-                start: idx,
-                len: group_len,
-                best_tier,
-                source_gene_id,
-            });
-            idx = group_end;
-        }
-        let mut id_index: Vec<(&str, u32)> = groups
-            .iter()
-            .enumerate()
-            .map(|(slot, group)| (group.circ_id, slot as u32))
-            .collect();
-        id_index.sort_unstable_by_key(|(id, _)| *id);
+/// One cohort locus fully rendered to output text (phase-3 streaming unit).
+///
+/// `CohortOutputRenderer` produces it on rayon workers and
+/// `CohortOutputSink` consumes it serially in output order. Everything the
+/// sink needs is pre-formatted here - GTF group, BEDPE arc, FASTA records,
+/// usage rows (TSV text or CSR entries), `isoforms.tsv` rows and switching
+/// rows - so the serial stage only appends bytes and updates counters. That
+/// keeps the dominant formatting cost (usage rows at 5000 samples) parallel
+/// and bounds rendered-text residency to one scheduler window instead of
+/// the whole cohort's isoform records and usage entries.
+///
+/// `isoform_count == 0` marks an unquantified locus (no EM-expressed
+/// candidate): it carries no text for any file, mirroring the `continue` of
+/// the former whole-cohort flatten loop.
+struct RenderedCohortLocus {
+    /// Cohort catalog index, checked by the sink against the expected
+    /// output sequence before anything is written.
+    circ_index: usize,
+    /// Numbered isoforms of the locus (0 = unquantified).
+    isoform_count: usize,
+    /// Locus confidence tier 1/2/3 (`major_locus_level`); 0 when
+    /// unquantified, which is what `circRNA.tsv` reports for such loci.
+    level: u8,
+    /// GTF gene/transcript/exon rows; `None` only for unquantified loci.
+    gtf: Option<String>,
+    /// BSJ anchor arc; `None` when the locus frame is not a valid BED
+    /// interval or the locus is unquantified.
+    bedpe_row: Option<String>,
+    /// `.isoforms.all.fa` records (every numbered candidate).
+    all_fa: Option<String>,
+    /// `.isoforms.mature.fa` records (maturity ladder tier 1-4).
+    mature_fa: Option<String>,
+    /// Number of records inside `mature_fa`.
+    mature_count: usize,
+    /// TSV mode: the locus' `.isoforms.usage.tsv` rows.
+    usage_tsv: Option<String>,
+    /// Zarr mode: the locus' `isoform_usage` CSR rows.
+    usage_csr: Option<RenderedCohortUsageCsr>,
+    /// Zarr mode: the locus' `isoforms.tsv` rows.
+    isoform_rows: Option<String>,
+    /// `.switching.tsv` rows; `Some` only for loci with a switching call.
+    switching_rows: Option<String>,
+}
+
+impl RenderedCohortLocus {
+    /// Builds the empty (unquantified) rendering of one locus.
+    fn unquantified(circ_index: usize) -> Self {
         Self {
-            records,
-            groups,
-            id_index,
+            circ_index,
+            isoform_count: 0,
+            level: 0,
+            gtf: None,
+            bedpe_row: None,
+            all_fa: None,
+            mature_fa: None,
+            mature_count: 0,
+            usage_tsv: None,
+            usage_csr: None,
+            isoform_rows: None,
+            switching_rows: None,
         }
     }
 
-    fn find(&self, circ_id: &str) -> Option<&CohortIsoformGroup<'a>> {
-        let slot = self
-            .id_index
-            .binary_search_by(|(id, _)| (*id).cmp(circ_id))
-            .ok()
-            .map(|idx| self.id_index[idx].1 as usize)?;
-        self.groups.get(slot)
-    }
-
-    /// Locus confidence tier 1/2/3 - identical formula to the GTF circRNA
-    /// row writer so the table and the GTF never disagree on `level`.
-    fn level(group: &CohortIsoformGroup) -> u8 {
-        if group.best_tier <= 2 {
-            1
-        } else if group.best_tier <= 4 {
-            2
-        } else {
-            3
-        }
+    /// Estimates the rendered-text bytes of this locus for the phase-3
+    /// dispatch budget (`CohortDispatchBudget` backpressure accounting).
+    ///
+    /// This is deliberately a backlog estimate, NOT an exact RSS number: it
+    /// sums only the payload strings the sink appends (GTF group, BEDPE
+    /// arc, both FASTA ladders, usage TSV rows, `isoforms.tsv` rows and
+    /// `.switching.tsv` rows) plus the CSR entry array at its stored 8
+    /// bytes per `(u32, f32)` entry, ignoring `String` capacity
+    /// overallocation and allocator overhead. It exists so the dispatcher
+    /// can bound how much rendered-but-unwritten text may be buffered at
+    /// once; the actual RSS bound is this budget plus the concurrent bin
+    /// working sets.
+    fn rendered_bytes(&self) -> u64 {
+        let text = |field: &Option<String>| field.as_ref().map_or(0, |value| value.len() as u64);
+        text(&self.gtf)
+            + text(&self.bedpe_row)
+            + text(&self.all_fa)
+            + text(&self.mature_fa)
+            + text(&self.usage_tsv)
+            + text(&self.isoform_rows)
+            + text(&self.switching_rows)
+            + self.usage_csr.as_ref().map_or(0, |csr| {
+                (csr.entries.len() * std::mem::size_of::<(u32, f32)>()) as u64
+            })
     }
 }
 
-/// Writes the full `<prefix>.matrix.zarr` store that replaces the dense
-/// bsj/ratio/usage TSV triplet (user contract, 2026-12-01).
+/// Sums [`RenderedCohortLocus::rendered_bytes`] over one completed bin.
 ///
-/// Store layout: `bsj/`, `ratio/`, `isoform_usage/` CSR groups plus three
-/// flat tables (`circRNA.tsv` = circRNA feature mirror, `isoforms.tsv` =
-/// transcript feature mirror, `samples.tsv` = column space). Row order is the
-/// retired TSV row order: circRNA table and bsj/ratio rows follow the cohort
-/// circ catalog, isoform rows follow the usage-entry order. The store is
-/// recreated wholesale so rerun semantics match the `File::create` overwrite
-/// behavior of the TSV writers.
-fn write_cohort_matrix_zarr(
-    out_prefix: &str,
-    sample_ids: &[String],
+/// An `Err` bin carries no rendered text and contributes 0, so a failing
+/// bin never blocks the dispatch budget; the error itself surfaces through
+/// the reorder buffer in output order.
+fn rendered_bin_bytes(result: &Result<Vec<RenderedCohortLocus>>) -> u64 {
+    match result {
+        Err(_) => 0,
+        Ok(loci) => loci.iter().map(RenderedCohortLocus::rendered_bytes).sum(),
+    }
+}
+
+/// Read-only state shared by the phase-3 render workers.
+struct CohortOutputRenderer<'a> {
+    sample_ids: &'a [String],
+    annotation: Option<&'a Annotation>,
+    reference: &'a HashMap<String, String>,
+    /// Locus BSJ read totals by catalog index (GTF `bsj_reads` attribute).
+    locus_bsj_totals: &'a [i64],
+    /// Renders the CSR entries and `isoforms.tsv` rows instead of the usage
+    /// TSV text.
+    zarr: bool,
+}
+
+impl CohortOutputRenderer<'_> {
+    /// Renders one locus' EM output to the text the sink appends.
+    ///
+    /// Mirrors the former whole-cohort writers locus by locus so the output
+    /// bytes stay identical: the GTF group and the BEDPE arc come from the
+    /// shared formatters, FASTA text from `format_major_isoform_fasta_record`,
+    /// the usage rows from `format_usage_rows` (one-entry slice), and the
+    /// zarr tables from the former table formatters extracted per locus.
+    /// Records are re-sorted by rank only when they arrive out of order:
+    /// inside one locus every record shares the circ coordinates, so the
+    /// former defensive whole-set `(chrom, start, end, circ, rank)` sort
+    /// reduces to this rank check.
+    fn render(&self, circ_index: usize, output: CohortLocusOutput) -> Result<RenderedCohortLocus> {
+        let CohortLocusOutput {
+            usage_entry,
+            mut records,
+            switch_call,
+            candidate_count: _,
+        } = output;
+        let Some(usage_entry) = usage_entry else {
+            return Ok(RenderedCohortLocus::unquantified(circ_index));
+        };
+        if !records.is_sorted_by_key(|record| record.isoform_rank) {
+            records.sort_by_key(|record| record.isoform_rank);
+        }
+        let isoform_count = records.len();
+        let level = major_locus_level(&records);
+        // A quantified locus always numbers >= 1 candidate, so the text
+        // options below are `Some` for every quantified locus; the emptiness
+        // guards only keep the renderer total if that invariant ever breaks.
+        let has_records = !records.is_empty();
+        let gtf = has_records
+            .then(|| {
+                format_major_isoform_gtf_group(
+                    &records,
+                    self.locus_bsj_totals[circ_index],
+                    self.annotation,
+                )
+            })
+            .transpose()?;
+        let mut all_fa = String::new();
+        for record in &records {
+            all_fa.push_str(&format_major_isoform_fasta_record(record, self.reference)?);
+        }
+        // Mature subset = maturity-ladder gate (tier 1-4) on top of the
+        // EM expression filter already applied upstream.
+        let mut mature_fa = String::new();
+        let mut mature_count = 0usize;
+        for record in records
+            .iter()
+            .filter(|record| major_isoform_should_emit_fasta(record))
+        {
+            mature_fa.push_str(&format_major_isoform_fasta_record(record, self.reference)?);
+            mature_count += 1;
+        }
+        let usage_tsv = (!self.zarr)
+            .then(|| format_usage_rows(std::slice::from_ref(&usage_entry), self.sample_ids.len()));
+        let usage_csr = self.zarr.then(|| {
+            // Row-major over candidates, one entry per measured sample in
+            // ascending sample order - the CSR convention of the former
+            // usage writer.
+            let row_len = usage_entry.per_sample_usage.len();
+            let mut entries = Vec::with_capacity(row_len * usage_entry.isoform_ids.len());
+            for candidate_idx in 0..usage_entry.isoform_ids.len() {
+                for (col, row) in &usage_entry.per_sample_usage {
+                    entries.push((*col, row[candidate_idx] as f32));
+                }
+            }
+            RenderedCohortUsageCsr { entries, row_len }
+        });
+        let isoform_rows = self
+            .zarr
+            .then(|| format_cohort_isoform_rows(&usage_entry, &records, self.annotation))
+            .transpose()?;
+        let switching_rows = switch_call
+            .as_ref()
+            .map(|call| format_switching_rows(&usage_entry, call, self.sample_ids));
+        Ok(RenderedCohortLocus {
+            circ_index,
+            isoform_count,
+            level,
+            gtf,
+            bedpe_row: format_isoform_bedpe_group(&records),
+            all_fa: has_records.then_some(all_fa),
+            mature_fa: (mature_count > 0).then_some(mature_fa),
+            mature_count,
+            usage_tsv,
+            usage_csr,
+            isoform_rows,
+            switching_rows,
+        })
+    }
+}
+
+/// Counters collected by the streaming sink for the run summary and the
+/// post-loop `circRNA.tsv` pass.
+struct CohortOutputCounts {
+    quantified_loci: usize,
+    multi_iso_loci: usize,
+    isoforms: usize,
+    switching_circ_rnas: usize,
+    full_length_isoforms: usize,
+    bedpe_rows: usize,
+    /// `(isoform_count, level)` per catalog index; zarr mode only.
+    circ_table: Option<Vec<(u32, u8)>>,
+}
+
+/// Serial writer for every streamed cohort isoform output (phase-3 sink).
+///
+/// All files are opened up front (before phase 3) into sibling temporary files
+/// (`StagedOutputFile`, or inside the caller's `StagedOutputDir` for zarr
+/// `isoforms.tsv`) so an empty cohort still publishes the complete header-only
+/// output set, while any mid-phase error drops the guards, deletes every temp
+/// file, and leaves any prior completed run's outputs untouched. Rendering
+/// happens on rayon; this type only appends pre-formatted text in output order
+/// and keeps the per-run counters, so it needs no synchronization beyond
+/// `&mut self`.
+struct CohortOutputSink {
+    gtf: StagedOutputFile,
+    bedpe: StagedOutputFile,
+    all_fa: StagedOutputFile,
+    mature_fa: StagedOutputFile,
+    /// TSV mode: dense usage matrix writer (header already written).
+    usage_tsv: Option<StagedOutputFile>,
+    /// Zarr mode: streaming `isoform_usage` CSR writer.
+    usage_csr: Option<CsrZarrMatrixWriter<f32>>,
+    /// Zarr mode: `isoforms.tsv` writer inside the staged zarr store directory
+    /// (header already written; published atomically with the directory).
+    isoforms_tsv: Option<BufWriter<File>>,
+    switching: StagedOutputFile,
+    /// Next position in `CohortBinLayout::output_order` (order guard).
+    next_output_pos: usize,
+    counts: CohortOutputCounts,
+}
+
+impl CohortOutputSink {
+    /// Creates every staged streamed output file and writes the table headers.
+    ///
+    /// `usage_csr` selects the mode: `Some` opens the zarr layout
+    /// (`isoforms.tsv` inside `zarr_root`, no usage TSV), `None` opens the
+    /// staged dense `.isoforms.usage.tsv` with the sample header. One MiB
+    /// buffers keep the syscall count low for the multi-GB text outputs of
+    /// large cohorts without changing a byte of the content.
+    fn create(
+        out_prefix: &str,
+        sample_ids: &[String],
+        usage_csr: Option<CsrZarrMatrixWriter<f32>>,
+        zarr_root: Option<&Path>,
+        n_loci: usize,
+    ) -> Result<Self> {
+        const STREAM_BUFFER_BYTES: usize = 1024 * 1024;
+        // Captured before `usage_csr` moves into the struct below: the
+        // `circRNA.tsv` bookkeeping vector only exists in zarr mode.
+        let zarr = usage_csr.is_some();
+        let staged_writer = |path: String| -> Result<StagedOutputFile> {
+            StagedOutputFile::create(path, STREAM_BUFFER_BYTES)
+        };
+        let mut isoforms_tsv = None;
+        let mut usage_tsv = None;
+        if zarr {
+            let zarr_root =
+                zarr_root.ok_or_else(|| anyhow!("staged zarr directory missing in zarr mode"))?;
+            let mut writer = BufWriter::with_capacity(
+                STREAM_BUFFER_BYTES,
+                File::create(zarr_root.join("isoforms.tsv"))?,
+            );
+            writeln!(
+                writer,
+                "isoform_id\tcircRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\ttype\tevidence\tweakness\tscore\tbsj_reads\tweight\texon_count\texon_lens\tintron_lens\tisoform_len\tlow_confidence_junctions"
+            )?;
+            isoforms_tsv = Some(writer);
+        } else {
+            let mut writer = staged_writer(format!("{out_prefix}.isoforms.usage.tsv"))?;
+            write!(writer, "isoform_id")?;
+            for sample_id in sample_ids {
+                write!(writer, "\t{sample_id}")?;
+            }
+            writeln!(writer)?;
+            usage_tsv = Some(writer);
+        }
+        let mut switching = staged_writer(format!("{out_prefix}.switching.tsv"))?;
+        writeln!(switching, "circRNA_id\tisoform_id\tmajor\tminor\tCV")?;
+        Ok(Self {
+            gtf: staged_writer(format!("{out_prefix}.isoforms.gtf"))?,
+            bedpe: staged_writer(format!("{out_prefix}.bedpe"))?,
+            all_fa: staged_writer(format!("{out_prefix}.isoforms.all.fa"))?,
+            mature_fa: staged_writer(format!("{out_prefix}.isoforms.mature.fa"))?,
+            usage_tsv,
+            usage_csr,
+            isoforms_tsv,
+            switching,
+            next_output_pos: 0,
+            counts: CohortOutputCounts {
+                quantified_loci: 0,
+                multi_iso_loci: 0,
+                isoforms: 0,
+                switching_circ_rnas: 0,
+                full_length_isoforms: 0,
+                bedpe_rows: 0,
+                circ_table: zarr.then(|| vec![(0, 0); n_loci]),
+            },
+        })
+    }
+
+    /// Appends one scheduler window (bins in order, loci in order).
+    ///
+    /// Every locus must match the next catalog index of the output order;
+    /// the guard turns an ordering regression in the bin layout or the
+    /// window scheduler into a located error instead of a silently
+    /// mis-ordered output file.
+    fn write_window(
+        &mut self,
+        window: Vec<Vec<RenderedCohortLocus>>,
+        output_order: &[usize],
+    ) -> Result<()> {
+        for bin_loci in window {
+            for locus in bin_loci {
+                let expected = *output_order.get(self.next_output_pos).ok_or_else(|| {
+                    anyhow!(
+                        "cohort output order exhausted at position {}",
+                        self.next_output_pos
+                    )
+                })?;
+                self.write_locus(locus, expected)?;
+                self.next_output_pos += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends one rendered locus and updates the run counters.
+    ///
+    /// Unquantified loci only advance the `circRNA.tsv` bookkeeping (zarr
+    /// mode); quantified loci append their text to every file they carry
+    /// and bump the counters the run summary reports.
+    fn write_locus(
+        &mut self,
+        locus: RenderedCohortLocus,
+        expected_circ_index: usize,
+    ) -> Result<()> {
+        if locus.circ_index != expected_circ_index {
+            bail!(
+                "cohort output order violation: locus {} arrived where locus {} was expected",
+                locus.circ_index,
+                expected_circ_index
+            );
+        }
+        if let Some(circ_table) = self.counts.circ_table.as_mut() {
+            circ_table[locus.circ_index] = (locus.isoform_count as u32, locus.level);
+        }
+        if locus.isoform_count == 0 {
+            return Ok(());
+        }
+        self.counts.quantified_loci += 1;
+        if locus.isoform_count > 1 {
+            self.counts.multi_iso_loci += 1;
+        }
+        self.counts.isoforms += locus.isoform_count;
+        if let Some(text) = locus.gtf {
+            self.gtf.write_all(text.as_bytes())?;
+        }
+        if let Some(text) = locus.bedpe_row {
+            self.bedpe.write_all(text.as_bytes())?;
+            self.counts.bedpe_rows += 1;
+        }
+        if let Some(text) = locus.all_fa {
+            self.all_fa.write_all(text.as_bytes())?;
+        }
+        if let Some(text) = locus.mature_fa {
+            self.mature_fa.write_all(text.as_bytes())?;
+        }
+        self.counts.full_length_isoforms += locus.mature_count;
+        if let Some(text) = locus.usage_tsv {
+            let writer = self
+                .usage_tsv
+                .as_mut()
+                .ok_or_else(|| anyhow!("usage TSV writer missing in TSV mode"))?;
+            writer.write_all(text.as_bytes())?;
+        }
+        if let Some(csr) = locus.usage_csr {
+            let writer = self
+                .usage_csr
+                .as_mut()
+                .ok_or_else(|| anyhow!("usage CSR writer missing in zarr mode"))?;
+            // Row length 0 cannot occur for a quantified locus (at least one
+            // measured sample is required), and the guard keeps the slicing
+            // total if it ever did.
+            let rows = if csr.row_len == 0 {
+                0
+            } else {
+                csr.entries.len() / csr.row_len
+            };
+            for row_idx in 0..rows {
+                for (col, value) in &csr.entries[row_idx * csr.row_len..(row_idx + 1) * csr.row_len]
+                {
+                    writer.push_entry(*col, *value)?;
+                }
+                writer.push_indptr(writer.nnz())?;
+            }
+        }
+        if let Some(text) = locus.isoform_rows {
+            let writer = self
+                .isoforms_tsv
+                .as_mut()
+                .ok_or_else(|| anyhow!("isoforms.tsv writer missing in zarr mode"))?;
+            writer.write_all(text.as_bytes())?;
+        }
+        if let Some(text) = locus.switching_rows {
+            self.switching.write_all(text.as_bytes())?;
+            self.counts.switching_circ_rnas += 1;
+        }
+        Ok(())
+    }
+
+    /// Flushes and closes every staged writer, closes the usage CSR arrays,
+    /// and returns the counters together with the closed [`StagedPath`] guards
+    /// ready for coordinated `rename()` publication.
+    fn finish_staged(mut self) -> Result<(CohortOutputCounts, Vec<StagedPath>)> {
+        let mut staged = Vec::with_capacity(6);
+        staged.push(self.gtf.finish_staged()?);
+        staged.push(self.bedpe.finish_staged()?);
+        staged.push(self.all_fa.finish_staged()?);
+        staged.push(self.mature_fa.finish_staged()?);
+        if let Some(writer) = self.usage_tsv.take() {
+            staged.push(writer.finish_staged()?);
+        }
+        if let Some(mut writer) = self.isoforms_tsv.take() {
+            writer.flush()?;
+        }
+        staged.push(self.switching.finish_staged()?);
+        if let Some(writer) = self.usage_csr.take() {
+            writer.finish()?;
+        }
+        Ok((self.counts, staged))
+    }
+
+    /// Test helper that flushes and immediately commits every staged file.
+    #[cfg(test)]
+    fn finish(self) -> Result<CohortOutputCounts> {
+        let (counts, staged) = self.finish_staged()?;
+        for file in staged {
+            file.commit()?;
+        }
+        Ok(counts)
+    }
+}
+
+/// Sums the locus-level Summary junction reads across samples.
+///
+/// One sequential scan per sample replaces a per-locus x per-sample binary
+/// search (641M searches at 883 samples); cohort circ indices are dense by
+/// construction, so a flat vector carries the totals. The GTF circRNA row
+/// and the zarr `circRNA.tsv` read it by catalog index.
+fn summarize_locus_bsj_totals(samples: &[MajorSampleAssembly], n_loci: usize) -> Vec<i64> {
+    let mut totals = vec![0i64; n_loci];
+    for sample in samples {
+        for value in &sample.circ_values {
+            totals[value.cohort_index as usize] += value.bsj_reads as i64;
+        }
+    }
+    totals
+}
+
+/// Writes `circRNA.tsv` (12 columns): a full flattening of the `isoforms.gtf`
+/// circRNA feature plus its coordinate columns. Row order = cohort circ
+/// catalog order = `bsj/` and `ratio/` CSR rows.
+///
+/// Fields mirror the GTF writer exactly (same annotation lookups, same
+/// circ_type classifier, same level formula from the best maturity tier), so
+/// the table and the GTF circRNA rows can be diffed cell-by-cell. gene_name /
+/// gene_type degrade to `NA` without annotation, matching the GTF.
+///
+/// `circ_table` is the per-locus `(isoform_count, level)` bookkeeping the
+/// phase-3 sink filled while streaming, indexed by catalog position; an
+/// unquantified locus keeps the `(0, 0)` default, which marks it loudly
+/// without shifting the table rows away from the matrix rows.
+/// `locus_bsj_totals` carries the per-locus BSJ read sum by catalog index
+/// (see `summarize_locus_bsj_totals`).
+fn write_cohort_circrna_table(
+    path: &Path,
     circ_records: &[CircRecord],
-    samples: &[MajorSampleAssembly],
-    usage_entries: &[CohortUsageEntry],
-    isoform_records: &[MajorIsoformRecord],
-    locus_bsj_reads: &HashMap<String, i64>,
+    circ_table: &[(u32, u8)],
+    locus_bsj_totals: &[i64],
     annotation: Option<&Annotation>,
 ) -> Result<()> {
-    cohort_log_info("Matrix output", "Writing matrix.zarr store...");
-    let store_path = format!("{}.matrix.zarr", out_prefix);
-    if std::path::Path::new(&store_path).exists() {
-        // A stale store from an earlier run must not leak old groups into the
-        // fresh output (zarr groups are just directories; overwrite-in-place
-        // would mix old and new chunk files).
-        std::fs::remove_dir_all(&store_path)?;
+    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+    writeln!(
+        writer,
+        "circRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\tgene_name\tgene_type\tcirc_type\tbsj_reads\tisoform_count\tlevel"
+    )?;
+    let pb = cohort_count_progress_bar(circ_records.len(), "loci", "circRNA table");
+    for (circ_index, circ) in circ_records.iter().enumerate() {
+        let strand = circ.strand.chars().next().unwrap_or('.');
+        // Same annotation scan as the GTF circRNA row: circ_type + the
+        // multi-gene gene-info columns (2026-12-01 semantics, comma-joined
+        // in genomic order). Without an annotation the .out gene_id
+        // passthrough and NA names keep the legacy behavior.
+        let scan = scan_circ_annotation(annotation, &circ.chr, circ.start, circ.end, strand);
+        let circ_type = scan.circ_type;
+        let (source_gene_id, gene_name, gene_type) =
+            if annotation.is_some() && !scan.genes.is_empty() {
+                (
+                    scan.genes
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    scan.genes
+                        .iter()
+                        .map(|(_, name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    scan.genes
+                        .iter()
+                        .map(|(_, _, gene_type)| *gene_type)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            } else {
+                (
+                    circ.gene_id.clone(),
+                    annotation
+                        .and_then(|anno| anno.gene_name_map.get(circ.gene_id.as_str()))
+                        .map(String::as_str)
+                        .unwrap_or("NA")
+                        .to_string(),
+                    annotation
+                        .and_then(|anno| anno.gene_type_map.get(circ.gene_id.as_str()))
+                        .map(String::as_str)
+                        .unwrap_or("NA")
+                        .to_string(),
+                )
+            };
+        let (isoform_count, level) = circ_table.get(circ_index).copied().unwrap_or((0, 0));
+        let bsj_reads = locus_bsj_totals.get(circ_index).copied().unwrap_or(0);
+        writeln!(
+            writer,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            circ.id,
+            circ.chr,
+            circ.start,
+            circ.end,
+            strand,
+            &source_gene_id,
+            &gene_name,
+            &gene_type,
+            circ_type,
+            bsj_reads,
+            isoform_count,
+            level
+        )?;
+        pb.inc(1);
     }
-    let store = MatrixZarrStore::create(std::path::Path::new(&store_path))?;
-    cohort_log_info("Matrix output", "Writing samples.tsv table...");
-    write_cohort_samples_table(&store_path, sample_ids)?;
-    let isoform_groups = CohortIsoformGroups::build(isoform_records, annotation);
-    cohort_log_info("Matrix output", "Writing bsj matrix...");
-    write_cohort_locus_csr(&store, "bsj", circ_records.len(), samples, |value| {
-        value.bsj_reads as i32
-    })?;
-    cohort_log_info("Matrix output", "Writing junction ratio matrix...");
-    write_cohort_locus_csr(&store, "ratio", circ_records.len(), samples, |value| {
-        value.junction_ratio as f32
-    })?;
-    cohort_log_info("Matrix output", "Writing isoform usage matrix...");
-    write_cohort_usage_csr(&store, usage_entries)?;
-    cohort_log_info("Matrix output", "Writing circRNA locus table...");
-    write_cohort_circrna_table(
-        &format!("{store_path}/circRNA.tsv"),
-        circ_records,
-        &isoform_groups,
-        locus_bsj_reads,
-        annotation,
-    )?;
-    cohort_log_info("Matrix output", "Writing circRNA isoform table...");
-    write_cohort_isoform_table(
-        &format!("{store_path}/isoforms.tsv"),
-        usage_entries,
-        &isoform_groups,
-    )?;
+    writer.flush()?;
+    pb.set_style(
+        ProgressStyle::default_bar()
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} loci {msg}",
+            )?
+            .progress_chars("#>-"),
+    );
+    pb.finish_with_message("Completed");
     Ok(())
 }
 
 /// Writes `samples.tsv`, the column-space table shared by all three matrices.
 /// Row k = CSR column k = `sample_list.tsv` order, same as the retired TSV
 /// headers.
-fn write_cohort_samples_table(store_path: &str, sample_ids: &[String]) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(format!("{store_path}/samples.tsv"))?);
+fn write_cohort_samples_table(store_path: &Path, sample_ids: &[String]) -> Result<()> {
+    let mut writer = BufWriter::new(File::create(store_path.join("samples.tsv"))?);
     writeln!(writer, "sample_id")?;
     for sample_id in sample_ids {
         writeln!(writer, "{sample_id}")?;
@@ -15979,8 +16820,8 @@ fn write_cohort_samples_table(store_path: &str, sample_ids: &[String]) -> Result
 /// into the zarr store.
 ///
 /// Samples hold their matrix values columnar and sorted by cohort circ index
-/// (batch 1), so a per-block merge join replaces the TSV writers' per-cell
-/// binary search: cost drops from O(rows x samples x log nnz) to
+/// (batch 1), so a per-block merge join replaces the former per-cell binary
+/// search: cost drops from O(rows x samples x log nnz) to
 /// O(nnz + blocks x samples), which is what makes the 5000-sample store
 /// viable at all. Entries arrive grouped per block but sample-major inside a
 /// block - not CSR row-major - so each block runs count pass -> indptr push
@@ -16079,149 +16920,6 @@ where
     Ok(())
 }
 
-/// Streams the isoform-by-sample EM usage matrix as CSR rows in usage-entry
-/// order (identical to the retired `.isoforms.usage.tsv` row order).
-///
-/// Semantics survive losslessly (user contract, 2026-11-26 + zarr decision
-/// 2026-12-01): a stored entry - including an explicit 0.0 - means the sample
-/// had BSJ observations at the locus (measured); an absent cell means NA
-/// (not measured). Rows stream directly in arrival order, so no reorder
-/// buffer is needed here.
-fn write_cohort_usage_csr(
-    store: &MatrixZarrStore,
-    usage_entries: &[CohortUsageEntry],
-) -> Result<()> {
-    let total_rows: usize = usage_entries
-        .iter()
-        .map(|entry| entry.isoform_ids.len())
-        .sum();
-    let pb = cohort_count_progress_bar(total_rows, "isoforms", "usage");
-    let mut writer = store.csr_matrix::<f32>("isoform_usage")?;
-    for entry in usage_entries {
-        for candidate_idx in 0..entry.isoform_ids.len() {
-            for (col, row) in &entry.per_sample_usage {
-                // The pair's sample index is the CSR column; kept-aligned
-                // rows always cover every candidate, so columns are emitted
-                // ascending exactly as with the dense-None form.
-                writer.push_entry(*col, row[candidate_idx] as f32)?;
-            }
-            writer.push_indptr(writer.nnz())?;
-        }
-    }
-    writer.finish()?;
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
-            )?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-    Ok(())
-}
-
-/// Writes `circRNA.tsv` (12 columns): a full flattening of the `isoforms.gtf`
-/// circRNA feature plus its coordinate columns. Row order = cohort circ
-/// catalog order = `bsj/` and `ratio/` CSR rows.
-///
-/// Fields mirror the GTF writer exactly (same annotation lookups, same
-/// circ_type classifier, same level formula from the best maturity tier), so
-/// the table and the GTF circRNA rows can be diffed cell-by-cell. gene_name /
-/// gene_type degrade to `NA` without annotation, matching the GTF.
-fn write_cohort_circrna_table(
-    path: &str,
-    circ_records: &[CircRecord],
-    isoform_groups: &CohortIsoformGroups,
-    locus_bsj_reads: &HashMap<String, i64>,
-    annotation: Option<&Annotation>,
-) -> Result<()> {
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
-    writeln!(
-        writer,
-        "circRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\tgene_name\tgene_type\tcirc_type\tbsj_reads\tisoform_count\tlevel"
-    )?;
-    let pb = cohort_count_progress_bar(circ_records.len(), "loci", "circRNA table");
-    for circ in circ_records {
-        let strand = circ.strand.chars().next().unwrap_or('.');
-        // Same annotation scan as the GTF circRNA row: circ_type + the
-        // multi-gene gene-info columns (2026-12-01 semantics, comma-joined
-        // in genomic order). Without an annotation the .out gene_id
-        // passthrough and NA names keep the legacy behavior.
-        let scan = scan_circ_annotation(annotation, &circ.chr, circ.start, circ.end, strand);
-        let circ_type = scan.circ_type;
-        let (source_gene_id, gene_name, gene_type) =
-            if annotation.is_some() && !scan.genes.is_empty() {
-                (
-                    scan.genes
-                        .iter()
-                        .map(|(id, _, _)| *id)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    scan.genes
-                        .iter()
-                        .map(|(_, name, _)| *name)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    scan.genes
-                        .iter()
-                        .map(|(_, _, gene_type)| *gene_type)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )
-            } else {
-                (
-                    circ.gene_id.clone(),
-                    annotation
-                        .and_then(|anno| anno.gene_name_map.get(circ.gene_id.as_str()))
-                        .map(String::as_str)
-                        .unwrap_or("NA")
-                        .to_string(),
-                    annotation
-                        .and_then(|anno| anno.gene_type_map.get(circ.gene_id.as_str()))
-                        .map(String::as_str)
-                        .unwrap_or("NA")
-                        .to_string(),
-                )
-            };
-        // Documented invariant: every cohort locus quantifies >=1 isoform, so
-        // the lookup should always hit; the (0, 0) fallback only exists to
-        // keep table row order aligned with the matrix rows if that invariant
-        // ever breaks (level 0 marks the un-quantified locus loudly).
-        let (isoform_count, level) = isoform_groups
-            .find(&circ.id)
-            .map(|group| (group.len, CohortIsoformGroups::level(group) as u32))
-            .unwrap_or((0, 0));
-        let bsj_reads = locus_bsj_reads.get(circ.id.as_str()).copied().unwrap_or(0);
-        writeln!(
-            writer,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            circ.id,
-            circ.chr,
-            circ.start,
-            circ.end,
-            strand,
-            &source_gene_id,
-            &gene_name,
-            &gene_type,
-            circ_type,
-            bsj_reads,
-            isoform_count,
-            level
-        )?;
-        pb.inc(1);
-    }
-    writer.flush()?;
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} loci {msg}",
-            )?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-    Ok(())
-}
-
 /// Formats the UCSC BED12-style block columns for one isoform exon chain:
 /// `exon_lens` (per-exon genomic length `end - start + 1`) and `intron_lens`
 /// (genomic gaps between consecutive exons, `next.start - cur.end - 1`).
@@ -16253,11 +16951,11 @@ fn cohort_isoform_block_columns(exons: &[(i32, i32)]) -> (String, String) {
     (lens, introns)
 }
 
-/// Writes `isoforms.tsv` (18 columns): a full flattening of the `isoforms.gtf`
-/// transcript feature plus the explicit locus back-reference and the UCSC
-/// BED12-style block columns (`exon_lens`/`intron_lens`, see
-/// [`cohort_isoform_block_columns`]). Row order = usage-entry order =
-/// `isoform_usage/` CSR rows.
+/// Formats the `isoforms.tsv` rows (18 columns) of one locus: a full
+/// flattening of the `isoforms.gtf` transcript feature plus the explicit
+/// locus back-reference and the UCSC BED12-style block columns
+/// (`exon_lens`/`intron_lens`, see [`cohort_isoform_block_columns`]). Row
+/// order = rank order = the locus' rows in the `isoform_usage/` CSR.
 ///
 /// Numeric fields reuse the GTF formatting ({:.3} for weakness/score/weight)
 /// so the table and the GTF transcript rows diff cell-by-cell. Exon-level
@@ -16266,105 +16964,91 @@ fn cohort_isoform_block_columns(exons: &[(i32, i32)]) -> (String, String) {
 /// usage isoform ids carry the same rank order, so the default join is an
 /// index-aligned zip; the id check guards against ordering drift and falls
 /// back to an O(group) scan rather than writing a silently mis-joined row.
-fn write_cohort_isoform_table(
-    path: &str,
-    usage_entries: &[CohortUsageEntry],
-    isoform_groups: &CohortIsoformGroups,
-) -> Result<()> {
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
-    writeln!(
-        writer,
-        "isoform_id\tcircRNA_id\tchrom\tstart\tend\tstrand\tsource_gene_id\ttype\tevidence\tweakness\tscore\tbsj_reads\tweight\texon_count\texon_lens\tintron_lens\tisoform_len\tlow_confidence_junctions"
-    )?;
-    let total_rows: usize = usage_entries
-        .iter()
-        .map(|entry| entry.isoform_ids.len())
-        .sum();
-    let pb = cohort_count_progress_bar(total_rows, "isoforms", "isoform table");
-    for entry in usage_entries {
-        let Some(group) = isoform_groups.find(&entry.circ_id) else {
+///
+/// The locus gene-id column uses the same multi-gene annotation scan as the
+/// GTF circRNA row (2026-12-01 semantics): comma-joined overlapping
+/// same-strand genes in genomic order, falling back to the first record's
+/// `.out` gene_id without an annotation. `isoforms.tsv` has no
+/// gene_name/gene_type columns, so only the id list is joined here.
+fn format_cohort_isoform_rows(
+    entry: &CohortUsageEntry,
+    records: &[MajorIsoformRecord],
+    annotation: Option<&Annotation>,
+) -> Result<String> {
+    let first = records.first().ok_or_else(|| {
+        anyhow!(
+            "isoforms.tsv: locus {} present in usage entries but missing from cohort isoform records",
+            entry.circ_id
+        )
+    })?;
+    let scan = scan_circ_annotation(annotation, &first.chr, first.start, first.end, first.strand);
+    let source_gene_id = if annotation.is_some() && !scan.genes.is_empty() {
+        scan.genes
+            .iter()
+            .map(|(id, _, _)| *id)
+            .collect::<Vec<_>>()
+            .join(",")
+    } else {
+        first.source_gene_id.clone()
+    };
+    let mut buf = String::new();
+    for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
+        let record = records
+            .get(candidate_idx)
+            .filter(|record| &record.isoform_id == isoform_id)
+            .or_else(|| {
+                records
+                    .iter()
+                    .find(|record| &record.isoform_id == isoform_id)
+            });
+        let Some(record) = record else {
             bail!(
-                "isoforms.tsv: locus {} present in usage entries but missing from cohort isoform records",
+                "isoforms.tsv: isoform {isoform_id} (locus {}) not found in cohort isoform records",
                 entry.circ_id
             );
         };
-        for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
-            let record = isoform_groups
-                .records
-                .get(group.start + candidate_idx)
-                .filter(|record| &record.isoform_id == isoform_id)
-                .or_else(|| {
-                    isoform_groups.records[group.start..group.start + group.len]
-                        .iter()
-                        .find(|record| &record.isoform_id == isoform_id)
-                });
-            let Some(record) = record else {
-                bail!(
-                    "isoforms.tsv: isoform {isoform_id} (locus {}) not found in cohort isoform records",
-                    entry.circ_id
-                );
-            };
-            let block_columns = cohort_isoform_block_columns(&record.exons);
-            writeln!(
-                writer,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
-                record.isoform_id,
-                entry.circ_id,
-                record.chr,
-                record.start,
-                record.end,
-                record.strand,
-                &group.source_gene_id,
-                record.isoform_origin,
-                record.evidence,
-                record.cov,
-                record.segment_coverage_pct,
-                record.bsj_reads,
-                record.path_score,
-                record.exons.len(),
-                block_columns.0,
-                block_columns.1,
-                record.isoform_len,
-                record.low_confidence_junctions
-            )?;
-            pb.inc(1);
-        }
+        let block_columns = cohort_isoform_block_columns(&record.exons);
+        writeln!(
+            buf,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
+            record.isoform_id,
+            entry.circ_id,
+            record.chr,
+            record.start,
+            record.end,
+            record.strand,
+            &source_gene_id,
+            record.isoform_origin,
+            record.evidence,
+            record.cov,
+            record.segment_coverage_pct,
+            record.bsj_reads,
+            record.path_score,
+            record.exons.len(),
+            block_columns.0,
+            block_columns.1,
+            record.isoform_len,
+            record.low_confidence_junctions
+        )?;
     }
-    writer.flush()?;
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template(
-                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} isoforms {msg}",
-            )?
-            .progress_chars("#>-"),
-    );
-    pb.finish_with_message("Completed");
-    Ok(())
+    Ok(buf)
 }
 
-/// Writes the derived switching report as a per-isoform table (one row per
-/// candidate isoform of switching loci), following the DEG-list convention.
-///
-/// Columns: `major` lists the samples where this isoform is the EM major;
-/// `minor` lists the samples where it is present but not major; `CV` is the
-/// coefficient of variation of usage across samples (higher = stronger
-/// switching signal). Per-sample usage values live in the paired
-/// `.isoforms.usage.tsv`, not duplicated here.
-/// Samples without BSJ observations at a locus (`NA` cells) are excluded
-/// from CV and minor lists (user decision, 2026-11-26).
 /// Writes the BSJ-only BEDPE review track (`<prefix>.bedpe`).
 ///
-/// Shared by the single-sample isoform stage and `ciri-assemble` (user
-/// contract, 2026-11-24; narrowed to BSJ-only on 2026-11-29): BED 0-based
-/// half-open anchor pairs, one BSJ arc per locus (name = circRNA_id, score =
-/// summed expected BSJ reads). BEDPE's design intent is pairwise BSJ arcs, so
-/// internal junctions are deliberately NOT emitted here: they are already
-/// reviewable as `N` CIGAR in `.segments.bam` and as exon structure in
-/// `.isoforms.gtf`, and duplicating them in BEDPE inflated the track with
-/// rows that carry no BSJ semantics. Records arrive usage-ranked and
-/// locus-contiguous from the assemble/build loop.
-fn write_isoform_bedpe(path: &str, records: &[MajorIsoformRecord]) -> Result<usize> {
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(path)?);
+/// Shared by the single-sample isoform stage and the unit tests (user
+/// contract, 2026-11-24; narrowed to BSJ-only on 2026-11-29); the cohort
+/// path streams the same arc text through `CohortOutputSink` instead of
+/// materializing every record first. Records arrive usage-ranked and
+/// locus-contiguous from the assemble/build loop, so a circ_id change marks
+/// the next locus. Returns the number of arcs written.
+/// Writes BSJ-only BEDPE anchor arcs into a staged sibling file, returning the
+/// emitted row count and the closed [`StagedPath`] guard.
+fn write_isoform_bedpe_staged(
+    path: &str,
+    records: &[MajorIsoformRecord],
+) -> Result<(usize, StagedPath)> {
+    let mut writer = StagedOutputFile::create(path, 1024 * 1024)?;
     let mut rows = 0usize;
     let mut idx = 0usize;
     while idx < records.len() {
@@ -16374,103 +17058,127 @@ fn write_isoform_bedpe(path: &str, records: &[MajorIsoformRecord]) -> Result<usi
                 .iter()
                 .take_while(|record| record.circ_id.as_str() == circ_id)
                 .count();
-        let first = &records[idx];
-        // BSJ anchor arc per locus; EM expected reads summed across the
-        // locus isoforms keep the score comparable with the single-sample
-        // junction-read score semantics.
-        let locus_bsj_total: usize = records[idx..group_end]
-            .iter()
-            .map(|record| record.bsj_reads)
-            .sum();
-        // Locus frame comes from the circRNA bounds, not the first isoform's
-        // own chain end (iso1 may end at an internal junction).
-        let (locus_start, locus_end) = (first.start, first.end);
-        if locus_start >= 1 && locus_end >= locus_start {
-            writeln!(
-                writer,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                first.chr,
-                locus_start - 1,
-                locus_start,
-                first.chr,
-                locus_end - 1,
-                locus_end,
-                circ_id,
-                locus_bsj_total,
-                first.strand,
-                first.strand
-            )?;
+        if let Some(row) = format_isoform_bedpe_group(&records[idx..group_end]) {
+            writer.write_all(row.as_bytes())?;
             rows += 1;
         }
         idx = group_end;
     }
-    writer.flush()?;
+    let staged = writer.finish_staged()?;
+    Ok((rows, staged))
+}
+
+/// Test helper that writes and immediately commits a BEDPE file.
+#[cfg(test)]
+fn write_isoform_bedpe(path: &str, records: &[MajorIsoformRecord]) -> Result<usize> {
+    let (rows, staged) = write_isoform_bedpe_staged(path, records)?;
+    staged.commit()?;
     Ok(rows)
 }
 
-fn write_cohort_switching_report(
-    path: &str,
+/// Formats the BSJ anchor arc of one locus as one BEDPE line.
+///
+/// BED 0-based half-open anchor pairs, one arc per locus (name = circRNA_id,
+/// score = summed expected BSJ reads). BEDPE's design intent is pairwise BSJ
+/// arcs, so internal junctions are deliberately NOT emitted here: they are
+/// already reviewable as `N` CIGAR in `.segments.bam` and as exon structure
+/// in `.isoforms.gtf`, and duplicating them in BEDPE inflated the track with
+/// rows that carry no BSJ semantics. Returns `None` when the locus frame is
+/// not a valid BED interval; the single-sample writer and the cohort sink
+/// share this formatter so both tracks stay byte-identical.
+fn format_isoform_bedpe_group(records: &[MajorIsoformRecord]) -> Option<String> {
+    let first = records.first()?;
+    // BSJ anchor arc per locus; EM expected reads summed across the
+    // locus isoforms keep the score comparable with the single-sample
+    // junction-read score semantics.
+    let locus_bsj_total: usize = records.iter().map(|record| record.bsj_reads).sum();
+    // Locus frame comes from the circRNA bounds, not the first isoform's
+    // own chain end (iso1 may end at an internal junction).
+    let (locus_start, locus_end) = (first.start, first.end);
+    (locus_start >= 1 && locus_end >= locus_start).then(|| {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            first.chr,
+            locus_start - 1,
+            locus_start,
+            first.chr,
+            locus_end - 1,
+            locus_end,
+            first.circ_id,
+            locus_bsj_total,
+            first.strand,
+            first.strand
+        )
+    })
+}
+
+/// Formats the `.switching.tsv` rows of one switching locus as a
+/// per-isoform table (one row per candidate isoform), following the DEG-list
+/// convention.
+///
+/// Columns: `major` lists the samples where this isoform is the EM major;
+/// `minor` lists the samples where it is present but not major; `CV` is the
+/// coefficient of variation of usage across samples (higher = stronger
+/// switching signal). Per-sample usage values live in the paired usage
+/// matrix, not duplicated here.
+/// Samples without BSJ observations at a locus (`NA` cells) are excluded
+/// from CV and minor lists (user decision, 2026-11-26). Only loci carrying a
+/// switching call reach this formatter; the cohort sink appends the rows in
+/// output order, which is the former whole-cohort entry order.
+fn format_switching_rows(
+    entry: &CohortUsageEntry,
+    call: &CohortSwitchCall,
     sample_ids: &[String],
-    entries: &[CohortUsageEntry],
-    calls: &[CohortSwitchCall],
-) -> Result<()> {
-    let call_by_locus: std::collections::HashMap<&str, &CohortSwitchCall> =
-        calls.iter().map(|c| (c.circ_id.as_str(), c)).collect();
-    let mut writer = BufWriter::new(File::create(path)?);
-    writeln!(writer, "circRNA_id\tisoform_id\tmajor\tminor\tCV")?;
-    for entry in entries {
-        let Some(call) = call_by_locus.get(entry.circ_id.as_str()) else {
-            continue;
-        };
-        for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
-            let mut major_samples = Vec::new();
-            let mut minor_samples = Vec::new();
-            let mut usage_values = Vec::new();
-            // Measured-only pairs already exclude NA samples: they carry no
-            // usage evidence, are excluded from CV and the minor list, and
-            // can never be majors (the switching guard skips them upstream).
-            for (pair_sample_idx, row) in &entry.per_sample_usage {
-                let sample_idx = *pair_sample_idx as usize;
-                let sample_id = &sample_ids[sample_idx];
-                // Kept-aligned rows always cover every candidate.
-                let usage = row[candidate_idx];
-                let is_major =
-                    call.majors.get(sample_idx).map(String::as_str) == Some(isoform_id.as_str());
-                usage_values.push(usage);
-                if is_major {
-                    major_samples.push(sample_id.clone());
-                } else if usage > 0.0 {
-                    minor_samples.push(sample_id.clone());
-                }
+) -> String {
+    let mut buf = String::new();
+    for (candidate_idx, isoform_id) in entry.isoform_ids.iter().enumerate() {
+        let mut major_samples = Vec::new();
+        let mut minor_samples = Vec::new();
+        let mut usage_values = Vec::new();
+        // Measured-only pairs already exclude NA samples: they carry no
+        // usage evidence, are excluded from CV and the minor list, and
+        // can never be majors (the switching guard skips them upstream).
+        for (pair_sample_idx, row) in &entry.per_sample_usage {
+            let sample_idx = *pair_sample_idx as usize;
+            let sample_id = &sample_ids[sample_idx];
+            // Kept-aligned rows always cover every candidate.
+            let usage = row[candidate_idx];
+            let is_major =
+                call.majors.get(sample_idx).map(String::as_str) == Some(isoform_id.as_str());
+            usage_values.push(usage);
+            if is_major {
+                major_samples.push(sample_id.clone());
+            } else if usage > 0.0 {
+                minor_samples.push(sample_id.clone());
             }
-            // CV: population std / mean over measured samples only; NA
-            // samples must not drag the denominator.
-            let mean = if usage_values.is_empty() {
-                0.0
-            } else {
-                usage_values.iter().sum::<f64>() / usage_values.len() as f64
-            };
-            let variance = usage_values
-                .iter()
-                .map(|&u| (u - mean).powi(2))
-                .sum::<f64>()
-                / usage_values.len().max(1) as f64;
-            let cv = if mean > 0.0 {
-                variance.sqrt() / mean
-            } else {
-                0.0
-            };
-            writeln!(
-                writer,
-                "{}\t{isoform_id}\t{}\t{}\t{cv:.4}",
-                entry.circ_id,
-                major_samples.join(","),
-                minor_samples.join(",")
-            )?;
         }
+        // CV: population std / mean over measured samples only; NA
+        // samples must not drag the denominator.
+        let mean = if usage_values.is_empty() {
+            0.0
+        } else {
+            usage_values.iter().sum::<f64>() / usage_values.len() as f64
+        };
+        let variance = usage_values
+            .iter()
+            .map(|&u| (u - mean).powi(2))
+            .sum::<f64>()
+            / usage_values.len().max(1) as f64;
+        let cv = if mean > 0.0 {
+            variance.sqrt() / mean
+        } else {
+            0.0
+        };
+        // fmt::Write into a String is infallible.
+        let _ = writeln!(
+            buf,
+            "{}\t{isoform_id}\t{}\t{}\t{cv:.4}",
+            entry.circ_id,
+            major_samples.join(","),
+            minor_samples.join(",")
+        );
     }
-    writer.flush()?;
-    Ok(())
+    buf
 }
 
 /// Writes major isoforms as a GTF sidecar with structure audit metadata.
@@ -16478,13 +17186,15 @@ fn write_cohort_switching_report(
 /// The numeric support values live in ordered attributes rather than the GTF
 /// score column because the public schema distinguishes `weakness`, `score`,
 /// and `weight`; using `.` for column six avoids a second ambiguous score.
-fn write_major_isoform_gtf(
+/// Writes the single-sample `.isoforms.gtf` into a staged sibling file and
+/// returns the closed [`StagedPath`] guard for coordinated publication.
+fn write_major_isoform_gtf_staged(
     path: &str,
     records: &[MajorIsoformRecord],
     locus_bsj_reads: &HashMap<String, i64>,
     annotation: Option<&Annotation>,
-) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
+) -> Result<StagedPath> {
+    let mut writer = StagedOutputFile::create(path, 256 * 1024)?;
     // Gene/transcript hierarchy (user contract, 2026-11-24): the circRNA
     // feature is a gene-level summary written ONCE per locus - no transcript
     // identity - while each candidate isoform is defined by its own
@@ -16527,7 +17237,7 @@ fn write_major_isoform_gtf(
     let pb = cohort_count_progress_bar(records.len(), "isoforms", "gtf");
     for window_start in (0..ranges.len()).step_by(GTF_GROUPS_PER_WINDOW) {
         let window_end = (window_start + GTF_GROUPS_PER_WINDOW).min(ranges.len());
-        let formatted: Vec<String> = ranges[window_start..window_end]
+        let formatted: Vec<(String, u64)> = ranges[window_start..window_end]
             .par_chunks(GTF_GROUPS_PER_CHUNK)
             .map(|chunk_ranges| {
                 let mut buf = String::new();
@@ -16535,19 +17245,31 @@ fn write_major_isoform_gtf(
                     let group = &records[group_start..group_end];
                     buf.push_str(&format_major_isoform_gtf_group(
                         group,
-                        locus_bsj_reads,
+                        locus_bsj_reads
+                            .get(group[0].circ_id.as_str())
+                            .copied()
+                            .unwrap_or(0),
                         annotation,
                     )?);
                 }
-                Ok(buf)
+                // Return the exact isoform record count with its formatted
+                // bytes so a chunk of <=256 loci advances the bar by all of
+                // its isoform rows.
+                Ok((
+                    buf,
+                    chunk_ranges
+                        .iter()
+                        .map(|&(group_start, group_end)| (group_end - group_start) as u64)
+                        .sum(),
+                ))
             })
             .collect::<Result<Vec<_>>>()?;
-        for (chunk_idx, chunk) in formatted.into_iter().enumerate() {
+        for (chunk, chunk_progress) in formatted {
             writer.write_all(chunk.as_bytes())?;
-            let chunk_range = &ranges[window_start + chunk_idx * GTF_GROUPS_PER_CHUNK];
-            pb.inc((chunk_range.1 - chunk_range.0) as u64);
+            pb.inc(chunk_progress);
         }
     }
+    let staged = writer.finish_staged()?;
     pb.set_style(
         ProgressStyle::default_bar()
             .template(
@@ -16556,40 +17278,49 @@ fn write_major_isoform_gtf(
             .progress_chars("#>-"),
     );
     pb.finish_with_message("Completed");
-    writer.flush()?;
-    Ok(())
+    Ok(staged)
 }
 
-/// Formats one locus group (circRNA gene row + transcript/exon rows) into
-/// GTF text. Extracted from the writer so the group bodies can format in
-/// parallel (batch 2); the text is identical to the serial loop.
-fn format_major_isoform_gtf_group(
-    group: &[MajorIsoformRecord],
-    locus_bsj_reads: &HashMap<String, i64>,
-    annotation: Option<&Annotation>,
-) -> Result<String> {
-    let mut buf = String::new();
-    let first = &group[0];
-    let circ_id = first.circ_id.as_str();
-    // Locus confidence tier (user contract: 1 完全可靠 / 2 高置信 / 3 低置信),
-    // best-isoform semantics (2026-11-27): the locus inherits its BEST
-    // isoform grade instead of requiring every isoform to qualify - the
-    // all-isoforms rule proved too strict on circAtlas (one estimate would
-    // sink an otherwise proven locus). 1 = the locus has a junction-proven
-    // isoform (tier <= 2); 2 = its best isoform is mature with only
-    // exon-level weakness (tier 3-4); 3 = only estimates (tier 5-8).
+/// Locus confidence tier 1/2/3, shared by the GTF circRNA row and the zarr
+/// `circRNA.tsv` table so the two never disagree on `level`.
+///
+/// Best-isoform semantics (user contract: 1 完全可靠 / 2 高置信 / 3 低置信,
+/// 2026-11-27): the locus inherits its BEST isoform grade instead of
+/// requiring every isoform to qualify - the all-isoforms rule proved too
+/// strict on circAtlas (one estimate would sink an otherwise proven locus).
+/// 1 = the locus has a junction-proven isoform (tier <= 2); 2 = its best
+/// isoform is mature with only exon-level weakness (tier 3-4); 3 = only
+/// estimates (tier 5-8).
+fn major_locus_level(group: &[MajorIsoformRecord]) -> u8 {
     let best_tier = group
         .iter()
         .map(|record| record.maturity_tier)
         .min()
         .unwrap_or(8);
-    let level = if best_tier <= 2 {
+    if best_tier <= 2 {
         1
     } else if best_tier <= 4 {
         2
     } else {
         3
-    };
+    }
+}
+
+/// Formats one locus group (circRNA gene row + transcript/exon rows) into
+/// GTF text. Extracted from the writer so the group bodies can format in
+/// parallel (batch 2); the text is identical to the serial loop. Shared by
+/// the single-sample writer (whole-record map lookup) and the cohort
+/// renderer (per-locus total), which is why the BSJ read sum arrives as a
+/// value instead of the map.
+fn format_major_isoform_gtf_group(
+    group: &[MajorIsoformRecord],
+    locus_bsj_reads: i64,
+    annotation: Option<&Annotation>,
+) -> Result<String> {
+    let mut buf = String::new();
+    let first = &group[0];
+    let circ_id = first.circ_id.as_str();
+    let level = major_locus_level(group);
     // Annotation scan once per locus: circ_type + the multi-gene gene info
     // columns (2026-12-01 user decision - a BSJ crossing two adjacent genes
     // reports all overlapping same-strand genes in genomic order,
@@ -16597,7 +17328,7 @@ fn format_major_isoform_gtf_group(
     // gene_id column and its Java semantics stay unchanged).
     let scan = scan_circ_annotation(annotation, &first.chr, first.start, first.end, first.strand);
     let circ_type = scan.circ_type;
-    let bsj_reads = locus_bsj_reads.get(circ_id).copied().unwrap_or(0);
+    let bsj_reads = locus_bsj_reads;
     // With an annotation the gene fields come from the scan (comma-joined in
     // genomic order, NA entries preserved); without one the .out gene_id
     // passthrough and NA names keep the legacy behavior (two_sample smoke
@@ -16905,33 +17636,35 @@ struct MajorIsoformFastaSummary {
     circ_rnas: usize,
 }
 
-/// Writes reference-derived FASTA sequences for selected major isoforms.
-fn write_major_isoform_fasta(
+/// Writes reference-derived FASTA sequences for structurally reliable mature
+/// isoforms into a staged sibling file.
+fn write_major_isoform_fasta_staged(
     path: &str,
     records: &[MajorIsoformRecord],
     reference: &HashMap<String, String>,
-) -> Result<MajorIsoformFastaSummary> {
-    write_major_isoform_fasta_parallel(path, records, reference, true)
+) -> Result<(MajorIsoformFastaSummary, StagedPath)> {
+    write_major_isoform_fasta_parallel_staged(path, records, reference, true)
 }
 
-/// Writes all isoform sequences to FASTA without the trust gate.
+/// Writes all expressed isoform sequences to a staged FASTA file without the
+/// maturity trust gate.
 ///
 /// Used for the `.isoforms.all.fa` output: every candidate the caller passes
 /// is emitted regardless of structural confidence. Both the single-sample and
 /// cohort callers pre-filter to EM-expressed candidates, so "all" means "every
 /// expressed isoform" rather than "every enumerated chain". The
 /// structurally-confident subset lives in `.isoforms.mature.fa`.
-fn write_all_isoform_fasta(
+fn write_all_isoform_fasta_staged(
     path: &str,
     records: &[MajorIsoformRecord],
     reference: &HashMap<String, String>,
-) -> Result<MajorIsoformFastaSummary> {
+) -> Result<(MajorIsoformFastaSummary, StagedPath)> {
     // all.fa emits every EM-expressed candidate without the trust gate;
     // reuse the batch-2 parallel writer with the gate disabled. The shared
     // record formatter keeps the output byte-identical to the old serial
     // loop, which was the slowest post-EM stage at cohort scale (11s at 883
     // samples, minutes at 5000).
-    write_major_isoform_fasta_parallel(path, records, reference, false)
+    write_major_isoform_fasta_parallel_staged(path, records, reference, false)
 }
 
 /// Formats one FASTA record (header + 80-column wrapped sequence).
@@ -16966,15 +17699,16 @@ fn format_major_isoform_fasta_record(
 }
 
 /// Parallel FASTA writer core (batch 2 speed): formats record chunks on
-/// rayon and concatenates serially - byte-identical to the serial loop.
-fn write_major_isoform_fasta_parallel(
+/// rayon and writes serially into a staged sibling file - byte-identical to
+/// the serial loop.
+fn write_major_isoform_fasta_parallel_staged(
     path: &str,
     records: &[MajorIsoformRecord],
     reference: &HashMap<String, String>,
     apply_mature_gate: bool,
-) -> Result<MajorIsoformFastaSummary> {
+) -> Result<(MajorIsoformFastaSummary, StagedPath)> {
     use rayon::prelude::*;
-    let mut writer = BufWriter::new(File::create(path)?);
+    let mut writer = StagedOutputFile::create(path, 256 * 1024)?;
     // ~256 records per chunk keeps chunk strings small while amortizing
     // rayon task overhead; 80-column wrapping makes sizes predictable.
     const FASTA_RECORDS_PER_CHUNK: usize = 256;
@@ -17003,9 +17737,9 @@ fn write_major_isoform_fasta_parallel(
         summary.isoforms += 1;
         circ_ids.insert(record.circ_id.as_str());
     }
-    writer.flush()?;
+    let staged = writer.finish_staged()?;
     summary.circ_rnas = circ_ids.len();
-    Ok(summary)
+    Ok((summary, staged))
 }
 
 /// Returns whether an isoform is structurally reliable enough for
@@ -17111,11 +17845,20 @@ mod tests {
             clusters_by_chr: HashMap::new(),
             read_len,
             min_mapq: 10,
-            candidates: Vec::new(),
-            outward_read_ids: HashSet::new(),
-            prebuilt_segment_records: Vec::new(),
-            segment_groups: HashMap::new(),
         }
+    }
+
+    /// Builds a per-locus [`MajorSpanIndex`] for tests that previously passed
+    /// raw span slices straight into the isoform helpers (F1a signature
+    /// change); `circ_start` / `circ_end` only affect the `proven` prebuild,
+    /// so arbitrary in-range bounds keep the historical test bodies valid.
+    #[allow(dead_code)]
+    fn test_span_index<'a>(
+        circ_start: i32,
+        circ_end: i32,
+        spans: &'a [MajorAlignedSpan],
+    ) -> MajorSpanIndex<'a> {
+        MajorSpanIndex::new(circ_start, circ_end, spans)
     }
 
     #[test]
@@ -17365,10 +18108,6 @@ mod tests {
             clusters_by_chr: HashMap::new(),
             read_len: 100,
             min_mapq: 10,
-            candidates: Vec::new(),
-            outward_read_ids: HashSet::new(),
-            prebuilt_segment_records: Vec::new(),
-            segment_groups: HashMap::new(),
         };
 
         assert!(is_outward_pair_group(&records, &state));
@@ -17506,10 +18245,6 @@ mod tests {
             clusters_by_chr: HashMap::new(),
             read_len: 100,
             min_mapq: 10,
-            candidates: Vec::new(),
-            outward_read_ids: HashSet::new(),
-            prebuilt_segment_records: Vec::new(),
-            segment_groups: HashMap::new(),
         };
 
         assert!(!is_outward_pair_group(&records, &state));
@@ -17787,7 +18522,6 @@ mod tests {
             isoform_len: 8,
             covered_len: 0,
             isoform_rank: 1,
-            isoform_class: "major".to_string(),
             isoform_origin: "mature".to_string(),
             maturity_tier: 1,
             evidence: "1_all_phased_junc".to_string(),
@@ -17823,7 +18557,6 @@ mod tests {
             isoform_len: 12,
             covered_len: 0,
             isoform_rank: 1,
-            isoform_class: "major".to_string(),
             isoform_origin: "mature".to_string(),
             maturity_tier: 1,
             evidence: "1_all_phased_junc".to_string(),
@@ -17915,7 +18648,6 @@ mod tests {
                 bsj: 2.0,
                 backward: 0.0,
                 outward: 0.0,
-                fsj: 0.0,
             },
         )]
         .into_iter()
@@ -18007,7 +18739,7 @@ mod tests {
             start: 100,
             end: 5000,
             strand: "+".to_string(),
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: String::new(),
         };
         let mut reference = HashMap::new();
@@ -18017,7 +18749,6 @@ mod tests {
             segments_path.to_str().unwrap(),
             &out_prefix,
             &reference,
-            None,
             None,
         )
         .unwrap();
@@ -18072,7 +18803,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 300,
-            junction_read_count: "3".to_string(),
+            junction_read_count: 3,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -18084,7 +18815,6 @@ mod tests {
             segments_path.to_str().unwrap(),
             &out_prefix,
             &reference,
-            None,
             None,
         )
         .unwrap();
@@ -18175,6 +18905,119 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
     }
 
+    /// Verifies that EM expected read counts only update `bsj_reads` and never
+    /// overwrite graph-structure `weakness` (`cov`) or `weight` (`path_score`)
+    /// in either single-sample or cohort (`ciri-assemble`) outputs
+    /// (user contract, 2026-12-13).
+    #[test]
+    fn em_preserves_graph_weakness_and_weight_in_single_and_cohort() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ciri_weakness_weight_contract_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let segments_body = concat!(
+            "read_id\ttype\tcirc_id\tchrom\tstart\tend\tstrand\tis_circular\tis_r1_bsj\tis_r2_bsj\tr1_align_strand\tr2_align_strand\tr1_cigar\tr1_segments\tr2_cigar\tr2_segments\n",
+            // 2 BSJ reads support both internal junctions 150->221 and 300->371.
+            "r1\tbsj\tchrT:100|500\tchrT\t100\t500\t+\t1\t1\t0\t+\t+\t21M70N80M70N30M\t480-500:+|<bsj>|100-150:+|221-300:+|371-400:+\t30M\t440-469:+\n",
+            "r2\tbsj\tchrT:100|500\tchrT\t100\t500\t+\t1\t1\t0\t+\t+\t21M70N80M70N30M\t480-500:+|<bsj>|100-150:+|221-300:+|371-400:+\t30M\t440-469:+\n",
+            // 2 BSJ reads support only internal junction 150->221 (edge weight 4 vs 2).
+            "r3\tbsj\tchrT:100|500\tchrT\t100\t500\t+\t1\t1\t0\t+\t+\t21M70N30M\t480-500:+|<bsj>|100-150:+|221-250:+\t30M\t260-289:+\n",
+            "r4\tbsj\tchrT:100|500\tchrT\t100\t500\t+\t1\t1\t0\t+\t+\t21M70N30M\t480-500:+|<bsj>|100-150:+|221-250:+\t30M\t260-289:+\n",
+            // 1 BSJ read crosses BSJ without an internal junction (5 total BSJ reads).
+            "r5\tbsj\tchrT:100|500\tchrT\t100\t500\t+\t1\t1\t0\t+\tNA\t52M\t480-500:+|<bsj>|100-130:+\tNA\tNA\n",
+        );
+        let s1_prefix = tmp_dir.join("s1").to_string_lossy().to_string();
+        let s2_prefix = tmp_dir.join("s2").to_string_lossy().to_string();
+        let single_prefix = tmp_dir.join("single").to_string_lossy().to_string();
+        let cohort_prefix = tmp_dir.join("cohort").to_string_lossy().to_string();
+        let s1_segments = format!("{s1_prefix}.segments");
+        std::fs::write(&s1_segments, segments_body).unwrap();
+        std::fs::write(format!("{s2_prefix}.segments"), segments_body).unwrap();
+        let out_header = "circRNA_ID\tchr\tcircRNA_start\tcircRNA_end\t#junction_reads\tSM_MS_SMS\t#non_junction_reads\tjunction_reads_ratio\tcircRNA_type\tgene_id\tstrand\tjunction_reads_ID\tScore\n";
+        let out_row = format!(
+            "{out_header}chrT:100|500\tchrT\t100\t500\t5\t5_0_0\t0\t1.00\texon\tgeneT\t+\tr1,r2,r3,r4,r5\t5\n"
+        );
+        std::fs::write(format!("{s1_prefix}.out"), &out_row).unwrap();
+        std::fs::write(format!("{s2_prefix}.out"), &out_row).unwrap();
+
+        let circ = CircRecord {
+            id: "chrT:100|500".to_string(),
+            chr: "chrT".to_string(),
+            start: 100,
+            end: 500,
+            junction_read_count: 5,
+            gene_id: "geneT".to_string(),
+            strand: "+".to_string(),
+        };
+        let mut reference = HashMap::new();
+        reference.insert("chrT".to_string(), "ACGT".repeat(200));
+
+        // Single-sample: 5 BSJ reads total, internal edge weights are 4.0 and 2.0
+        // -> weakness = 2.000, weight = 6.000, bsj_reads = 5.
+        build_major_isoforms_from_segments_file(
+            &[circ],
+            &s1_segments,
+            &single_prefix,
+            &reference,
+            None,
+        )
+        .unwrap();
+        let single_gtf = std::fs::read_to_string(format!("{single_prefix}.isoforms.gtf")).unwrap();
+        let single_tx = single_gtf
+            .lines()
+            .find(|line| line.contains("\tCIRI\ttranscript\t"))
+            .expect("single-sample transcript row");
+        assert!(single_tx.contains("bsj_reads \"5\";"), "{single_tx}");
+        assert!(single_tx.contains("weakness \"2.000\";"), "{single_tx}");
+        assert!(single_tx.contains("weight \"6.000\";"), "{single_tx}");
+
+        // Cohort (2 identical samples): 10 BSJ reads total, pooled edge weights
+        // are 8.0 and 4.0 -> weakness = 4.000, weight = 12.000, bsj_reads = 10.
+        run_ciri_assemble(
+            CohortAssembleConfig {
+                samples: vec![
+                    CohortSampleInput {
+                        sample_id: "s1".to_string(),
+                        prefix: s1_prefix,
+                    },
+                    CohortSampleInput {
+                        sample_id: "s2".to_string(),
+                        prefix: s2_prefix,
+                    },
+                ],
+                out_prefix: &cohort_prefix,
+                reference: &reference,
+                annotation: None,
+                zarr_output: true,
+            },
+            &CohortLogger::stderr_only(),
+        )
+        .unwrap();
+        let cohort_gtf = std::fs::read_to_string(format!("{cohort_prefix}.isoforms.gtf")).unwrap();
+        let cohort_tx = cohort_gtf
+            .lines()
+            .find(|line| line.contains("\tCIRI\ttranscript\t"))
+            .expect("cohort transcript row");
+        assert!(cohort_tx.contains("bsj_reads \"10\";"), "{cohort_tx}");
+        assert!(cohort_tx.contains("weakness \"4.000\";"), "{cohort_tx}");
+        assert!(cohort_tx.contains("weight \"12.000\";"), "{cohort_tx}");
+        let iso_tsv =
+            std::fs::read_to_string(format!("{cohort_prefix}.matrix.zarr/isoforms.tsv")).unwrap();
+        let iso_cols: Vec<&str> = iso_tsv
+            .lines()
+            .nth(1)
+            .expect("isoforms.tsv row")
+            .split('\t')
+            .collect();
+        assert_eq!(iso_cols[9], "4.000", "weakness column: {iso_tsv}");
+        assert_eq!(iso_cols[11], "10", "bsj_reads column: {iso_tsv}");
+        assert_eq!(iso_cols[12], "12.000", "weight column: {iso_tsv}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     /// NA-skip anomaly check (2026-11-26 contract): a single-sample locus is
     /// always backed by this sample's own Summary BSJ, so a `.out` row whose
     /// locus has zero BSJ segment rows must surface as `em_na_loci` and emit
@@ -18201,7 +19044,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 300,
-            junction_read_count: "2".to_string(),
+            junction_read_count: 2,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -18210,7 +19053,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 400,
             end: 600,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -18222,7 +19065,6 @@ mod tests {
             segments_path.to_str().unwrap(),
             &out_prefix,
             &reference,
-            None,
             None,
         )
         .unwrap();
@@ -18297,22 +19139,25 @@ mod tests {
         let mut reference = HashMap::new();
         reference.insert("chrT".to_string(), "ACGT".repeat(100));
 
-        let summary = run_ciri_assemble(CohortAssembleConfig {
-            samples: vec![
-                CohortSampleInput {
-                    sample_id: "sample1".to_string(),
-                    prefix: s1_prefix.clone(),
-                },
-                CohortSampleInput {
-                    sample_id: "sample2".to_string(),
-                    prefix: s2_prefix.clone(),
-                },
-            ],
-            out_prefix: &out_prefix,
-            reference: &reference,
-            annotation: None,
-            zarr_output: false,
-        })
+        let summary = run_ciri_assemble(
+            CohortAssembleConfig {
+                samples: vec![
+                    CohortSampleInput {
+                        sample_id: "sample1".to_string(),
+                        prefix: s1_prefix.clone(),
+                    },
+                    CohortSampleInput {
+                        sample_id: "sample2".to_string(),
+                        prefix: s2_prefix.clone(),
+                    },
+                ],
+                out_prefix: &out_prefix,
+                reference: &reference,
+                annotation: None,
+                zarr_output: false,
+            },
+            &CohortLogger::stderr_only(),
+        )
         .unwrap();
 
         assert_eq!(summary.samples, 2);
@@ -18344,22 +19189,25 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}.bsj.tsv", out_prefix));
         let _ = std::fs::remove_file(format!("{}.ratio.tsv", out_prefix));
         let _ = std::fs::remove_file(format!("{}.isoforms.usage.tsv", out_prefix));
-        run_ciri_assemble(CohortAssembleConfig {
-            samples: vec![
-                CohortSampleInput {
-                    sample_id: "sample1".to_string(),
-                    prefix: s1_prefix.clone(),
-                },
-                CohortSampleInput {
-                    sample_id: "sample2".to_string(),
-                    prefix: s2_prefix.clone(),
-                },
-            ],
-            out_prefix: &out_prefix,
-            reference: &reference,
-            annotation: None,
-            zarr_output: true,
-        })
+        run_ciri_assemble(
+            CohortAssembleConfig {
+                samples: vec![
+                    CohortSampleInput {
+                        sample_id: "sample1".to_string(),
+                        prefix: s1_prefix.clone(),
+                    },
+                    CohortSampleInput {
+                        sample_id: "sample2".to_string(),
+                        prefix: s2_prefix.clone(),
+                    },
+                ],
+                out_prefix: &out_prefix,
+                reference: &reference,
+                annotation: None,
+                zarr_output: true,
+            },
+            &CohortLogger::stderr_only(),
+        )
         .unwrap();
         // Replacement contract: the three matrix TSVs stay absent.
         assert!(!std::path::Path::new(&format!("{}.bsj.tsv", out_prefix)).exists());
@@ -18672,7 +19520,10 @@ mod tests {
             },
         ];
 
-        assert!((major_segment_coverage_pct(&exons, &spans) - 65.0).abs() < 1e-6);
+        assert!(
+            (major_segment_coverage_pct(&exons, &test_span_index(100, 500, &spans),) - 65.0).abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -18690,7 +19541,10 @@ mod tests {
         // Detection-based coverage (2026-11-30 user decision): a base counts
         // once when any aligned block overlaps it, regardless of assignment
         // weight, so one fractional backward block fully covers its span.
-        assert!((major_segment_coverage_pct(&exons, &spans) - 100.0).abs() < 1e-6);
+        assert!(
+            (major_segment_coverage_pct(&exons, &test_span_index(100, 500, &spans),) - 100.0).abs()
+                < 1e-6
+        );
     }
 
     #[test]
@@ -18700,7 +19554,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 1000,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         }];
@@ -18769,7 +19623,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 20500,
-            junction_read_count: "3".to_string(),
+            junction_read_count: 3,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -18794,7 +19648,7 @@ mod tests {
                 &HashMap::new(),
                 &HashMap::new(),
                 &HashMap::new(),
-                &[],
+                &test_span_index(circ.start, circ.end, &[]),
                 true,
             )
             .exons,
@@ -18809,7 +19663,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &[],
+            &test_span_index(circ.start, circ.end, &[]),
             true,
         );
         assert_eq!(build.origin(), "estimate");
@@ -18826,7 +19680,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 120,
             end: 420,
-            junction_read_count: "3".to_string(),
+            junction_read_count: 3,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -18856,7 +19710,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 1534,
-            junction_read_count: "2".to_string(),
+            junction_read_count: 2,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -18909,7 +19763,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &spans,
+            &test_span_index(circ.start, circ.end, &spans),
             true,
         );
         assert_eq!(build.exons, vec![(100, 1397), (1406, 1534)]);
@@ -18932,7 +19786,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &[],
+            &test_span_index(100, 500, &[]),
             true,
         );
         assert_eq!(build.exons, vec![(100, 150), (220, 260), (450, 500)]);
@@ -18963,7 +19817,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &spans,
+            &test_span_index(100, 500, &spans),
             true,
         );
         assert_eq!(build.exons, vec![(100, 500)]);
@@ -18986,7 +19840,10 @@ mod tests {
             outward: 0.0,
             max_bsj_backward: 1.0,
         }];
-        assert!(!major_edge_has_high_conf_exclusion(edge, &short_overrun));
+        assert!(!major_edge_has_high_conf_exclusion(
+            edge,
+            &test_span_index(100, 500, &short_overrun),
+        ));
 
         let anchored_span = vec![MajorAlignedSpan {
             start: 141,
@@ -18996,7 +19853,10 @@ mod tests {
             outward: 0.0,
             max_bsj_backward: 1.0,
         }];
-        assert!(major_edge_has_high_conf_exclusion(edge, &anchored_span));
+        assert!(major_edge_has_high_conf_exclusion(
+            edge,
+            &test_span_index(100, 500, &anchored_span),
+        ));
     }
 
     #[test]
@@ -19028,7 +19888,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &spans,
+            &test_span_index(100, 500, &spans),
             true,
         );
         assert_eq!(build.exons, vec![(100, 500)]);
@@ -19065,7 +19925,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &spans,
+            &test_span_index(100, 500, &spans),
             true,
         );
         assert_eq!(build.exons, vec![(100, 500)]);
@@ -19084,7 +19944,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &[],
+            &test_span_index(100, 500, &[]),
             true,
         );
         assert_eq!(build.exons, vec![(100, 500)]);
@@ -19103,7 +19963,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &[],
+            &test_span_index(100, 400, &[]),
             true,
         );
         assert_eq!(build.exons, vec![(100, 400)]);
@@ -19125,7 +19985,6 @@ mod tests {
                 bsj: 1.0,
                 backward: 0.0,
                 outward: 0.0,
-                fsj: 0.0,
             },
         );
         let build = major_exons_from_edges(
@@ -19137,7 +19996,7 @@ mod tests {
             &support,
             &HashMap::new(),
             &HashMap::new(),
-            &[],
+            &test_span_index(100, 500, &[]),
             false,
         );
         assert_eq!(build.exons, vec![(100, 150), (450, 500)]);
@@ -19171,7 +20030,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
-            &[],
+            &test_span_index(100, 500, &[]),
             false,
         );
         assert_eq!(build.exons, vec![(100, 150), (220, 260), (450, 500)]);
@@ -19258,7 +20117,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 500,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "geneT".to_string(),
             strand: "+".to_string(),
         };
@@ -19294,7 +20153,7 @@ mod tests {
             chr: "chr18".to_string(),
             start: 29234877,
             end: 29255341,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "NA".to_string(),
             strand: "-".to_string(),
         };
@@ -19360,7 +20219,7 @@ mod tests {
             chr: "chrT".to_string(),
             start: 100,
             end: 300,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "NA".to_string(),
             strand: "-".to_string(),
         };
@@ -19372,7 +20231,6 @@ mod tests {
             segments_path.to_str().unwrap(),
             &out_prefix,
             &reference,
-            None,
             None,
         )
         .unwrap();
@@ -19442,10 +20300,6 @@ mod tests {
             },
             read_len: 150,
             min_mapq: 10,
-            candidates: Vec::new(),
-            outward_read_ids: HashSet::new(),
-            prebuilt_segment_records: Vec::new(),
-            segment_groups: HashMap::new(),
         };
 
         let enriched = add_non_bsj_local_clip_alignments(&records, &state);
@@ -20053,7 +20907,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20099,7 +20953,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 349,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20171,7 +21025,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 209,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20409,7 +21263,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20471,7 +21325,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 103,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "-".to_string(),
         };
@@ -20581,7 +21435,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 349,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "-".to_string(),
         };
@@ -20641,7 +21495,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20692,7 +21546,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20740,7 +21594,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 1000,
             end: 2000,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20800,7 +21654,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 93298946,
             end: 93299217,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -20886,7 +21740,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -21578,7 +22432,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 349,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -21665,7 +22519,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 349,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -21737,7 +22591,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -21779,7 +22633,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -21821,7 +22675,7 @@ mod tests {
             chr: "chr1".to_string(),
             start: 100,
             end: 199,
-            junction_read_count: "1".to_string(),
+            junction_read_count: 1,
             gene_id: "GENE1".to_string(),
             strand: "+".to_string(),
         };
@@ -21911,143 +22765,68 @@ mod tests {
     }
 
     #[test]
-    fn forward_junction_table_clusters_shifted_duplicates() {
-        let mut table = ForwardJunctionTable::default();
-        for _ in 0..3 {
-            // Use the production aggregation entry point; raw per-strand
-            // booleans were only a test-side convenience wrapper.
-            table.observe_counts("chr1", 100, 200, 1, 0);
-        }
-        table.observe_counts("chr1", 101, 201, 1, 0);
-        table.observe_counts("chr1", 100, 200, 0, 1);
-        table.finalize();
-
-        let spans = table.junctions_within("chr1", 50, 250);
-        // Cluster representative keeps the highest-count member's coordinates and
-        // sums strand-resolved counts.
-        assert_eq!(spans, vec![(100, 200, 4, 1)]);
-        assert!(table.junctions_within("chr2", 50, 250).is_empty());
+    fn format_profile_secs_one_decimal_round_half_up() {
+        // Sub-0.1s values always collapse to "0.0": the timing granularity
+        // is meaningless in a slow-locus log line.
+        assert_eq!(format_profile_secs(0.04), "0.0");
+        assert_eq!(format_profile_secs(0.06), "0.0");
+        assert_eq!(format_profile_secs(0.1), "0.1");
+        // 0.95 pins the round-half-up display contract: Rust's plain
+        // `{:.1}` would print "0.9" because the nearest double to 0.95 is
+        // just below the half point.
+        assert_eq!(format_profile_secs(0.95), "1.0");
+        assert_eq!(format_profile_secs(123.44), "123.4");
     }
 
     #[test]
-    fn fsj_tier_never_changes_circular_output_weight() {
-        let support = MajorEdgeSupport {
-            bsj: 0.0,
-            backward: 0.0,
-            outward: 0.0,
-            fsj: 12.0,
+    fn format_slow_locus_profile_renders_full_line_exactly() {
+        let profile = CohortLocusProfile {
+            assemble_secs: 12.0,
+            em_secs: 34.0,
+            other_secs: 5.0,
+            total_secs: 51.0,
+            n_candidates: 3,
+            n_samples_obs: 7,
+            obs_collapsed: 11,
+            obs_raw: 23,
+            n_classes: 4,
         };
-        // The forward junction tier only feeds block inference fallback; it
-        // must never leak into path_score/cov weight.
-        assert_eq!(major_edge_weight(&support), 0.0);
-    }
-
-    #[test]
-    fn circular_edges_block_fsj_edges_inside_the_same_block() {
-        let block_start = 100;
-        let block_end = 1000;
-        let mut support: HashMap<MajorEdge, MajorEdgeSupport> = HashMap::new();
-        let bsj_edge = MajorEdge {
-            donor_end: 199,
-            acceptor_start: 300,
-            strand: '+',
-        };
-        let fsj_edge = MajorEdge {
-            donor_end: 299,
-            acceptor_start: 500,
-            strand: '+',
-        };
-        support.insert(
-            bsj_edge,
-            MajorEdgeSupport {
-                bsj: 5.0,
-                backward: 0.0,
-                outward: 0.0,
-                fsj: 0.0,
-            },
-        );
-        support.insert(
-            fsj_edge,
-            MajorEdgeSupport {
-                bsj: 0.0,
-                backward: 0.0,
-                outward: 0.0,
-                fsj: 500.0,
-            },
-        );
-        let edges = major_infer_block_edges(
-            block_start,
-            block_end,
-            '+',
-            &[(100, 199), (201, 300), (301, 1000)],
-            &support,
-            &[],
-        );
-        assert!(
-            edges.contains(&bsj_edge),
-            "circular edge must survive: {edges:?}"
-        );
-        assert!(
-            !edges.contains(&fsj_edge),
-            "fsj edge must not override a block that has circular evidence: {edges:?}"
+        // Byte-exact contract of the slow-locus log line (field order and
+        // separators are the user-facing log surface).
+        assert_eq!(
+            format_slow_locus_profile("chr1:+:2147483000-2147483647", 12, &profile),
+            "slow locus chr1:+:2147483000-2147483647 bin=12 samples=7 obs=11/23 cand=3 classes=4 assemble=12.0s em=34.0s other=5.0s total=51.0s"
         );
     }
 
     #[test]
-    fn block_inference_prefers_fsj_edges_over_annotation_projection() {
-        use std::collections::HashMap as StdHashMap;
-        let block_start = 100;
-        let block_end = 1000;
-        let mut support: StdHashMap<MajorEdge, MajorEdgeSupport> = StdHashMap::new();
-        let fsj_edge = MajorEdge {
-            donor_end: 199,
-            acceptor_start: 500,
-            strand: '+',
-        };
-        support.insert(
-            fsj_edge,
-            MajorEdgeSupport {
-                bsj: 0.0,
-                backward: 0.0,
-                outward: 0.0,
-                fsj: 12.0,
-            },
+    fn format_slow_locus_profile_default_profile_is_all_zeroes() {
+        let profile = CohortLocusProfile::default();
+        assert_eq!(
+            format_slow_locus_profile("chr9:-:100-200", 0, &profile),
+            "slow locus chr9:-:100-200 bin=0 samples=0 obs=0/0 cand=0 classes=0 assemble=0.0s em=0.0s other=0.0s total=0.0s"
         );
-        let annotation_exons = vec![(100, 199), (201, 300), (301, 1000)];
-        let edges = major_infer_block_edges(
-            block_start,
-            block_end,
-            '+',
-            &annotation_exons,
-            &support,
-            &[],
-        );
-        assert!(
-            edges.contains(&fsj_edge),
-            "fsj-supported edge must be selected: {edges:?}"
-        );
-        // The zero-weight annotation edge must not outrank or replace the fsj edge.
-        assert!(edges.iter().all(|edge| *edge == fsj_edge));
     }
 
     #[test]
-    fn forward_junction_collector_reads_sam_with_sa_pairs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("probe.sam");
-        let sam_text = "\
-@HD\tVN:1.6\tSO:queryname
-@SQ\tSN:chr1\tLN:100000
-r1\t99\tchr1\t1000\t60\t50M100S\t=\t1500\t650\t*\t*\tNM:i:0\tSA:Z:chr1,1500,+,50M50H,60,0;
-r1\t2145\tchr1\t1500\t60\t50M50H\t=\t1000\t650\t*\t*\tNM:i:0\tSA:Z:chr1,1000,+,50M100S,60,0;
-r2\t0\tchr1\t3000\t60\t50M100S\t*\t0\t0\t*\t*\tNM:i:0\tSA:Z:chr1,3500,+,50M50H,60,99;
-r3\t0\tchr1\t4000\t5\t50M100S\t*\t0\t0\t*\t*\tNM:i:0\tSA:Z:chr1,4500,+,50M50H,60,0;
-";
-        std::fs::write(&path, sam_text).unwrap();
-        let table = collect_forward_junctions(path.to_str().unwrap(), 10).unwrap();
-        let spans = table.junctions_within("chr1", 900, 5000);
-        // r1's primary<->supplementary pair is counted from both records; r2's SA
-        // is dropped by the NM filter and r3 falls under the MAPQ threshold.
-        assert_eq!(spans, vec![(1049, 1500, 2, 0)]);
+    fn parse_cohort_locus_profile_threshold_validates_input() {
+        assert_eq!(parse_cohort_locus_profile_threshold(None), Ok(1.0));
+        assert_eq!(parse_cohort_locus_profile_threshold(Some("0.05")), Ok(0.05));
+        // Trimming mirrors the other CIRI_* numeric env parsers.
+        assert_eq!(parse_cohort_locus_profile_threshold(Some(" 2 ")), Ok(2.0));
+        // Zero is legal: it makes every locus log (deliberate debugging
+        // mode).
+        assert_eq!(parse_cohort_locus_profile_threshold(Some("0")), Ok(0.0));
+        // Reject: non-numeric, negative, explicit empty value, NaN (the
+        // float parser accepts "nan", but a NaN threshold can never fire and
+        // would silently disable the log), and infinity ("inf"/"infinity"
+        // parse fine, but no duration can reach them either).
+        assert!(parse_cohort_locus_profile_threshold(Some("abc")).is_err());
+        assert!(parse_cohort_locus_profile_threshold(Some("-1")).is_err());
+        assert!(parse_cohort_locus_profile_threshold(Some("")).is_err());
+        assert!(parse_cohort_locus_profile_threshold(Some("nan")).is_err());
+        assert!(parse_cohort_locus_profile_threshold(Some("inf")).is_err());
+        assert!(parse_cohort_locus_profile_threshold(Some("infinity")).is_err());
     }
 }
 
@@ -22058,7 +22837,7 @@ fn pseudo_all_exclusion_veto_rejects_contradicted_chain() {
         chr: "chrT".to_string(),
         start: 100,
         end: 900,
-        junction_read_count: "10".to_string(),
+        junction_read_count: 10,
         gene_id: "g".to_string(),
         strand: "+".to_string(),
     };
@@ -22074,7 +22853,6 @@ fn pseudo_all_exclusion_veto_rejects_contradicted_chain() {
             bsj: 3.0,
             backward: 0.0,
             outward: 0.0,
-            fsj: 0.0,
         },
     );
     // Junction-exclusive evidence contradicts the skip junction: the chain must
@@ -22111,7 +22889,7 @@ fn pseudo_all_exclusion_veto_rejects_contradicted_chain() {
 /// `min_exon_reads` but counts as unsupported for `zero_read_exons`.
 #[test]
 fn major_exon_support_weights_and_zero_threshold() {
-    let exons = vec![(100, 200), (300, 400)];
+    let exons = vec![(100, 200), (300, 400), (600, 700)];
     let spans = vec![
         // Covers exon 1 fully: weight 1.0 + 0.5 from two reads.
         MajorAlignedSpan {
@@ -22141,11 +22919,14 @@ fn major_exon_support_weights_and_zero_threshold() {
         },
     ];
     let support = major_exon_support(&exons, &spans);
-    assert_eq!(support.len(), 2);
+    assert_eq!(support.len(), 3);
     assert!((support[0] - 1.5).abs() < 1e-9);
     assert!((support[1] - 0.001).abs() < 1e-9);
     assert!(support[1] < MAJOR_EXON_ZERO_READ_WEIGHT);
     assert!(support[0] >= MAJOR_EXON_ZERO_READ_WEIGHT);
+    // Exon 3 has no overlapping span: the zero must stay positive so the
+    // `exon_reads` attribute prints `0.0` and never `-0.0`.
+    assert_eq!(support[2].to_bits(), 0.0f64.to_bits());
 }
 
 #[test]
@@ -22168,7 +22949,6 @@ fn cohort_isoform_bedpe_emits_locus_bsj_arc_only() {
             isoform_len: 0,
             covered_len: 0,
             isoform_rank: 1,
-            isoform_class: "major".to_string(),
             isoform_origin: "mature".to_string(),
             maturity_tier: 1,
             evidence: "1_all_phased_junc".to_string(),
@@ -22306,7 +23086,8 @@ fn cohort_ingest_assigns_non_bsj_evidence_from_samples_without_the_locus() {
     ];
     // Batch-2 binned pipeline: cohort set first, per-sample spill, then one
     // bin rebuild — the exact phase-2/3 path the full run uses.
-    let (_assemblies, cohort_circs) = load_cohort_sample_values(&samples).unwrap();
+    let (_assemblies, cohort_circs) =
+        load_cohort_sample_values(&samples, &CohortLogger::stderr_only()).unwrap();
     assert_eq!(cohort_circs.len(), 1);
     assert_eq!(cohort_circs[0].id, LOCUS);
     let edge = MajorEdge {
@@ -22315,7 +23096,7 @@ fn cohort_ingest_assigns_non_bsj_evidence_from_samples_without_the_locus() {
         strand: '+',
     };
     let circ_lookup = build_major_circ_lookup(&cohort_circs);
-    let layout = build_cohort_bin_layout(&cohort_circs);
+    let layout = build_cohort_bin_layout(&cohort_circs, 2);
     // Single bucket = both samples in one spill file (batch-2 bucket layout);
     let spill_path = temp_dir.path().join("spill_bucket.tmp");
     spill_bucket_cohort_evidence(
@@ -22343,6 +23124,10 @@ fn cohort_ingest_assigns_non_bsj_evidence_from_samples_without_the_locus() {
         None,
         &crate::em::InsertModelParams::default(),
         &indicatif::ProgressBar::hidden(),
+        // Profiling is off in tests: no logger output and no per-locus
+        // statistics, matching production default behavior.
+        &CohortLogger::stderr_only(),
+        None,
     )
     .unwrap();
     let bin_support = {
@@ -22419,6 +23204,282 @@ fn spill_pattern_stats(readers: &[CohortSpillReader], bin: usize) -> (u32, u64, 
 mod spill_roundtrip_tests {
     use super::*;
 
+    /// Serial reference oracle for [`load_cohort_sample_values`] (2026-12-16).
+    ///
+    /// Preserved verbatim from the pre-parallelization HEAD `8cd3f5f`: the
+    /// two serial `.out` loops (pass A union fold + pass C columnar build)
+    /// whose outputs the chunked/wave pass A and sample-parallel pass C must
+    /// reproduce exactly. Property tests compare `cohort_circ_records` field
+    /// by field and `sample_assemblies` value by value (f64 via `to_bits`).
+    #[cfg(test)]
+    fn load_cohort_sample_values_reference(
+        samples: &[CohortSampleInput],
+        logger: &CohortLogger,
+    ) -> Result<(Vec<MajorSampleAssembly>, Vec<CircRecord>)> {
+        // Pass 1 (.out tables), in two .out reads so the O(samples x loci) value
+        // maps never co-reside with the read-level ingest data (2026-11-30
+        // batch-1 memory work). Ingest is still serial today; the planned
+        // sample-parallel stage keeps these bars and only changes the work order
+        // behind them.
+        logger.info("Loading samples", "Loading circRNA tables...");
+        let out_pb = cohort_count_progress_bar(samples.len(), "samples", "");
+        // Phase A: cohort union + per-id read sums. Nothing per-sample is
+        // retained; first sample wins per circ id, exactly matching the old
+        // HashMap `or_insert` order over fixed sample order.
+        let mut union_by_id: HashMap<String, CircRecord> = HashMap::new();
+        let mut union_read_counts: HashMap<String, u64> = HashMap::new();
+        for sample in samples {
+            out_pb.set_message(sample.sample_id.clone());
+            let out_path = format!("{}.out", sample.prefix);
+            accumulate_cohort_circ_union(&out_path, &mut union_by_id, &mut union_read_counts)?;
+            out_pb.inc(1);
+        }
+        out_pb.set_style(
+            ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} samples {msg}")?
+                .progress_chars("#>-"),
+        );
+        out_pb.finish_with_message("Completed");
+
+        let cohort_circ_records = cohort_circ_records_from_union(union_by_id, union_read_counts);
+        let circ_index_by_id: HashMap<&str, usize> = cohort_circ_records
+            .iter()
+            .enumerate()
+            .map(|(idx, circ)| (circ.id.as_str(), idx))
+            .collect();
+        // Phase C: re-read each .out and emit the columnar per-sample values
+        // keyed by cohort circ index. Each sample's transient value map is
+        // dropped as soon as its columnar vec is built, so the resident cost per
+        // sample is one 24-byte entry per called locus.
+        logger.info("Loading samples", "Indexing sample BSJ reads...");
+        let value_pb = cohort_count_progress_bar(samples.len(), "samples", "");
+        let mut sample_assemblies = Vec::with_capacity(samples.len());
+        for sample in samples {
+            value_pb.set_message(sample.sample_id.clone());
+            let out_path = format!("{}.out", sample.prefix);
+            let values = load_major_circ_sample_values(&out_path)?;
+            let mut circ_values: Vec<SampleCircValue> = values
+                .into_iter()
+                .map(|(id, value)| SampleCircValue {
+                    cohort_index: (*circ_index_by_id
+                        .get(id.as_str())
+                        .unwrap_or_else(|| panic!("circ {} vanished between .out passes", id)))
+                        as u32,
+                    bsj_reads: value.0,
+                    junction_ratio: value.1,
+                })
+                .collect();
+            circ_values.sort_by_key(|value| value.cohort_index);
+            value_pb.inc(1);
+            sample_assemblies.push(MajorSampleAssembly {
+                sample_id: sample.sample_id.clone(),
+                circ_values,
+            });
+        }
+        value_pb.set_style(
+            ProgressStyle::default_bar()
+                .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} samples {msg}")?
+                .progress_chars("#>-"),
+        );
+        value_pb.finish_with_message("Completed");
+        Ok((sample_assemblies, cohort_circ_records))
+    }
+
+    /// Byte-exact reference oracle for [`spill_bucket_cohort_evidence`] (2026-12-16).
+    ///
+    /// This is the pre-rewrite implementation preserved verbatim: it scans
+    /// every catalog locus per sample and skips empty ones. The rank-routed
+    /// production writer must emit byte-identical spill files, so property
+    /// tests run both functions on identical fixtures and compare the raw
+    /// bytes. Kept out of release builds because the full-locus empty probe
+    /// it performs is exactly the phase-2 cost the rewrite removes.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn spill_bucket_cohort_evidence_reference(
+        circ_records: &[CircRecord],
+        circ_lookup: &MajorCircLookup,
+        layout: &CohortBinLayout,
+        samples: &[CohortSampleInput],
+        sample_idx_base: usize,
+        spill_path: &str,
+        spill_pb: &ProgressBar,
+    ) -> Result<()> {
+        use std::io::{Seek, Write};
+        let n_bins = layout.bin_circs.len();
+        let mut writer = BufWriter::with_capacity(128 * 1024, File::create(spill_path)?);
+        let mut header = Vec::new();
+        spill_codec::u32(&mut header, COHORT_SPILL_MAGIC);
+        writer.write_all(&header)?;
+        let mut pos = header.len() as u64;
+        // One zstd compressor and scratch pair per worker bucket avoids millions
+        // of context allocations across samples and bins.
+        let mut compressor = zstd::bulk::Compressor::new(COHORT_SPILL_ZSTD_LEVEL)
+            .context("initialize cohort spill zstd compressor")?;
+        let mut raw_buf = Vec::new();
+        let mut compressed_buf = Vec::new();
+        let mut blocks: Vec<SpillBlockFooter> = Vec::with_capacity(samples.len());
+        for (i, sample) in samples.iter().enumerate() {
+            let sample_idx = (sample_idx_base + i) as u32;
+            let block_offset = pos;
+            let mut accum = SampleEvidenceAccumulator::new();
+            let segments_path = format!("{}.segments", sample.prefix);
+            let file = File::open(&segments_path)
+                .with_context(|| format!("open segments {}", segments_path))?;
+            let mut lines = BufReader::new(file).lines();
+            let header = lines
+                .next()
+                .transpose()?
+                .ok_or_else(|| anyhow!("empty segments file: {}", segments_path))?;
+            let columns = major_segments_columns(&header, &segments_path)?;
+            for (idx, line_result) in lines.enumerate() {
+                let line = line_result?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let line_no = idx + 2;
+                let cols: Vec<&str> = line.split('\t').collect();
+                let (row, tier) = parse_major_segments_data_row(
+                    &cols,
+                    columns,
+                    &circ_lookup.circ_by_id,
+                    &segments_path,
+                    line_no,
+                )?;
+                let assignments = assign_major_circs_from_segments(
+                    row.type_name,
+                    row.circ_id,
+                    row.chrom,
+                    row.start,
+                    row.end,
+                    row.r1_segments,
+                    row.r2_segments,
+                    &circ_lookup.circ_by_id,
+                    &circ_lookup.circ_index_by_chr,
+                    circ_records,
+                );
+                for assignment in assignments {
+                    let circ = &circ_records[assignment.circ_index];
+                    let (_r1_is_chimeric, _r2_is_chimeric, r1_junctions, r2_junctions) =
+                        major_row_alignment_chains(row.r1_segments, row.r2_segments, circ);
+                    let record_span_vec =
+                        major_row_record_spans(row.r1_segments, row.r2_segments, circ);
+                    let record_edges = major_row_edge_set(&r1_junctions, &r2_junctions);
+                    let record_links = major_row_link_set(&r1_junctions, &r2_junctions);
+                    accum.absorb(
+                        assignment.circ_index,
+                        tier,
+                        assignment.weight,
+                        &record_span_vec,
+                        &record_edges,
+                        &record_links,
+                    );
+                }
+            }
+            let sorted_spans = accum.take_sorted_spans();
+            let sorted_patterns = accum.take_sorted_patterns();
+            let SampleEvidenceAccumulator {
+                edge_agg,
+                link_agg,
+                bsj_read_totals,
+                ..
+            } = accum;
+            // Emit the sample's sections bin by bin, recording each section's
+            // offset relative to the block start for the footer index.
+            let mut bin_offsets: Vec<u64> = Vec::with_capacity(n_bins);
+            for circ_indices in &layout.bin_circs {
+                // Both whole empty bins and empty individual loci within a
+                // non-empty bin are omitted: an absent circ means "no evidence
+                // from this sample" (NA semantics), which `run_cohort_bin`
+                // reproduces through `CohortBinEvidence::new`. Skipping empty
+                // per-locus entries saves 28 bytes per empty `(sample, locus)`
+                // pair on sparse cohorts without changing decoded semantics.
+                // The presence test must cover ALL evidence kinds - a single-exon
+                // locus has BSJ patterns but an empty edge set, so keying the
+                // check on the edge map alone would silently drop its EM input.
+                let mut section: Vec<SpillCircEvidence> = Vec::new();
+                for &circ_index in circ_indices {
+                    let total_reads = bsj_read_totals.get(&circ_index).copied().unwrap_or(0);
+                    let edges = edge_agg.get(&circ_index);
+                    let links = link_agg.get(&circ_index);
+                    let spans = sorted_spans.get(&circ_index);
+                    let patterns = sorted_patterns.get(&circ_index);
+                    if total_reads == 0
+                        && edges.is_none()
+                        && links.is_none()
+                        && spans.is_none()
+                        && patterns.is_none()
+                    {
+                        continue;
+                    }
+                    let mut edge_entries: Vec<(MajorEdge, MajorEdgeSupport)> = edges
+                        .map(|map| map.iter().map(|(e, s)| (*e, *s)).collect())
+                        .unwrap_or_default();
+                    edge_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    let mut link_entries: Vec<(MajorJunctionLink, MajorLinkSupport)> = links
+                        .map(|map| map.iter().map(|(l, s)| (*l, *s)).collect())
+                        .unwrap_or_default();
+                    link_entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    let entry = SpillCircEvidence {
+                        circ_index,
+                        total_reads,
+                        edge_support: edge_entries,
+                        link_support: link_entries,
+                        spans: spans.cloned().unwrap_or_default(),
+                        patterns: patterns.cloned().unwrap_or_default(),
+                    };
+                    if !entry.is_empty() {
+                        section.push(entry);
+                    }
+                }
+                if section.is_empty() {
+                    // Sentinel offset omits both the on-disk empty frame and the
+                    // corresponding phase-3 `pread` syscall.
+                    bin_offsets.push(EMPTY_SPILL_BIN_OFFSET);
+                    continue;
+                }
+                encode_spill_section_into(&section, &mut raw_buf);
+                let rel_offset = pos - block_offset;
+                let written = write_framed_spill_section(
+                    &mut writer,
+                    &raw_buf,
+                    &mut compressor,
+                    &mut compressed_buf,
+                )?;
+                bin_offsets.push(rel_offset);
+                pos += written as u64;
+            }
+            blocks.push(SpillBlockFooter {
+                sample_idx,
+                block_offset,
+                bin_offsets,
+            });
+            // Per-sample progress: the caller's bucket-granularity inc kept the
+            // bar frozen for the entire bucket (~182 samples, ~hours at 5000-
+            // sample scale) while the spill tmp files grew steadily - the exact
+            // "no output but tmp grows" report of 2026-12-01. Incrementing here
+            // (after the sample's parse + section write completes) makes the bar
+            // and its ETA track the real work.
+            spill_pb.inc(1);
+        }
+        // Footer: block table with per-(sample, bin) section offsets, then the
+        // footer's own absolute offset as the last 8 bytes.
+        let footer_offset = writer.stream_position()?;
+        debug_assert_eq!(footer_offset, pos);
+        let mut footer = Vec::new();
+        spill_codec::u32(&mut footer, blocks.len() as u32);
+        for block in &blocks {
+            spill_codec::u32(&mut footer, block.sample_idx);
+            spill_codec::u64(&mut footer, block.block_offset);
+            for &rel in &block.bin_offsets {
+                spill_codec::u64(&mut footer, rel);
+            }
+        }
+        writer.write_all(&footer)?;
+        writer.write_all(&footer_offset.to_le_bytes())?;
+        writer.flush()?;
+        Ok(())
+    }
+
     #[test]
     fn spill_section_roundtrips() {
         let mut edges = std::collections::HashSet::new();
@@ -22445,7 +23506,6 @@ mod spill_roundtrip_tests {
                     bsj: 3.0,
                     backward: 0.5,
                     outward: 0.05,
-                    fsj: 0.0,
                 },
             )],
             link_support: vec![(
@@ -22485,5 +23545,2306 @@ mod spill_roundtrip_tests {
         assert_eq!(d.patterns.len(), 1);
         assert_eq!(d.patterns[0].count, 3);
         assert_eq!(d.patterns[0].spans, vec![(100, 150), (300, 350)]);
+    }
+
+    /// Builds a catalog locus for the layout tests (3 BSJ reads, one gene).
+    fn layout_circ(id: &str, chr: &str, start: i32) -> CircRecord {
+        CircRecord {
+            id: id.to_string(),
+            chr: chr.to_string(),
+            start,
+            end: start + 500,
+            junction_read_count: 3,
+            gene_id: "G1".to_string(),
+            strand: "+".to_string(),
+        }
+    }
+
+    /// Byte estimate of one `layout_circ` locus at `n_samples`.
+    fn layout_circ_bytes(n_samples: usize) -> u64 {
+        COHORT_LOCUS_BASE_BYTES
+            + n_samples as u64 * COHORT_LOCUS_BYTES_PER_SAMPLE
+            + 3 * COHORT_LOCUS_BYTES_PER_READ
+    }
+
+    #[test]
+    fn cohort_locus_estimate_grows_with_samples_and_reads() {
+        let mut circ = layout_circ("c0", "chr1", 100);
+        assert_eq!(
+            cohort_locus_estimated_bytes(&circ, 0),
+            COHORT_LOCUS_BASE_BYTES + 3 * COHORT_LOCUS_BYTES_PER_READ
+        );
+        circ.junction_read_count = 10;
+        assert_eq!(
+            cohort_locus_estimated_bytes(&circ, 5),
+            COHORT_LOCUS_BASE_BYTES
+                + 5 * COHORT_LOCUS_BYTES_PER_SAMPLE
+                + 10 * COHORT_LOCUS_BYTES_PER_READ
+        );
+    }
+
+    #[test]
+    fn cohort_bin_budget_scales_only_beyond_the_bin_cap() {
+        // Small catalogs keep the default per-bin working-set target.
+        assert_eq!(cohort_bin_budget(1), COHORT_BIN_BUDGET_BYTES);
+        // Exactly budget x max bins still fits the default.
+        let cap = COHORT_BIN_BUDGET_BYTES * COHORT_BIN_MAX_COUNT as u64;
+        assert_eq!(cohort_bin_budget(cap), COHORT_BIN_BUDGET_BYTES);
+        // One byte more: the budget grows so the bin count stays capped.
+        assert_eq!(cohort_bin_budget(cap + 1), COHORT_BIN_BUDGET_BYTES + 1);
+    }
+
+    #[test]
+    fn build_cohort_bin_layout_orders_loci_without_presorted_input() {
+        let circs = vec![
+            layout_circ("c0", "chrX", 100),
+            layout_circ("c1", "chr10", 100),
+            layout_circ("c2", "chr2", 300),
+            layout_circ("c3", "chrM", 100),
+            layout_circ("c4", "chr2", 100),
+            layout_circ("c5", "chr2", 200),
+        ];
+        // A budget far above the catalog leaves the chromosome change as
+        // the only split rule.
+        let layout = build_cohort_bin_layout_with_budget(&circs, 2, u64::MAX / 4);
+        // Human-readable chromosome order (numbers before letters, chr2
+        // before chr10) and coordinate order inside the chromosome replace
+        // the unsorted catalog order.
+        assert_eq!(layout.output_order, vec![4, 5, 2, 1, 3, 0]);
+        assert_eq!(
+            layout.bin_circs,
+            vec![vec![4, 5, 2], vec![1], vec![3], vec![0]]
+        );
+        // Streaming contract: concatenating the bins reproduces the output
+        // order exactly (the sink walks both sequences in lockstep).
+        let streamed: Vec<usize> = layout.bin_circs.iter().flatten().copied().collect();
+        assert_eq!(streamed, layout.output_order);
+    }
+
+    #[test]
+    fn build_cohort_bin_layout_splits_on_budget_before_chromosome_changes() {
+        let circs: Vec<CircRecord> = (0..7)
+            .map(|idx| layout_circ(&format!("c{idx}"), "chr1", 100 + idx * 1000))
+            .collect();
+        // Two loci per bin: the third locus would exceed the budget.
+        let two_loci = 2 * layout_circ_bytes(2);
+        let layout = build_cohort_bin_layout_with_budget(&circs, 2, two_loci);
+        assert_eq!(
+            layout.bin_circs,
+            vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]]
+        );
+        // One byte short of two loci: every locus opens its own bin.
+        let layout = build_cohort_bin_layout_with_budget(&circs, 2, two_loci - 1);
+        assert_eq!(
+            layout.bin_circs,
+            (0..7).map(|idx| vec![idx]).collect::<Vec<_>>()
+        );
+        // A locus always gets a bin even when it alone exceeds the budget.
+        let layout = build_cohort_bin_layout_with_budget(&circs, 2, 1);
+        assert_eq!(layout.bin_circs.len(), 7);
+    }
+
+    #[test]
+    fn build_cohort_bin_layout_never_spans_chromosomes() {
+        let circs = vec![
+            layout_circ("c0", "chr1", 100),
+            layout_circ("c1", "chr1", 200),
+            layout_circ("c2", "chr2", 100),
+            layout_circ("c3", "chr2", 200),
+        ];
+        // The budget would admit all four loci; the chromosome boundary
+        // still opens a new bin so each bin maps to one chromosome.
+        let layout = build_cohort_bin_layout_with_budget(&circs, 2, 4 * layout_circ_bytes(2));
+        assert_eq!(layout.bin_circs, vec![vec![0, 1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn build_cohort_bin_layout_caps_loci_per_bin() {
+        let n = COHORT_BIN_MAX_LOCI + 1;
+        let circs: Vec<CircRecord> = (0..n)
+            .map(|idx| layout_circ(&format!("c{idx}"), "chr1", 100 + idx as i32 * 1000))
+            .collect();
+        let layout = build_cohort_bin_layout_with_budget(&circs, 2, u64::MAX / 4);
+        assert_eq!(layout.bin_circs.len(), 2);
+        assert_eq!(layout.bin_circs[0].len(), COHORT_BIN_MAX_LOCI);
+        assert_eq!(layout.bin_circs[1], vec![COHORT_BIN_MAX_LOCI]);
+    }
+
+    #[test]
+    fn build_cohort_bin_layout_production_budget_follows_sample_count() {
+        // Same catalog, more samples: every locus estimate grows with the
+        // sample count, so the production layout must split more finely
+        // instead of keeping the few-sample bin packing.
+        let circs: Vec<CircRecord> = (0..6)
+            .map(|idx| layout_circ(&format!("c{idx}"), "chr1", 100 + idx * 1000))
+            .collect();
+        let few = build_cohort_bin_layout(&circs, 1);
+        // With one sample the whole catalog is far below the 64 MiB budget
+        // and below the locus cap, so it packs into a single bin.
+        assert_eq!(few.bin_circs, vec![vec![0, 1, 2, 3, 4, 5]]);
+        assert_eq!(few.output_order, vec![0, 1, 2, 3, 4, 5]);
+        // A sample count that pushes three loci past the budget: locus
+        // bytes = base + n x per_sample + reads x per_read.
+        let bytes_per_locus_three =
+            (COHORT_BIN_BUDGET_BYTES - COHORT_LOCUS_BASE_BYTES - 3 * COHORT_LOCUS_BYTES_PER_READ)
+                / (3 * COHORT_LOCUS_BYTES_PER_SAMPLE);
+        let n_samples = (bytes_per_locus_three + 1) as usize;
+        let many = build_cohort_bin_layout(&circs, n_samples);
+        assert_eq!(many.bin_circs, vec![vec![0, 1], vec![2, 3], vec![4, 5]]);
+    }
+
+    #[test]
+    fn cohort_output_sink_rejects_out_of_order_loci() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("cohort");
+        let mut sink =
+            CohortOutputSink::create(prefix.to_str().unwrap(), &[], None, None, 2).unwrap();
+        // Locus 1 arrives where the catalog expects locus 0.
+        let error = sink
+            .write_window(vec![vec![RenderedCohortLocus::unquantified(1)]], &[0, 1])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cohort output order violation"),
+            "{error}"
+        );
+        // The in-order window is accepted and leaves empty, header-only
+        // outputs exactly like an empty cohort.
+        sink.write_window(
+            vec![vec![RenderedCohortLocus::unquantified(0)], vec![]],
+            &[0, 1],
+        )
+        .unwrap();
+        let counts = sink.finish().unwrap();
+        assert_eq!(counts.quantified_loci, 0);
+        assert_eq!(counts.isoforms, 0);
+        assert_eq!(counts.circ_table, None);
+        assert_eq!(
+            std::fs::read_to_string(prefix.with_extension("isoforms.gtf")).unwrap(),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(prefix.with_extension("isoforms.usage.tsv")).unwrap(),
+            "isoform_id\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(prefix.with_extension("switching.tsv")).unwrap(),
+            "circRNA_id\tisoform_id\tmajor\tminor\tCV\n"
+        );
+    }
+
+    #[test]
+    fn cohort_output_sink_drop_preserves_existing_files_and_cleans_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("cohort");
+        let suffixes = [
+            "isoforms.gtf",
+            "bedpe",
+            "isoforms.all.fa",
+            "isoforms.mature.fa",
+            "isoforms.usage.tsv",
+            "switching.tsv",
+        ];
+        for suffix in suffixes {
+            std::fs::write(prefix.with_extension(suffix), "previous-complete\n").unwrap();
+        }
+        {
+            let mut sink = CohortOutputSink::create(
+                prefix.to_str().unwrap(),
+                &["S1".to_string()],
+                None,
+                None,
+                1,
+            )
+            .unwrap();
+            sink.write_window(vec![vec![RenderedCohortLocus::unquantified(0)]], &[0])
+                .unwrap();
+            // Drop without finish_staged()/commit() to simulate a mid-phase failure.
+        }
+        for suffix in suffixes {
+            assert_eq!(
+                std::fs::read_to_string(prefix.with_extension(suffix)).unwrap(),
+                "previous-complete\n",
+                "existing {suffix} must survive uncommitted sink drop"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            suffixes.len(),
+            "no temporary files may remain after uncommitted sink drop"
+        );
+    }
+
+    #[test]
+    fn windowed_cohort_tsv_matrices_format_exact_cells_and_stage_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let bsj_path = dir.path().join("cohort.bsj.tsv");
+        let ratio_path = dir.path().join("cohort.ratio.tsv");
+        std::fs::write(&bsj_path, "prev-bsj\n").unwrap();
+        std::fs::write(&ratio_path, "prev-ratio\n").unwrap();
+
+        let n_loci = 600usize;
+        let circ_infos: Vec<CohortCircInfo> = (0..n_loci)
+            .map(|idx| CohortCircInfo {
+                id: format!("chr1:{}|{}", idx + 1, idx + 101),
+            })
+            .collect();
+        let sample_ids = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+
+        // Cover chunk boundaries (254..258, 511..512), first/last rows, an
+        // empty sample, and a denser sample with varying ratios.
+        let s1_hits = [0usize, 1, 254, 255, 256, 257, 511, 512, 599];
+        let s1_values: Vec<SampleCircValue> = s1_hits
+            .iter()
+            .map(|&idx| SampleCircValue {
+                cohort_index: idx as u32,
+                bsj_reads: (idx as u64) + 3,
+                junction_ratio: ((idx % 97) as f64) / 100.0,
+            })
+            .collect();
+        let s3_values: Vec<SampleCircValue> = (0..n_loci)
+            .step_by(3)
+            .map(|idx| SampleCircValue {
+                cohort_index: idx as u32,
+                bsj_reads: (idx as u64) * 2 + 1,
+                junction_ratio: 0.125 + ((idx % 7) as f64) * 0.1,
+            })
+            .collect();
+        let samples = vec![
+            MajorSampleAssembly {
+                sample_id: "S1".to_string(),
+                circ_values: s1_values,
+            },
+            MajorSampleAssembly {
+                sample_id: "S2".to_string(),
+                circ_values: Vec::new(),
+            },
+            MajorSampleAssembly {
+                sample_id: "S3".to_string(),
+                circ_values: s3_values,
+            },
+        ];
+
+        let bsj_staged = write_cohort_bsj_matrix_staged(
+            bsj_path.to_str().unwrap(),
+            &sample_ids,
+            &circ_infos,
+            &samples,
+        )
+        .unwrap();
+        let ratio_staged = write_cohort_ratio_matrix_staged(
+            ratio_path.to_str().unwrap(),
+            &sample_ids,
+            &circ_infos,
+            &samples,
+        )
+        .unwrap();
+
+        // Before commit, existing targets remain untouched.
+        assert_eq!(std::fs::read_to_string(&bsj_path).unwrap(), "prev-bsj\n");
+        assert_eq!(
+            std::fs::read_to_string(&ratio_path).unwrap(),
+            "prev-ratio\n"
+        );
+
+        bsj_staged.commit().unwrap();
+        ratio_staged.commit().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        let mut expected_bsj = String::from("circRNA_id\tS1\tS2\tS3\n");
+        let mut expected_ratio = String::from("circRNA_id\tS1\tS2\tS3\n");
+        for (idx, info) in circ_infos.iter().enumerate() {
+            expected_bsj.push_str(&info.id);
+            expected_ratio.push_str(&info.id);
+            for sample in &samples {
+                let found = sample
+                    .circ_values
+                    .iter()
+                    .find(|value| value.cohort_index as usize == idx);
+                let bsj = found.map(|value| value.bsj_reads).unwrap_or(0);
+                let ratio = found.map(|value| value.junction_ratio).unwrap_or(0.0);
+                let _ = write!(expected_bsj, "\t{bsj}");
+                let _ = write!(expected_ratio, "\t{ratio:.6}");
+            }
+            expected_bsj.push('\n');
+            expected_ratio.push('\n');
+        }
+        assert_eq!(std::fs::read_to_string(&bsj_path).unwrap(), expected_bsj);
+        assert_eq!(
+            std::fs::read_to_string(&ratio_path).unwrap(),
+            expected_ratio
+        );
+    }
+
+    #[test]
+    fn parse_major_segments_data_row_validates_columns_types_coords_and_bsj_id() {
+        let header = "read_id\ttype\tcirc_id\tchrom\tstart\tend\tr1_segments\tr2_segments";
+        let columns = major_segments_columns(header, "sample.segments").unwrap();
+        let mut circ_by_id = HashMap::new();
+        circ_by_id.insert("chr1:100|500", 0usize);
+
+        // Valid bsj, backward, and outward rows pass (non-BSJ rows carry NA circ_id).
+        let valid_bsj = [
+            "r1",
+            "bsj",
+            "chr1:100|500",
+            "chr1",
+            "100",
+            "500",
+            "450-500:+|<bsj>|100-150:+",
+            "NA",
+        ];
+        let (row, tier) =
+            parse_major_segments_data_row(&valid_bsj, columns, &circ_by_id, "sample.segments", 2)
+                .unwrap();
+        assert_eq!(tier, MajorEvidenceTier::Bsj);
+        assert_eq!(row.circ_id, "chr1:100|500");
+
+        for (type_name, expected) in [
+            ("backward", MajorEvidenceTier::Backward),
+            ("outward", MajorEvidenceTier::Outward),
+        ] {
+            let valid_non_bsj = [
+                "r2",
+                type_name,
+                "NA",
+                "chr1",
+                "100",
+                "500",
+                "100-200:+",
+                "400-500:+",
+            ];
+            let (_, tier) = parse_major_segments_data_row(
+                &valid_non_bsj,
+                columns,
+                &circ_by_id,
+                "sample.segments",
+                3,
+            )
+            .unwrap();
+            assert_eq!(tier, expected);
+        }
+
+        // Truncated row naming the first missing required column.
+        let truncated = ["r3", "bsj", "chr1:100|500", "chr1", "100"];
+        let err =
+            parse_major_segments_data_row(&truncated, columns, &circ_by_id, "sample.segments", 4)
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("sample.segments:4"), "{err}");
+        assert!(err.to_string().contains("`end`"), "{err}");
+
+        // Unknown type tag.
+        let bad_type = [
+            "r4",
+            "forward",
+            "NA",
+            "chr1",
+            "100",
+            "500",
+            "100-200:+",
+            "NA",
+        ];
+        let err =
+            parse_major_segments_data_row(&bad_type, columns, &circ_by_id, "sample.segments", 5)
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("sample.segments:5"), "{err}");
+        assert!(
+            err.to_string().contains("invalid .segments row type"),
+            "{err}"
+        );
+
+        // Unparseable start or end coordinate.
+        let bad_start = [
+            "r5",
+            "backward",
+            "NA",
+            "chr1",
+            "NA",
+            "500",
+            "100-200:+",
+            "NA",
+        ];
+        let err =
+            parse_major_segments_data_row(&bad_start, columns, &circ_by_id, "sample.segments", 6)
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("sample.segments:6"), "{err}");
+        assert!(err.to_string().contains("`start`"), "{err}");
+
+        let bad_end = [
+            "r6",
+            "outward",
+            "NA",
+            "chr1",
+            "100",
+            "xyz",
+            "100-200:+",
+            "NA",
+        ];
+        let err =
+            parse_major_segments_data_row(&bad_end, columns, &circ_by_id, "sample.segments", 7)
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("sample.segments:7"), "{err}");
+        assert!(err.to_string().contains("`end`"), "{err}");
+
+        // BSJ row referencing a circ_id absent from the companion `.out` catalog.
+        let unknown_bsj = [
+            "r7",
+            "bsj",
+            "chr1:900|1200",
+            "chr1",
+            "900",
+            "1200",
+            "1150-1200:+|<bsj>|900-950:+",
+            "NA",
+        ];
+        let err =
+            parse_major_segments_data_row(&unknown_bsj, columns, &circ_by_id, "sample.segments", 8)
+                .err()
+                .unwrap();
+        assert!(err.to_string().contains("sample.segments:8"), "{err}");
+        assert!(err.to_string().contains("chr1:900|1200"), "{err}");
+    }
+
+    #[test]
+    fn collect_major_isoform_support_reports_file_line_on_mismatched_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let segments_path = dir.path().join("mismatch.segments");
+        std::fs::write(
+            &segments_path,
+            concat!(
+                "read_id\ttype\tcirc_id\tchrom\tstart\tend\tr1_segments\tr2_segments\n",
+                "\n",
+                "r1\tbsj\tchr1:100|500\tchr1\t100\t500\t450-500:+|<bsj>|100-150:+\tNA\n",
+                "r2\tbsj\tchr1:999|1500\tchr1\t999\t1500\t1450-1500:+|<bsj>|999-1050:+\tNA\n",
+            ),
+        )
+        .unwrap();
+        let circ = CircRecord {
+            id: "chr1:100|500".to_string(),
+            chr: "chr1".to_string(),
+            start: 100,
+            end: 500,
+            strand: "+".to_string(),
+            junction_read_count: 1,
+            gene_id: String::new(),
+        };
+        let lookup = build_major_circ_lookup(std::slice::from_ref(&circ));
+        let err = collect_major_isoform_support(
+            std::slice::from_ref(&circ),
+            &lookup,
+            segments_path.to_str().unwrap(),
+        )
+        .err()
+        .unwrap();
+        // Blank line is line 2, valid row is line 3, mismatched row is line 4.
+        let msg = err.to_string();
+        assert!(msg.contains(":4 "), "{msg}");
+        assert!(msg.contains("chr1:999|1500"), "{msg}");
+    }
+
+    #[test]
+    fn spill_section_skips_empty_entries_and_preserves_partial_evidence() {
+        let empty_entry = |circ_index: usize| SpillCircEvidence {
+            circ_index,
+            total_reads: 0,
+            edge_support: Vec::new(),
+            link_support: Vec::new(),
+            spans: Vec::new(),
+            patterns: Vec::new(),
+        };
+
+        // A section with only empty entries encodes to a zero-length payload.
+        let only_empty = vec![empty_entry(0), empty_entry(1)];
+        let empty_payload = encode_spill_section(&only_empty);
+        assert!(empty_payload.is_empty());
+        assert!(decode_spill_section(&empty_payload).unwrap().is_empty());
+
+        // Non-empty entries carrying any single evidence kind must survive.
+        let section = vec![
+            empty_entry(0),
+            SpillCircEvidence {
+                circ_index: 2,
+                total_reads: 1,
+                edge_support: Vec::new(),
+                link_support: Vec::new(),
+                spans: Vec::new(),
+                patterns: Vec::new(),
+            },
+            SpillCircEvidence {
+                circ_index: 4,
+                total_reads: 0,
+                edge_support: Vec::new(),
+                link_support: Vec::new(),
+                spans: vec![MajorAlignedSpan {
+                    start: 100,
+                    end: 200,
+                    bsj: 0.0,
+                    backward: 0.5,
+                    outward: 0.0,
+                    max_bsj_backward: 0.5,
+                }],
+                patterns: Vec::new(),
+            },
+            SpillCircEvidence {
+                circ_index: 5,
+                total_reads: 0,
+                edge_support: Vec::new(),
+                link_support: Vec::new(),
+                spans: Vec::new(),
+                patterns: vec![MajorBsjReadObservation {
+                    edges: std::collections::HashSet::new(),
+                    spans: vec![(100, 200)],
+                    count: 2,
+                }],
+            },
+            empty_entry(9),
+        ];
+        let payload = encode_spill_section(&section);
+        let decoded = decode_spill_section(&payload).unwrap();
+        let ids: Vec<usize> = decoded.iter().map(|c| c.circ_index).collect();
+        assert_eq!(ids, vec![2, 4, 5]);
+        assert_eq!(decoded[0].total_reads, 1);
+        assert_eq!(decoded[1].spans.len(), 1);
+        assert_eq!(decoded[2].patterns.len(), 1);
+    }
+
+    #[test]
+    fn spill_framed_section_compresses_and_roundtrips() {
+        let mut section = Vec::new();
+        for offset in 0..8usize {
+            let base = 10_000 + (offset as i32) * 100;
+            let edge = MajorEdge {
+                donor_end: base + 120,
+                acceptor_start: base + 340,
+                strand: '+',
+            };
+            let mut obs_edges = std::collections::HashSet::new();
+            obs_edges.insert(edge);
+            section.push(SpillCircEvidence {
+                circ_index: offset,
+                total_reads: 4,
+                edge_support: vec![(
+                    edge,
+                    MajorEdgeSupport {
+                        bsj: 4.0,
+                        backward: 0.0,
+                        outward: 0.0,
+                    },
+                )],
+                link_support: vec![(
+                    MajorJunctionLink::new(MajorJunction::Bsj, MajorJunction::Edge(edge)),
+                    MajorLinkSupport {
+                        bsj: 4.0,
+                        backward: 0.0,
+                        outward: 0.0,
+                    },
+                )],
+                spans: vec![MajorAlignedSpan {
+                    start: base,
+                    end: base + 500,
+                    bsj: 4.0,
+                    backward: 0.0,
+                    outward: 0.0,
+                    max_bsj_backward: 4.0,
+                }],
+                patterns: vec![MajorBsjReadObservation {
+                    edges: obs_edges,
+                    spans: vec![(base, base + 120), (base + 340, base + 500)],
+                    count: 4,
+                }],
+            });
+        }
+        let mut raw_buf = Vec::new();
+        encode_spill_section_into(&section, &mut raw_buf);
+        assert!(raw_buf.len() >= COHORT_SPILL_MIN_COMPRESS_BYTES);
+
+        let mut compressor = zstd::bulk::Compressor::new(COHORT_SPILL_ZSTD_LEVEL).unwrap();
+        let mut compressed_buf = Vec::new();
+        let mut framed = Vec::new();
+        let written =
+            write_framed_spill_section(&mut framed, &raw_buf, &mut compressor, &mut compressed_buf)
+                .unwrap();
+        assert_eq!(written, framed.len());
+        let frame_header = u32::from_le_bytes(framed[..4].try_into().unwrap());
+        assert_ne!(
+            frame_header & SPILL_SECTION_ZSTD_FLAG,
+            0,
+            "compressible section should use zstd framing"
+        );
+        assert!(
+            framed.len() < raw_buf.len() + 4,
+            "compressed frame ({}) must shrink raw frame ({})",
+            framed.len(),
+            raw_buf.len() + 4
+        );
+
+        // Wrap into a minimal spill file with one compressed bin and one empty bin.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let spill_path = temp_dir.path().join("compressed.tmp");
+        {
+            use std::io::Write;
+            let mut file = File::create(&spill_path).unwrap();
+            file.write_all(&COHORT_SPILL_MAGIC.to_le_bytes()).unwrap();
+            file.write_all(&framed).unwrap();
+            let footer_offset = 4u64 + framed.len() as u64;
+            let mut footer = Vec::new();
+            spill_codec::u32(&mut footer, 1);
+            spill_codec::u32(&mut footer, 0);
+            spill_codec::u64(&mut footer, 4);
+            spill_codec::u64(&mut footer, 0);
+            spill_codec::u64(&mut footer, EMPTY_SPILL_BIN_OFFSET);
+            file.write_all(&footer).unwrap();
+            file.write_all(&footer_offset.to_le_bytes()).unwrap();
+        }
+
+        let reader = CohortSpillReader::open(spill_path.to_str().unwrap(), 2).unwrap();
+        let mut scratch = SpillReadScratch::new().unwrap();
+        let decoded = reader.read_bin_with_scratch(0, 0, &mut scratch).unwrap();
+        assert_eq!(decoded.len(), section.len());
+        for (got, expected) in decoded.iter().zip(section.iter()) {
+            assert_eq!(got.circ_index, expected.circ_index);
+            assert_eq!(got.total_reads, expected.total_reads);
+            assert_eq!(got.edge_support.len(), expected.edge_support.len());
+            assert_eq!(got.link_support.len(), expected.link_support.len());
+            assert_eq!(got.spans.len(), expected.spans.len());
+            assert_eq!(got.patterns.len(), expected.patterns.len());
+            assert_eq!(got.patterns[0].count, expected.patterns[0].count);
+        }
+        assert!(reader
+            .read_bin_with_scratch(0, 1, &mut scratch)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn spill_framed_section_falls_back_to_raw_without_inflation() {
+        let mut compressor = zstd::bulk::Compressor::new(COHORT_SPILL_ZSTD_LEVEL).unwrap();
+        let mut compressed_buf = Vec::new();
+
+        // Tiny payload below the compression threshold stays raw.
+        let tiny = vec![0u8; 64];
+        let mut framed_tiny = Vec::new();
+        write_framed_spill_section(
+            &mut framed_tiny,
+            &tiny,
+            &mut compressor,
+            &mut compressed_buf,
+        )
+        .unwrap();
+        let tiny_header = u32::from_le_bytes(framed_tiny[..4].try_into().unwrap());
+        assert_eq!(tiny_header & SPILL_SECTION_ZSTD_FLAG, 0);
+        assert_eq!(tiny_header as usize, tiny.len());
+        assert_eq!(&framed_tiny[4..], tiny.as_slice());
+
+        // High-entropy payload above the threshold falls back to raw rather than inflating.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let incompressible: Vec<u8> = (0..512)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect();
+        let mut framed_raw = Vec::new();
+        write_framed_spill_section(
+            &mut framed_raw,
+            &incompressible,
+            &mut compressor,
+            &mut compressed_buf,
+        )
+        .unwrap();
+        let raw_header = u32::from_le_bytes(framed_raw[..4].try_into().unwrap());
+        assert_eq!(raw_header & SPILL_SECTION_ZSTD_FLAG, 0);
+        assert_eq!(raw_header as usize, incompressible.len());
+        assert_eq!(&framed_raw[4..], incompressible.as_slice());
+    }
+
+    #[test]
+    fn spill_reader_rejects_bad_magic_and_truncated_compressed_frame() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let bad_magic = temp_dir.path().join("bad_magic.tmp");
+        std::fs::write(&bad_magic, [0u8; 16]).unwrap();
+        assert!(CohortSpillReader::open(bad_magic.to_str().unwrap(), 1).is_err());
+
+        // A 12-byte shard has no room for the footer's `n_blocks` header.
+        let too_small = temp_dir.path().join("too_small.tmp");
+        {
+            use std::io::Write;
+            let mut file = File::create(&too_small).unwrap();
+            file.write_all(&COHORT_SPILL_MAGIC.to_le_bytes()).unwrap();
+            file.write_all(&4u64.to_le_bytes()).unwrap();
+        }
+        assert!(CohortSpillReader::open(too_small.to_str().unwrap(), 1).is_err());
+
+        // Valid magic + header claiming 1 block, but truncated footer body.
+        let truncated_footer = temp_dir.path().join("truncated_footer.tmp");
+        {
+            use std::io::Write;
+            let mut file = File::create(&truncated_footer).unwrap();
+            file.write_all(&COHORT_SPILL_MAGIC.to_le_bytes()).unwrap();
+            file.write_all(&1u32.to_le_bytes()).unwrap();
+            file.write_all(&4u64.to_le_bytes()).unwrap();
+        }
+        assert!(CohortSpillReader::open(truncated_footer.to_str().unwrap(), 1).is_err());
+
+        let truncated = temp_dir.path().join("truncated_zstd.tmp");
+        {
+            use std::io::Write;
+            let mut file = File::create(&truncated).unwrap();
+            file.write_all(&COHORT_SPILL_MAGIC.to_le_bytes()).unwrap();
+            // Compressed frame claiming only 2 bytes (< 4-byte raw_len prefix).
+            let bad_header = SPILL_SECTION_ZSTD_FLAG | 2u32;
+            file.write_all(&bad_header.to_le_bytes()).unwrap();
+            file.write_all(&[0xaa, 0xbb]).unwrap();
+            let footer_offset = 4u64 + 6u64;
+            let mut footer = Vec::new();
+            spill_codec::u32(&mut footer, 1);
+            spill_codec::u32(&mut footer, 0);
+            spill_codec::u64(&mut footer, 4);
+            spill_codec::u64(&mut footer, 0);
+            file.write_all(&footer).unwrap();
+            file.write_all(&footer_offset.to_le_bytes()).unwrap();
+        }
+        let reader = CohortSpillReader::open(truncated.to_str().unwrap(), 1).unwrap();
+        let mut scratch = SpillReadScratch::new().unwrap();
+        assert!(reader.read_bin_with_scratch(0, 0, &mut scratch).is_err());
+
+        // Compressed frame advertising an out-of-range raw_len (>= 2 GiB).
+        let bad_raw_len = temp_dir.path().join("bad_raw_len.tmp");
+        {
+            use std::io::Write;
+            let mut file = File::create(&bad_raw_len).unwrap();
+            file.write_all(&COHORT_SPILL_MAGIC.to_le_bytes()).unwrap();
+            let frame_header = SPILL_SECTION_ZSTD_FLAG | 5u32;
+            file.write_all(&frame_header.to_le_bytes()).unwrap();
+            file.write_all(&SPILL_SECTION_ZSTD_FLAG.to_le_bytes())
+                .unwrap();
+            file.write_all(&[0u8]).unwrap();
+            let footer_offset = 4u64 + 9u64;
+            let mut footer = Vec::new();
+            spill_codec::u32(&mut footer, 1);
+            spill_codec::u32(&mut footer, 0);
+            spill_codec::u64(&mut footer, 4);
+            spill_codec::u64(&mut footer, 0);
+            file.write_all(&footer).unwrap();
+            file.write_all(&footer_offset.to_le_bytes()).unwrap();
+        }
+        let reader = CohortSpillReader::open(bad_raw_len.to_str().unwrap(), 1).unwrap();
+        assert!(reader.read_bin_with_scratch(0, 0, &mut scratch).is_err());
+    }
+
+    /// Deterministic xorshift64 PRNG for the spill/load property tests (no
+    /// external dependency; fixed seeds keep failures reproducible).
+    struct SpillXorShift64(u64);
+
+    impl SpillXorShift64 {
+        fn new(seed: u64) -> Self {
+            // Zero is a fixed point of xorshift64, so force a nonzero state.
+            SpillXorShift64(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn range_usize(&mut self, lo: usize, hi: usize) -> usize {
+            lo + (self.next_u64() % ((hi - lo + 1) as u64)) as usize
+        }
+
+        fn range_u64(&mut self, lo: u64, hi: u64) -> u64 {
+            lo + self.next_u64() % (hi - lo + 1)
+        }
+
+        fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
+            lo + (self.next_u64() % ((hi - lo + 1) as u64)) as i32
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next_u64() % 100 < percent
+        }
+    }
+
+    /// `.out` table header shared by every load-path fixture.
+    const TEST_OUT_HEADER: &str = "circRNA_ID\tchr\tcircRNA_start\tcircRNA_end\t#junction_reads\tSM_MS_SMS\t#non_junction_reads\tjunction_reads_ratio\tcircRNA_type\tgene_id\tstrand\tjunction_reads_ID\tScore\n";
+    /// Minimal `.segments` header shared by every spill fixture (column
+    /// resolution is by name, so the ingest-only columns suffice).
+    const TEST_SEGMENTS_HEADER: &str =
+        "read_id\ttype\tcirc_id\tchrom\tstart\tend\tr1_segments\tr2_segments\n";
+
+    /// Builds a catalog locus with the fixture id format `chr:start|end`.
+    fn spill_fixture_circ(idx: usize, chr: &str, start: i32, reads: u64) -> CircRecord {
+        let end = start + 3000;
+        CircRecord {
+            id: format!("{chr}:{start}|{end}"),
+            chr: chr.to_string(),
+            start,
+            end,
+            junction_read_count: reads,
+            gene_id: format!("G{idx}"),
+            strand: "+".to_string(),
+        }
+    }
+
+    /// Builds one `.segments` evidence row of `kind` for one locus.
+    ///
+    /// The chain shape (`start..start+200 | end-200..end`) is the same
+    /// boundary-compatible layout the 2026-11-29 ingest regression fixture
+    /// uses, so both mates yield non-chimeric junction chains and the row
+    /// absorbs into the accumulator like a real alignment.
+    fn spill_fixture_segment_row(kind: &str, circ: &CircRecord, read_name: &str) -> String {
+        let chain = format!(
+            "{}-{}:+|{}-{}:+",
+            circ.start,
+            circ.start + 200,
+            circ.end - 200,
+            circ.end
+        );
+        let circ_id = if kind == "bsj" {
+            circ.id.as_str()
+        } else {
+            "NA"
+        };
+        format!(
+            "{read_name}\t{kind}\t{circ_id}\t{}\t{}\t{}\t+\t1\t1\t1\t+\t+\tM\t.\t{chain}\tM\t.\t{chain}\n",
+            circ.chr, circ.start, circ.end
+        )
+    }
+
+    /// Writes `segments_body` (verbatim, header included by the caller) to
+    /// `<prefix>.segments` and returns nothing: spill fixtures only read the
+    /// segments sidecar.
+    fn write_spill_fixture(prefix: &str, segments_body: &str) {
+        std::fs::write(format!("{prefix}.segments"), segments_body).unwrap();
+    }
+
+    /// Runs one spill fixture through both writers and asserts the bucket
+    /// files are byte-identical, then checks the new file's footer: every
+    /// block carries exactly `n_bins` offsets and sentinel bins decode to
+    /// empty sections.
+    fn assert_spill_writers_byte_equal(
+        circ_records: &[CircRecord],
+        samples: &[CohortSampleInput],
+        budget_bytes: u64,
+        fixture_label: &str,
+    ) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let circ_lookup = build_major_circ_lookup(circ_records);
+        let layout = build_cohort_bin_layout_with_budget(circ_records, samples.len(), budget_bytes);
+        let n_bins = layout.bin_circs.len();
+        // Random groups may legitimately collapse to a single bin; the
+        // directed fixtures assert their intended bin structure explicitly.
+        assert!(
+            n_bins >= 1,
+            "{fixture_label}: fixture must produce >= 1 bin, got {n_bins}"
+        );
+        let ref_path = temp_dir.path().join("ref_spill.tmp");
+        let new_path = temp_dir.path().join("new_spill.tmp");
+        spill_bucket_cohort_evidence_reference(
+            circ_records,
+            &circ_lookup,
+            &layout,
+            samples,
+            0,
+            ref_path.to_str().unwrap(),
+            &ProgressBar::hidden(),
+        )
+        .unwrap();
+        spill_bucket_cohort_evidence(
+            circ_records,
+            &circ_lookup,
+            &layout,
+            samples,
+            0,
+            new_path.to_str().unwrap(),
+            &ProgressBar::hidden(),
+        )
+        .unwrap();
+        let ref_bytes = std::fs::read(&ref_path).unwrap();
+        let new_bytes = std::fs::read(&new_path).unwrap();
+        assert_eq!(
+            ref_bytes, new_bytes,
+            "{fixture_label}: rank-routed spill diverges from the full-scan reference"
+        );
+        // Footer semantics on the new file: every block lists one offset per
+        // bin, and every offset is either the empty-bin sentinel (empty
+        // decode) or points at a decodable section whose entries carry
+        // catalog indices inside the bin's rank range.
+        let reader = CohortSpillReader::open(new_path.to_str().unwrap(), n_bins).unwrap();
+        assert_eq!(reader.blocks.len(), samples.len());
+        for (block_slot, block) in reader.blocks.iter().enumerate() {
+            assert_eq!(block.bin_offsets.len(), n_bins);
+            for (bin, circs) in layout.bin_circs.iter().enumerate() {
+                let decoded = reader.read_bin(block_slot, bin).unwrap();
+                if block.bin_offsets[bin] == EMPTY_SPILL_BIN_OFFSET {
+                    assert!(
+                        decoded.is_empty(),
+                        "{fixture_label}: sentinel bin decoded entries"
+                    );
+                } else {
+                    let bin_ranks: std::collections::HashSet<u32> = circs
+                        .iter()
+                        .map(|&circ_index| layout.rank_by_circ[circ_index])
+                        .collect();
+                    assert!(!decoded.is_empty());
+                    // Sections are rank-ordered inside the bin and only
+                    // contain this bin's loci.
+                    let mut prev_rank: Option<u32> = None;
+                    for entry in &decoded {
+                        let rank = layout.rank_by_circ[entry.circ_index];
+                        assert!(bin_ranks.contains(&rank));
+                        assert!(
+                            prev_rank.is_none_or(|prev| prev < rank),
+                            "{fixture_label}: section entries not in rank order"
+                        );
+                        prev_rank = Some(rank);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds the three directed spill fixtures from the task spec:
+    /// identity-order catalog with budget + chromosome + max-loci splits,
+    /// a non-identity catalog (chrX/chr10/chr2/chrM scrambled input order),
+    /// and sparse per-sample evidence including a header-only sample and a
+    /// last-bin-only sample.
+    #[test]
+    fn spill_rank_routing_matches_full_scan_reference_directed() {
+        // ---- Fixture 1: identity catalog, budget-driven splits plus a
+        // chromosome boundary; sample A holds evidence only in the LAST bin,
+        // sample B is header-only, sample C mixes BSJ + backward + outward
+        // at one locus and a second locus elsewhere.
+        let heavy = spill_fixture_circ(0, "chr1", 1_000, 400_000_000);
+        let mid = spill_fixture_circ(1, "chr1", 10_000, 400_000_000);
+        let cheap_a = spill_fixture_circ(2, "chr2", 1_000, 3);
+        let cheap_b = spill_fixture_circ(3, "chr2", 20_000, 3);
+        let other_a = spill_fixture_circ(4, "chr3", 1_000, 3);
+        let other_b = spill_fixture_circ(5, "chr3", 20_000, 3);
+        // Budget below one heavy locus: budget rule fires on chr1; chr2
+        // loci pack by chromosome boundary and locus-cap rules further down.
+        let circs_identity = vec![
+            heavy.clone(),
+            mid.clone(),
+            cheap_a.clone(),
+            cheap_b.clone(),
+            other_a.clone(),
+            other_b.clone(),
+        ];
+        let dir1 = tempfile::tempdir().unwrap();
+        let samples_1 = vec![
+            CohortSampleInput {
+                sample_id: "A_last_bin".to_string(),
+                prefix: dir1.path().join("A").to_string_lossy().into_owned(),
+            },
+            CohortSampleInput {
+                sample_id: "B_empty".to_string(),
+                prefix: dir1.path().join("B").to_string_lossy().into_owned(),
+            },
+            CohortSampleInput {
+                sample_id: "C_mixed".to_string(),
+                prefix: dir1.path().join("C").to_string_lossy().into_owned(),
+            },
+        ];
+        // Evidence layout (catalog output order: heavy chr1 x2 then chr2):
+        // A touches only the final bin (cheap_b); C touches the first bin
+        // (heavy) and the last bin (cheap_b) with mixed tiers.
+        let mut body_a = String::from(TEST_SEGMENTS_HEADER);
+        body_a.push_str(&spill_fixture_segment_row("bsj", &cheap_b, "a1"));
+        body_a.push_str(&spill_fixture_segment_row("bsj", &cheap_b, "a2"));
+        let body_b = String::from(TEST_SEGMENTS_HEADER);
+        let mut body_c = String::from(TEST_SEGMENTS_HEADER);
+        body_c.push_str(&spill_fixture_segment_row("bsj", &heavy, "c1"));
+        body_c.push_str(&spill_fixture_segment_row("backward", &heavy, "c2"));
+        body_c.push_str(&spill_fixture_segment_row("outward", &heavy, "c3"));
+        body_c.push_str(&spill_fixture_segment_row("bsj", &cheap_b, "c4"));
+        write_spill_fixture(&samples_1[0].prefix, &body_a);
+        write_spill_fixture(&samples_1[1].prefix, &body_b);
+        write_spill_fixture(&samples_1[2].prefix, &body_c);
+        let layout_1 =
+            build_cohort_bin_layout_with_budget(&circs_identity, samples_1.len(), 16 * 1024 * 1024);
+        assert_eq!(layout_1.output_order, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(layout_1.rank_by_circ, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            layout_1.bin_circs,
+            vec![vec![0], vec![1], vec![2, 3], vec![4, 5]]
+        );
+        // chr2/chr3 loci are ~4.9KB each at n=3 samples, so the 16MB budget
+        // holds each chromosome's pair, while each heavy locus (~102GB)
+        // forces one bin per heavy locus: bins = [heavy][mid][chr2 pair]
+        // [chr3 pair] with chromosome boundaries opening the cheap bins.
+        assert_spill_writers_byte_equal(
+            &circs_identity,
+            &samples_1,
+            16 * 1024 * 1024,
+            "identity+budget+chrom",
+        );
+
+        // ---- Fixture 2: non-identity catalog (output_order is the stable
+        // chromosome permutation, not the input order), same sparse-evidence
+        // shape. chrX < chrY < chrM in human-readable order but the catalog
+        // lists them as chrX, chr10, chr2, chrM.
+        let cx = spill_fixture_circ(0, "chrX", 1_000, 400_000_000);
+        let c10 = spill_fixture_circ(1, "chr10", 1_000, 400_000_000);
+        let c2 = spill_fixture_circ(2, "chr2", 1_000, 3);
+        let cm = spill_fixture_circ(3, "chrM", 1_000, 3);
+        let circs_scrambled = vec![cx.clone(), c10.clone(), c2.clone(), cm.clone()];
+        let dir2 = tempfile::tempdir().unwrap();
+        let samples_2 = vec![
+            CohortSampleInput {
+                sample_id: "A_scrambled_last".to_string(),
+                prefix: dir2.path().join("A").to_string_lossy().into_owned(),
+            },
+            CohortSampleInput {
+                sample_id: "B_scrambled_empty".to_string(),
+                prefix: dir2.path().join("B").to_string_lossy().into_owned(),
+            },
+            CohortSampleInput {
+                sample_id: "C_scrambled_mixed".to_string(),
+                prefix: dir2.path().join("C").to_string_lossy().into_owned(),
+            },
+        ];
+        // Output order: chr2 (idx 2), chr10 (idx 1), chrM (idx 3), chrX
+        // (idx 0) -> bins [2][1][3][0] under the heavy-locus budget. A's
+        // evidence sits only in the LAST bin (catalog idx 0 = chrX), C's
+        // first locus (idx 2) carries all three tiers.
+        let mut body2_a = String::from(TEST_SEGMENTS_HEADER);
+        body2_a.push_str(&spill_fixture_segment_row("bsj", &cx, "s1"));
+        let body2_b = String::from(TEST_SEGMENTS_HEADER);
+        let mut body2_c = String::from(TEST_SEGMENTS_HEADER);
+        body2_c.push_str(&spill_fixture_segment_row("bsj", &c2, "t1"));
+        body2_c.push_str(&spill_fixture_segment_row("backward", &c2, "t2"));
+        body2_c.push_str(&spill_fixture_segment_row("outward", &c2, "t3"));
+        body2_c.push_str(&spill_fixture_segment_row("bsj", &cm, "t4"));
+        write_spill_fixture(&samples_2[0].prefix, &body2_a);
+        write_spill_fixture(&samples_2[1].prefix, &body2_b);
+        write_spill_fixture(&samples_2[2].prefix, &body2_c);
+        let layout_2 = build_cohort_bin_layout_with_budget(
+            &circs_scrambled,
+            samples_2.len(),
+            16 * 1024 * 1024,
+        );
+        assert_eq!(layout_2.output_order, vec![2, 1, 3, 0]);
+        assert_eq!(layout_2.rank_by_circ, vec![3, 1, 0, 2]);
+        assert_eq!(layout_2.bin_circs, vec![vec![2], vec![1], vec![3], vec![0]]);
+        assert_spill_writers_byte_equal(
+            &circs_scrambled,
+            &samples_2,
+            16 * 1024 * 1024,
+            "non-identity-order",
+        );
+
+        // ---- Fixture 3: max-loci cap rule. One chromosome with
+        // 3 * COHORT_BIN_MAX_LOCI + 1 cheap loci and a budget that holds all
+        // of them, so only the locus cap opens bins: three full-cap bins
+        // plus a one-locus tail bin ([cap][cap][cap][1]), which exercises
+        // whole-empty middle bins and a non-empty tail bin.
+        let n_cap = 3 * COHORT_BIN_MAX_LOCI + 1;
+        let cap_circs: Vec<CircRecord> = (0..n_cap)
+            .map(|idx| spill_fixture_circ(idx, "chr3", 1_000 + idx as i32 * 10_000, 0))
+            .collect();
+        let dir3 = tempfile::tempdir().unwrap();
+        let samples_3 = vec![
+            CohortSampleInput {
+                sample_id: "A_cap_tail".to_string(),
+                prefix: dir3.path().join("A").to_string_lossy().into_owned(),
+            },
+            CohortSampleInput {
+                sample_id: "B_cap_head".to_string(),
+                prefix: dir3.path().join("B").to_string_lossy().into_owned(),
+            },
+            CohortSampleInput {
+                sample_id: "C_cap_empty".to_string(),
+                prefix: dir3.path().join("C").to_string_lossy().into_owned(),
+            },
+        ];
+        // One-locus bytes at n=3 samples with 0 reads; a budget that
+        // provably holds every locus of the catalog.
+        let cap_budget =
+            (n_cap as u64) * (COHORT_LOCUS_BASE_BYTES + 3 * COHORT_LOCUS_BYTES_PER_SAMPLE + 1);
+        let mut body3_a = String::from(TEST_SEGMENTS_HEADER);
+        // Tail-only evidence: the LAST locus (in the fourth bin), so the
+        // first three bins are whole-empty sentinels for this sample.
+        body3_a.push_str(&spill_fixture_segment_row(
+            "bsj",
+            &cap_circs[n_cap - 1],
+            "u1",
+        ));
+        let mut body3_b = String::from(TEST_SEGMENTS_HEADER);
+        // Head-only evidence: the FIRST locus (first bin).
+        body3_b.push_str(&spill_fixture_segment_row("backward", &cap_circs[0], "u2"));
+        let body3_c = String::from(TEST_SEGMENTS_HEADER);
+        write_spill_fixture(&samples_3[0].prefix, &body3_a);
+        write_spill_fixture(&samples_3[1].prefix, &body3_b);
+        write_spill_fixture(&samples_3[2].prefix, &body3_c);
+        let layout_3 = build_cohort_bin_layout_with_budget(&cap_circs, samples_3.len(), cap_budget);
+        let cap_bin_lens: Vec<usize> = layout_3.bin_circs.iter().map(Vec::len).collect();
+        assert_eq!(
+            cap_bin_lens,
+            vec![
+                COHORT_BIN_MAX_LOCI,
+                COHORT_BIN_MAX_LOCI,
+                COHORT_BIN_MAX_LOCI,
+                1
+            ]
+        );
+        assert_spill_writers_byte_equal(&cap_circs, &samples_3, cap_budget, "locus-cap");
+    }
+
+    /// Randomized property: random catalogs (identity or scrambled output
+    /// order), random sample counts, and random sparse per-sample evidence
+    /// must make the rank-routed writer byte-identical to the full-scan
+    /// reference. Fixed seed keeps failures reproducible.
+    #[test]
+    fn spill_rank_routing_matches_full_scan_reference_random() {
+        let mut rng = SpillXorShift64::new(0xB51_2026_1216_12A5);
+        for group in 0..50usize {
+            let temp_dir = tempfile::tempdir().unwrap();
+            // 1..=4 chromosomes drawn from a mixed pool so roughly half the
+            // catalogs end up with a non-identity output_order.
+            let chrom_pool = ["chr1", "chr2", "chr10", "chrX", "chrM", "chrY"];
+            let n_chroms = rng.range_usize(1, 4);
+            let mut chroms: Vec<&'static str> = Vec::with_capacity(n_chroms);
+            for _ in 0..n_chroms {
+                chroms.push(chrom_pool[rng.range_usize(0, chrom_pool.len() - 1)]);
+            }
+            let n_loci = rng.range_usize(2, 24);
+            let mut circs = Vec::with_capacity(n_loci);
+            for idx in 0..n_loci {
+                let chrom = chroms[rng.range_usize(0, chroms.len() - 1)];
+                let start = rng.range_i32(1, 90_000) * 100;
+                // A few heavy loci force budget-driven bins; the rest stay
+                // cheap so small catalogs pack by chromosome / cap rules.
+                let reads = if rng.chance(20) {
+                    400_000_000
+                } else {
+                    rng.range_u64(0, 9)
+                };
+                circs.push(spill_fixture_circ(idx, chrom, start, reads));
+            }
+            let n_samples = rng.range_usize(3, 6);
+            let mut samples = Vec::with_capacity(n_samples);
+            for sample_idx in 0..n_samples {
+                let mut body = String::from(TEST_SEGMENTS_HEADER);
+                let is_empty_sample = sample_idx == 0;
+                if !is_empty_sample {
+                    for circ in &circs {
+                        // Sparse evidence: ~25% of loci per sample, one
+                        // evidence kind each, plus a rare all-tiers locus.
+                        let kind_roll = rng.range_usize(0, 99);
+                        let kind = match kind_roll {
+                            0..=17 => None,
+                            18..=49 => Some("bsj"),
+                            50..=69 => Some("backward"),
+                            70..=89 => Some("outward"),
+                            _ => Some("all"),
+                        };
+                        let Some(kind) = kind else {
+                            continue;
+                        };
+                        if kind == "bsj" {
+                            body.push_str(&spill_fixture_segment_row("bsj", circ, "r"));
+                        } else if kind == "backward" {
+                            body.push_str(&spill_fixture_segment_row("backward", circ, "r"));
+                        } else if kind == "outward" {
+                            body.push_str(&spill_fixture_segment_row("outward", circ, "r"));
+                        } else {
+                            body.push_str(&spill_fixture_segment_row("bsj", circ, "r"));
+                            body.push_str(&spill_fixture_segment_row("backward", circ, "r"));
+                            body.push_str(&spill_fixture_segment_row("outward", circ, "r"));
+                        }
+                    }
+                }
+                let prefix = temp_dir
+                    .path()
+                    .join(format!("s{group}_{sample_idx}"))
+                    .to_string_lossy()
+                    .into_owned();
+                write_spill_fixture(&prefix, &body);
+                samples.push(CohortSampleInput {
+                    sample_id: format!("g{group}_s{sample_idx}"),
+                    prefix,
+                });
+            }
+            // Budget either packs by chromosome only or splits by budget.
+            let budget = if rng.chance(50) {
+                u64::MAX / 4
+            } else {
+                16 * 1024 * 1024
+            };
+            assert_spill_writers_byte_equal(
+                &circs,
+                &samples,
+                budget,
+                &format!("random group {group}"),
+            );
+        }
+    }
+
+    /// Builds one `.out` data row for the load-path fixtures.
+    #[allow(clippy::too_many_arguments)]
+    fn load_fixture_out_row(
+        id: &str,
+        chr: &str,
+        start: i32,
+        end: i32,
+        reads: u64,
+        ratio: f64,
+        gene: &str,
+        strand: &str,
+    ) -> String {
+        format!(
+            "{id}\t{chr}\t{start}\t{end}\t{reads}\t0\t0\t{ratio:.6}\texonic\t{gene}\t{strand}\t.\t{reads}\n"
+        )
+    }
+
+    /// Randomized property for the parallel phase-1 rewrite: the chunked /
+    /// wave-merged pass A plus sample-parallel pass C must reproduce the
+    /// serial reference exactly, including first-sample-wins per circ id,
+    /// per-file duplicate-id accumulation, ids that appear only in later
+    /// (or only in the first) samples, and blank lines.
+    #[test]
+    fn load_cohort_sample_values_parallel_matches_serial_reference_random() {
+        let mut rng = SpillXorShift64::new(0x10AD_C0DE_2026_1216);
+        for group in 0..8usize {
+            let temp_dir = tempfile::tempdir().unwrap();
+            // Shared ids appear in every sample with sample-0-exclusive
+            // gene/strand values, so any first-wins violation (later sample
+            // overwriting gene_id/strand, or read sums landing in the wrong
+            // record) is caught. Unique ids per sample cover union growth
+            // from later samples and ids that exist only in the first.
+            let n_shared = rng.range_usize(2, 5);
+            let n_first_only = rng.range_usize(1, 3);
+            let n_late_only = rng.range_usize(1, 3);
+            let n_chroms = rng.range_usize(1, 3);
+            let chrom_pool = ["chr1", "chr2", "chr10", "chrX", "chrM"];
+            let mut chroms = Vec::new();
+            for _ in 0..n_chroms {
+                chroms.push(chrom_pool[rng.range_usize(0, chrom_pool.len() - 1)]);
+            }
+            // Per-tag start ranges keep the three id families disjoint even
+            // under random offsets (ids are `chr:start|end`, so a collision
+            // would merge families).
+            let mut make_locus = |tag: &str, base: i32, idx: usize| {
+                let chrom = chroms[rng.range_usize(0, chroms.len() - 1)];
+                let start = base + rng.range_i32(0, 400_000) * 10;
+                (
+                    format!("{chrom}:{start}|{}", start + 2_000),
+                    chrom,
+                    start,
+                    start + 2_000,
+                    format!("GENE_{tag}_{idx}"),
+                    if rng.chance(50) { "+" } else { "-" },
+                )
+            };
+            let shared: Vec<_> = (0..n_shared)
+                .map(|idx| make_locus("SH", 1_000, idx))
+                .collect();
+            let first_only: Vec<_> = (0..n_first_only)
+                .map(|idx| make_locus("FO", 5_000_000, idx))
+                .collect();
+            let late_only: Vec<_> = (0..n_late_only)
+                .map(|idx| make_locus("LO", 9_000_000, idx))
+                .collect();
+
+            let n_samples = rng.range_usize(8, 12);
+            let mut samples = Vec::with_capacity(n_samples);
+            for sample_idx in 0..n_samples {
+                let mut body = String::new();
+                // Shared ids: sample 0 uses one gene/strand pair, all later
+                // samples different ones (first-wins must keep sample 0's).
+                for (row_idx, (id, chr, start, end, _, _)) in shared.iter().enumerate() {
+                    let gene = if sample_idx == 0 {
+                        format!("FIRST_{}", row_idx)
+                    } else {
+                        format!("LATER_{sample_idx}_{row_idx}")
+                    };
+                    let strand = if sample_idx == 0 { "+" } else { "-" };
+                    let reads = rng.range_u64(0, 500);
+                    body.push_str(&load_fixture_out_row(
+                        id, chr, *start, *end, reads, 0.25, &gene, strand,
+                    ));
+                    // Duplicate id inside one file (pass A sums, record
+                    // stays first; phase C map is last-wins by insert).
+                    if rng.chance(30) {
+                        body.push_str(&load_fixture_out_row(
+                            id,
+                            chr,
+                            *start,
+                            *end,
+                            rng.range_u64(0, 500),
+                            0.5,
+                            &gene,
+                            strand,
+                        ));
+                    }
+                    if rng.chance(20) {
+                        body.push('\n'); // blank line inside the table
+                    }
+                }
+                if sample_idx == 0 {
+                    for (id, chr, start, end, gene, strand) in &first_only {
+                        body.push_str(&load_fixture_out_row(
+                            id,
+                            chr,
+                            *start,
+                            *end,
+                            rng.range_u64(1, 99),
+                            0.1,
+                            gene,
+                            strand,
+                        ));
+                    }
+                } else {
+                    for (id, chr, start, end, gene, strand) in &late_only {
+                        body.push_str(&load_fixture_out_row(
+                            id,
+                            chr,
+                            *start,
+                            *end,
+                            rng.range_u64(1, 99),
+                            0.2,
+                            gene,
+                            strand,
+                        ));
+                    }
+                }
+                let prefix = temp_dir
+                    .path()
+                    .join(format!("l{group}_s{sample_idx}"))
+                    .to_string_lossy()
+                    .into_owned();
+                std::fs::write(format!("{prefix}.out"), format!("{TEST_OUT_HEADER}{body}"))
+                    .unwrap();
+                // The loader only touches `.out`; keep an empty sidecar so
+                // the fixture directory stays a valid sample prefix.
+                std::fs::write(format!("{prefix}.segments"), TEST_SEGMENTS_HEADER).unwrap();
+                samples.push(CohortSampleInput {
+                    sample_id: format!("load_g{group}_s{sample_idx}"),
+                    prefix,
+                });
+            }
+
+            let logger = CohortLogger::stderr_only();
+            let (ref_assemblies, ref_circs) =
+                load_cohort_sample_values_reference(&samples, &logger).unwrap();
+            let (new_assemblies, new_circs) = load_cohort_sample_values(&samples, &logger).unwrap();
+            assert_load_results_match_reference(
+                &format!("group {group}"),
+                (&ref_assemblies, &ref_circs),
+                (&new_assemblies, &new_circs),
+            );
+
+            // First-wins spot checks on the fixture contract itself: the
+            // shared record carries the first sample's gene_id/strand.
+            for (id, _, _, _, _, _) in &shared {
+                let record = new_circs.iter().find(|circ| circ.id == *id).unwrap();
+                assert!(
+                    record.gene_id.starts_with("FIRST_"),
+                    "group {group}: first-wins violated for {id}"
+                );
+                assert_eq!(record.strand, "+");
+            }
+        }
+    }
+
+    /// Compares a `load_cohort_sample_values` result with its serial
+    /// reference: the catalog field by field (order included) and every
+    /// sample's columnar values (`f64` by bit pattern).
+    fn assert_load_results_match_reference(
+        label: &str,
+        reference: (&[MajorSampleAssembly], &[CircRecord]),
+        actual: (&[MajorSampleAssembly], &[CircRecord]),
+    ) {
+        let (ref_assemblies, ref_circs) = reference;
+        let (new_assemblies, new_circs) = actual;
+        // Catalog equality field by field.
+        assert_eq!(ref_circs.len(), new_circs.len(), "{label}: catalog size");
+        for (r, n) in ref_circs.iter().zip(new_circs.iter()) {
+            assert_eq!(r.id, n.id, "{label}: catalog order");
+            assert_eq!(r.chr, n.chr);
+            assert_eq!(r.start, n.start);
+            assert_eq!(r.end, n.end);
+            assert_eq!(r.strand, n.strand);
+            assert_eq!(r.gene_id, n.gene_id);
+            assert_eq!(r.junction_read_count, n.junction_read_count);
+        }
+
+        // Columnar equality: same order, same ids, per-value bits.
+        assert_eq!(
+            ref_assemblies.len(),
+            new_assemblies.len(),
+            "{label}: sample count"
+        );
+        for (r, n) in ref_assemblies.iter().zip(new_assemblies.iter()) {
+            assert_eq!(r.sample_id, n.sample_id, "{label}: sample order");
+            assert_eq!(r.circ_values.len(), n.circ_values.len());
+            for (rv, nv) in r.circ_values.iter().zip(n.circ_values.iter()) {
+                assert_eq!(rv.cohort_index, nv.cohort_index);
+                assert_eq!(rv.bsj_reads, nv.bsj_reads);
+                assert_eq!(rv.junction_ratio.to_bits(), nv.junction_ratio.to_bits());
+            }
+        }
+    }
+
+    /// Directed check of the `chunk > 1` branch of the parallel phase-1
+    /// rewrite. Under the global test pool small cohorts always give
+    /// `chunk == 1` (one sample per task), so the random property never
+    /// exercises the chunk-internal serial fold. A dedicated pool installed
+    /// around the loader pins `current_num_threads() == 2`, and 64 samples
+    /// then give `chunk == 2` (32 chunks in 16 waves of 2), so first-wins
+    /// inside a chunk and the wave-ordered merge are both compared against
+    /// the serial reference.
+    #[test]
+    fn load_cohort_sample_values_chunked_waves_match_serial_reference() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let threads = rayon::current_num_threads();
+            assert_eq!(threads, 2);
+            // chunk = (n_samples / (threads * 16)).clamp(1, 8) == 2.
+            let n_samples = threads * 16 * 2;
+            let temp_dir = tempfile::tempdir().unwrap();
+            let mut samples = Vec::with_capacity(n_samples);
+            for sample_idx in 0..n_samples {
+                let mut body = String::new();
+                // Shared ids: every sample carries them; sample 0 alone
+                // carries the FIRST_ gene and `+` strand, later samples carry
+                // per-sample genes on `-`. Each row contributes
+                // `sample_idx + 1` reads, so the union total is the sum over
+                // all samples and any wave dropped or merged twice shows up.
+                for row_idx in 0..3i32 {
+                    let start = 1_000 + row_idx * 10_000;
+                    let (gene, strand) = if sample_idx == 0 {
+                        (format!("FIRST_{row_idx}"), "+")
+                    } else {
+                        (format!("LATER_{sample_idx}_{row_idx}"), "-")
+                    };
+                    body.push_str(&load_fixture_out_row(
+                        &format!("chr1:{start}|{}", start + 2_000),
+                        "chr1",
+                        start,
+                        start + 2_000,
+                        sample_idx as u64 + 1,
+                        0.25,
+                        &gene,
+                        strand,
+                    ));
+                }
+                // One id unique to this sample: ids that first appear in a
+                // later chunk or wave must still join the union.
+                let start = 5_000_000 + sample_idx as i32 * 10_000;
+                body.push_str(&load_fixture_out_row(
+                    &format!("chr2:{start}|{}", start + 2_000),
+                    "chr2",
+                    start,
+                    start + 2_000,
+                    7,
+                    0.5,
+                    "UNIQUE",
+                    "+",
+                ));
+                let prefix = temp_dir
+                    .path()
+                    .join(format!("c{sample_idx}"))
+                    .to_string_lossy()
+                    .into_owned();
+                std::fs::write(format!("{prefix}.out"), format!("{TEST_OUT_HEADER}{body}"))
+                    .unwrap();
+                std::fs::write(format!("{prefix}.segments"), TEST_SEGMENTS_HEADER).unwrap();
+                samples.push(CohortSampleInput {
+                    sample_id: format!("chunked_s{sample_idx}"),
+                    prefix,
+                });
+            }
+
+            let logger = CohortLogger::stderr_only();
+            let reference = load_cohort_sample_values_reference(&samples, &logger).unwrap();
+            let actual = load_cohort_sample_values(&samples, &logger).unwrap();
+            assert_load_results_match_reference(
+                "chunked waves",
+                (&reference.0, &reference.1),
+                (&actual.0, &actual.1),
+            );
+
+            // Union: 3 shared ids + one unique id per sample; every shared
+            // id keeps sample 0's record and sums all samples' reads.
+            let (_, circs) = &actual;
+            assert_eq!(circs.len(), 3 + n_samples);
+            let expected_total: u64 = (1..=n_samples as u64).sum();
+            for row_idx in 0..3i32 {
+                let start = 1_000 + row_idx * 10_000;
+                let id = format!("chr1:{start}|{}", start + 2_000);
+                let record = circs.iter().find(|circ| circ.id == id).unwrap();
+                assert_eq!(record.gene_id, format!("FIRST_{row_idx}"));
+                assert_eq!(record.strand, "+");
+                assert_eq!(record.junction_read_count, expected_total);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod cohort_spill_partition_tests {
+    use super::*;
+
+    /// Asserts the structural invariants shared by all weighted spill
+    /// partitions: exact nonempty bucket count plus contiguous ordered
+    /// coverage of the complete sample sequence.
+    #[cfg(test)]
+    fn assert_ordered_spill_partition(weights: &[u64], max_buckets: usize) {
+        let bucket_ranges = partition_cohort_spill_buckets(weights, max_buckets);
+        let expected_buckets = max_buckets.max(1).min(weights.len());
+        assert_eq!(bucket_ranges.len(), expected_buckets);
+        let mut next_sample_index = 0usize;
+        for bucket_range in &bucket_ranges {
+            assert!(bucket_range.start < bucket_range.end);
+            assert_eq!(bucket_range.start, next_sample_index);
+            next_sample_index = bucket_range.end;
+        }
+        assert_eq!(next_sample_index, weights.len());
+    }
+
+    #[test]
+    fn partition_handles_empty_and_single_sample() {
+        assert!(partition_cohort_spill_buckets(&[], 8).is_empty());
+        assert_eq!(partition_cohort_spill_buckets(&[42], 8), vec![0..1]);
+    }
+
+    #[test]
+    fn partition_single_bucket_and_extra_thread_capacity() {
+        let weights = [10, 20, 30, 40];
+        assert_eq!(partition_cohort_spill_buckets(&weights, 1), vec![0..4]);
+        assert_eq!(
+            partition_cohort_spill_buckets(&weights, 16),
+            vec![0..1, 1..2, 2..3, 3..4]
+        );
+    }
+
+    #[test]
+    fn partition_zero_weights_keep_nonempty_contiguous_buckets() {
+        let weights = [0, 0, 0, 0, 0, 0];
+        let bucket_ranges = partition_cohort_spill_buckets(&weights, 4);
+        assert_eq!(bucket_ranges, vec![0..2, 2..4, 4..5, 5..6]);
+        assert_ordered_spill_partition(&weights, 4);
+    }
+
+    #[test]
+    fn skewed_segments_reach_optimal_minimax() {
+        let weights = [10, 10, 790, 575, 10, 10];
+        let bucket_ranges = partition_cohort_spill_buckets(&weights, 4);
+        let oversized_bucket = bucket_ranges
+            .iter()
+            .find(|bucket_range| bucket_range.contains(&2))
+            .cloned()
+            .unwrap();
+        assert!(!oversized_bucket.contains(&3));
+        let maximum_bucket_weight = bucket_ranges
+            .iter()
+            .map(|bucket_range| {
+                bucket_range
+                    .clone()
+                    .map(|sample_index| weights[sample_index].max(1) as u128)
+                    .sum::<u128>()
+            })
+            .max()
+            .unwrap();
+        assert_eq!(maximum_bucket_weight, 790);
+        assert_ordered_spill_partition(&weights, 4);
+    }
+
+    #[test]
+    fn weighted_ranges_preserve_order_and_cover_all_samples() {
+        assert_ordered_spill_partition(&[1, 2, 3, 4], 2);
+        assert_ordered_spill_partition(&[1, 100, 2, 100, 3, 4, 100, 5], 3);
+
+        // A deterministic xorshift stream exercises irregularly interleaved
+        // light and heavy segments without fixture files.
+        let mut generator_state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let random_weights: Vec<u64> = (0..53)
+            .map(|_| {
+                generator_state ^= generator_state << 13;
+                generator_state ^= generator_state >> 7;
+                generator_state ^= generator_state << 17;
+                generator_state % 5000
+            })
+            .collect();
+        assert_ordered_spill_partition(&random_weights, 7);
+    }
+}
+
+#[cfg(test)]
+mod cohort_phase3_scheduler_tests {
+    use super::*;
+
+    /// The dispatch permutation must be a bijection over `0..n_bins` for
+    /// every cohort size: the real bin counts (1,738 at the 883-sample
+    /// scale, 16,491 at the 5086-sample scale) are not powers of two, and a
+    /// position mapping outside the range or a skipped bin would trip the
+    /// sink's `output_order` guard in phase 3.
+    #[test]
+    fn dispatch_order_is_a_bijection_for_every_size() {
+        for n_bins in [0, 1, 2, 3, 5, 7, 15, 16, 17, 31, 32, 33, 1738, 16491] {
+            for stride in [1usize, 2, 3, 7, 16, 28, 64] {
+                let order = build_cohort_dispatch_order(n_bins, stride);
+                assert_eq!(order.len(), n_bins);
+                let mut seen = vec![false; n_bins];
+                for &bin in &order {
+                    assert!(
+                        bin < n_bins,
+                        "order of {n_bins} (stride {stride}) dispatched out-of-range bin {bin}"
+                    );
+                    assert!(
+                        !seen[bin],
+                        "bin {bin} dispatched twice (n_bins {n_bins}, stride {stride})"
+                    );
+                    seen[bin] = true;
+                }
+                assert!(
+                    seen.iter().all(|&seen_bin| seen_bin),
+                    "bins missed for n_bins {n_bins}, stride {stride}"
+                );
+            }
+        }
+    }
+
+    /// Full power-of-two blocks must spread adjacent bins by at least a
+    /// quarter block of dispatch positions (the whole point of the
+    /// bit-reversal interleave), and every bin must stay within one block
+    /// of its natural position so the reorder buffer cannot drift more than
+    /// a block - and with bin 1 landing near half a block, more than
+    /// ~1.5 x threads - ahead of the sink's bin order.
+    #[test]
+    fn dispatch_order_spreads_adjacent_bins_within_one_block() {
+        let n_bins = 128;
+        let stride = 16;
+        let order = build_cohort_dispatch_order(n_bins, stride);
+        let mut positions = vec![0usize; n_bins];
+        for (position, &bin) in order.iter().enumerate() {
+            positions[bin] = position;
+        }
+        for bin in 0..n_bins {
+            let block = bin / stride;
+            let is_full_block = (block + 1) * stride <= n_bins;
+            let displacement = positions[bin].abs_diff(bin);
+            assert!(
+                displacement < stride,
+                "bin {bin} drifted {displacement} dispatch positions (>= one block)"
+            );
+            // Only full blocks carry the spread guarantee; the trailing
+            // partial block may be denser because it is cut from the actual
+            // bin count (the recursion still stays bijective there).
+            if is_full_block && bin % stride + 1 < stride {
+                let gap = positions[bin + 1].abs_diff(positions[bin]);
+                assert!(
+                    gap >= stride / 4,
+                    "adjacent bins {bin},{} spread only {gap} dispatch positions",
+                    bin + 1
+                );
+            }
+        }
+    }
+
+    /// Drives the reorder buffer with results arriving out of completion
+    /// order and asserts the sink receives loci in strictly increasing
+    /// catalog order - the property that makes phase 3 byte-identical for
+    /// every thread count.
+    #[test]
+    fn reorder_buffer_writes_strictly_in_bin_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("cohort");
+        let mut sink =
+            CohortOutputSink::create(prefix.to_str().unwrap(), &[], None, None, 4).unwrap();
+        let output_order = [0usize, 1, 2, 3];
+        let mut reorder = CohortReorderBuffer::new();
+        let budget = CohortDispatchBudget::new(64 * 1024 * 1024);
+        // Completion order 1, 3, 0, 2: bins 1 and 3 may only be buffered
+        // until their predecessor arrives. Each receive is preceded by the
+        // sender-side settle, mirroring the real dispatch path (the
+        // reserve is simulated with a 0-byte reservation), so the release
+        // assertion below exercises the full charge/settle/release cycle.
+        budget.charge_batch(1, 0);
+        budget.settle(0, 7);
+        reorder
+            .receive(
+                1,
+                7,
+                Ok(vec![RenderedCohortLocus::unquantified(1)]),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap();
+        budget.charge_batch(1, 0);
+        budget.settle(0, 9);
+        reorder
+            .receive(
+                3,
+                9,
+                Ok(vec![RenderedCohortLocus::unquantified(3)]),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.next_output_pos, 0,
+            "nothing may be written before bin 0 arrives"
+        );
+        budget.charge_batch(1, 0);
+        budget.settle(0, 5);
+        reorder
+            .receive(
+                0,
+                5,
+                Ok(vec![RenderedCohortLocus::unquantified(0)]),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.next_output_pos, 2,
+            "bins 0 and 1 flush together once bin 0 arrives"
+        );
+        budget.charge_batch(1, 0);
+        budget.settle(0, 11);
+        reorder
+            .receive(
+                2,
+                11,
+                Ok(vec![RenderedCohortLocus::unquantified(2)]),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap();
+        assert_eq!(sink.next_output_pos, 4);
+        // Every written bin released its byte charge, so the dispatcher
+        // budget reads exactly zero once the buffer is drained.
+        assert_eq!(budget.charged(), 0);
+    }
+
+    /// A bin failure surfaces only when the buffer reaches that bin in
+    /// output order, so the first failing bin in bin order - not the first
+    /// one to fail in wall time - reports the error, matching the former
+    /// windowed collect.
+    #[test]
+    fn reorder_buffer_surfaces_errors_in_bin_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("cohort");
+        let mut sink =
+            CohortOutputSink::create(prefix.to_str().unwrap(), &[], None, None, 3).unwrap();
+        let output_order = [0usize, 1, 2];
+        let mut reorder = CohortReorderBuffer::new();
+        let budget = CohortDispatchBudget::new(64 * 1024 * 1024);
+        // Bin 2 fails first in wall time but must only be buffered.
+        budget.charge_batch(1, 0);
+        budget.settle(0, 4);
+        reorder
+            .receive(
+                2,
+                4,
+                Err(anyhow!("bin 2 failed")),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap();
+        budget.charge_batch(1, 0);
+        budget.settle(0, 6);
+        reorder
+            .receive(
+                0,
+                6,
+                Ok(vec![RenderedCohortLocus::unquantified(0)]),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap();
+        // Bin 1's failure is the first one in bin order, so it wins.
+        budget.charge_batch(1, 0);
+        budget.settle(0, 8);
+        let error = reorder
+            .receive(
+                1,
+                8,
+                Err(anyhow!("bin 1 failed")),
+                &mut sink,
+                &output_order,
+                &budget,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("bin 1 failed"), "{error}");
+        // Err bins keep their budget charge: bin 0's 6 bytes were released
+        // on its successful write, while bin 1's failed write and bin 2's
+        // buffered failure stay accounted (4 + 8) until the phase aborts.
+        assert_eq!(budget.charged(), 4 + 8);
+    }
+
+    /// The bounded channel must apply backpressure by blocking the senders
+    /// (never by panicking or growing), and an aborted writer must surface
+    /// as a plain error on the compute side - the exact clone-under-mutex
+    /// plus `map_err` pattern the flat scheduler uses.
+    #[test]
+    fn bounded_channel_backpressure_surfaces_clean_error() {
+        let (tx, rx) = mpsc::sync_channel::<usize>(1);
+        let tx = Mutex::new(tx);
+        let handle = std::thread::spawn(move || {
+            let sender = tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            sender.send(0).map_err(|_| anyhow!("writer stopped"))?;
+            // The channel now holds one item and nobody receives, so this
+            // send parks until the test drops the receiver below.
+            let sender = tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            sender.send(1).map_err(|_| anyhow!("writer stopped"))
+        });
+        drop(rx);
+        // `join().unwrap()` fails the test with a panic message if the
+        // producer panicked instead of returning the mapped error.
+        let result = handle.join().unwrap();
+        assert!(
+            result.is_err(),
+            "dropping the receiver must stop the producer"
+        );
+    }
+
+    /// The budget gate is the phase-3 dispatch contract: bins are an
+    /// inclusive bound (dispatching a batch that lands exactly on
+    /// `max_bins` is allowed), charged bytes an exclusive bound
+    /// (`charged_after == max_bytes` keeps the gate closed so at least one
+    /// bin of headroom stays observable to the writer), and
+    /// `charged_before == 0` - the writer is idle with nothing dispatched
+    /// - admits the batch unconditionally even when its reservation would
+    ///   exceed the budget (the progress guarantee against gate deadlock).
+    #[test]
+    fn budget_gate_boundaries_match_contract() {
+        let max_bins = 16usize;
+        let max_bytes = 1u64 << 30;
+        // Inclusive bins bound: equal is allowed, one more is not.
+        assert!(cohort_batch_may_dispatch(
+            max_bins, 1, 2, max_bins, max_bytes
+        ));
+        assert!(!cohort_batch_may_dispatch(
+            max_bins + 1,
+            0,
+            1,
+            max_bins,
+            max_bytes
+        ));
+        // Progress guarantee: with nothing charged yet the batch is
+        // admitted regardless of its reservation.
+        assert!(cohort_batch_may_dispatch(
+            1,
+            0,
+            max_bytes * 10,
+            max_bins,
+            max_bytes
+        ));
+        // Exclusive charged_after bound: one byte under is allowed, equal
+        // and above are not.
+        assert!(cohort_batch_may_dispatch(
+            1,
+            1,
+            max_bytes - 1,
+            max_bins,
+            max_bytes
+        ));
+        assert!(!cohort_batch_may_dispatch(
+            1, 1, max_bytes, max_bins, max_bytes
+        ));
+        assert!(!cohort_batch_may_dispatch(
+            1,
+            1,
+            max_bytes + 1,
+            max_bins,
+            max_bytes
+        ));
+        // A positive pre-charge does not relax the bins bound.
+        assert!(!cohort_batch_may_dispatch(
+            max_bins + 1,
+            1,
+            2,
+            max_bins,
+            max_bytes
+        ));
+        // Both bounds hold together and each can close the gate alone.
+        assert!(cohort_batch_may_dispatch(1, 1, 2, max_bins, max_bytes));
+    }
+
+    /// Three-stage billing ([`CohortDispatchBudget`]): dispatch reserves
+    /// the conservative per-bin estimate, send settles the exact bytes
+    /// (replacing the reserve), write releases the charge, and the
+    /// estimate switches from the 4 MiB first-batch guess to the measured
+    /// mean after the first settle. Both settle directions (actual bytes
+    /// above and below the reserve) must keep the accounting exact
+    /// without underflow.
+    #[test]
+    fn dispatch_budget_three_stage_billing() {
+        let first_guess = COHORT_BIN_BUDGET_BYTES / 16;
+        let budget = CohortDispatchBudget::new(1 << 30);
+        assert_eq!(budget.charged(), 0);
+        // No send yet: the reservation uses the conservative guess.
+        assert_eq!(budget.per_bin_estimate(), first_guess);
+        // A two-bin batch reserves 2x the current estimate.
+        let est = budget.charge_batch(2, budget.per_bin_estimate());
+        assert_eq!(est, first_guess);
+        assert_eq!(budget.charged(), 2 * first_guess);
+        // First settle with rendered > reserve: the reserve is swapped
+        // for the exact bytes and the estimate becomes the measured mean.
+        budget.settle(first_guess, 25);
+        assert_eq!(budget.charged(), 25 + first_guess);
+        assert_eq!(budget.per_bin_estimate(), 25);
+        // Second settle with rendered < reserve: no underflow on either
+        // counter, and the estimate is the mean of the two settles.
+        budget.settle(first_guess, 5);
+        assert_eq!(budget.charged(), 30);
+        assert_eq!(budget.per_bin_estimate(), 15);
+        // Releasing bin 0's text after its write leaves bin 1's charge.
+        budget.release(25);
+        assert_eq!(budget.charged(), 5);
+    }
+
+    /// The bin budget is clamped up to one dispatch window: batches are
+    /// block-aligned, so a sub-window budget is unrepresentable by the
+    /// batch gate (and sub-window batching would deadlock the writer on
+    /// the block's missing bins).
+    #[test]
+    fn reorder_bin_budget_clamps_to_one_window() {
+        assert_eq!(cohort_effective_reorder_bins(4, 16), 16);
+        assert_eq!(cohort_effective_reorder_bins(16, 16), 16);
+        assert_eq!(cohort_effective_reorder_bins(1024, 16), 1024);
+        assert_eq!(cohort_effective_reorder_bins(1, 1), 1);
+    }
+
+    /// `rendered_bytes` backs the [`CohortDispatchBudget`] gate:
+    /// unquantified loci and `Err` bins contribute nothing, every payload
+    /// string (including `.switching.tsv` rows) counts by its byte length,
+    /// and CSR entries count at their stored 8 bytes per `(u32, f32)`
+    /// entry (see [`RenderedCohortLocus::rendered_bytes`] for why this is
+    /// an estimate, not exact RSS).
+    #[test]
+    fn rendered_bytes_sums_payload_and_csr_entries() {
+        let empty = RenderedCohortLocus::unquantified(0);
+        assert_eq!(empty.rendered_bytes(), 0);
+        assert_eq!(rendered_bin_bytes(&Err(anyhow!("no text"))), 0);
+        let mut locus = RenderedCohortLocus::unquantified(1);
+        locus.gtf = Some("gtf!".repeat(10));
+        locus.bedpe_row = Some("arc".to_string());
+        locus.all_fa = Some("fa".to_string());
+        locus.mature_fa = Some("m".to_string());
+        locus.usage_tsv = Some("tsv".to_string());
+        locus.isoform_rows = Some("rows".to_string());
+        locus.switching_rows = Some("sw".to_string());
+        locus.usage_csr = Some(RenderedCohortUsageCsr {
+            entries: vec![(1u32, 0.5f32); 3],
+            row_len: 1,
+        });
+        let expected =
+            10 * 4 + 3 + 2 + 1 + 3 + 4 + 2 + 3 * std::mem::size_of::<(u32, f32)>() as u64;
+        assert_eq!(locus.rendered_bytes(), expected);
+        let bin_ok = Ok(vec![RenderedCohortLocus::unquantified(0), locus]);
+        assert_eq!(rendered_bin_bytes(&bin_ok), expected);
+    }
+
+    /// Deterministic xorshift64 PRNG for the span-index property tests
+    /// (no external dependency; fixed seed keeps failures reproducible).
+    struct SpanXorShift64(u64);
+
+    impl SpanXorShift64 {
+        fn new(seed: u64) -> Self {
+            // Zero is a fixed point of xorshift64, so force a nonzero state.
+            SpanXorShift64(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn range_i32(&mut self, lo: i32, hi: i32) -> i32 {
+            // Modulo in u64 space before the cast: casting first would wrap
+            // the u64 into a negative i32 and yield inverted/negative spans
+            // that cannot occur in production input.
+            lo + (self.next_u64() % ((hi - lo + 1) as u64)) as i32
+        }
+
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next_u64() % 100 < percent
+        }
+    }
+
+    /// Builds a weighted `MajorAlignedSpan` in one line for the generators.
+    fn prop_span(start: i32, end: i32, weight: f64, high_conf: bool) -> MajorAlignedSpan {
+        MajorAlignedSpan {
+            start,
+            end,
+            bsj: weight,
+            backward: 0.0,
+            outward: 0.0,
+            max_bsj_backward: if high_conf { weight } else { 0.0 },
+        }
+    }
+
+    #[test]
+    fn major_span_index_queries_match_slice_references_random() {
+        // F1a property test: every `MajorSpanIndex` query must reproduce the
+        // slice-based reference scan bit-for-bit across randomized span sets
+        // (overlaps, nesting, adjacency, weight-0 entries, gaps around
+        // MIN_INTRON, empty sets) and randomized query blocks / exons / edges.
+        let mut rng = SpanXorShift64::new(0xF1A0_5EED_2026_1216);
+        for locus_idx in 0..3000usize {
+            let n_spans = rng.range_i32(0, 30) as usize;
+            let mut spans = Vec::with_capacity(n_spans);
+            for _ in 0..n_spans {
+                // Coordinates in a 1..=3000 window; width 0..=400 so blocks
+                // can be nested inside spans, spans inside blocks, or
+                // disjoint. ~15% weight-0 entries exercise the detected
+                // filter; ~15% sub-threshold entries exercise the
+                // high-confidence filter independently.
+                let start = rng.range_i32(1, 2600);
+                let end = start + rng.range_i32(0, 400);
+                let weight_zero = rng.chance(15);
+                let low_conf = rng.chance(15);
+                let weight = if weight_zero {
+                    0.0
+                } else {
+                    rng.range_i32(1, 5) as f64
+                };
+                spans.push(prop_span(start, end, weight, !low_conf && !weight_zero));
+            }
+            // Deterministic boundary shapes appended on top of the noise:
+            // adjacency (touching intervals), a gap of exactly MIN_INTRON-1 /
+            // MIN_INTRON / MIN_INTRON+1 between two high-confidence spans,
+            // and one fully nested pair.
+            spans.push(prop_span(100, 200, 1.0, true));
+            spans.push(prop_span(201, 300, 1.0, true)); // adjacent (200+1=201)
+            spans.push(prop_span(1000, 1100, 1.0, true));
+            // 1100 + MIN_INTRON = 1170: next start at 1170 merges (gap 69),
+            // 1171 merges (gap 70 <= MIN_INTRON), 1172 does not (gap 71).
+            let gap_probe = [1169, 1170, 1171][locus_idx % 3];
+            spans.push(prop_span(gap_probe, gap_probe + 200, 1.0, true));
+            spans.push(prop_span(2000, 2400, 2.0, true));
+            spans.push(prop_span(2100, 2200, 2.0, true)); // nested
+
+            let index = MajorSpanIndex::new(500, 3000, &spans);
+            assert_eq!(
+                index.proven,
+                major_proven_spans_reference(500, 3000, &spans),
+                "locus {locus_idx}: proven prebuild diverged"
+            );
+
+            // Coverage queries: random exons plus the directed shapes the
+            // contract cares about (empty set already covered by n_spans=0
+            // iterations; single-exon and ultra-long-exon windows here).
+            for _ in 0..12 {
+                let exon_start = rng.range_i32(1, 3000);
+                let exon_end = exon_start + rng.range_i32(-5, 600);
+                let got = index.covered_bases(exon_start, exon_end);
+                let want = major_exon_covered_bases_reference(exon_start, exon_end, &spans);
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "locus {locus_idx}: covered_bases({exon_start}, {exon_end}) diverged"
+                );
+            }
+            assert_eq!(
+                index.covered_bases(100, 100_000).to_bits(),
+                major_exon_covered_bases_reference(100, 100_000, &spans).to_bits(),
+                "locus {locus_idx}: ultra-long exon diverged (spans {spans:?})"
+            );
+            assert_eq!(
+                index.covered_bases(1, 2).to_bits(),
+                major_exon_covered_bases_reference(1, 2, &spans).to_bits(),
+                "locus {locus_idx}: single-base exon diverged"
+            );
+
+            // Tiling queries: random blocks (including degenerate ones) plus
+            // probes pinned to the adjacency / gap shapes above so the
+            // MIN_INTRON boundary is hit exactly.
+            for _ in 0..12 {
+                let block_start = rng.range_i32(1, 2800);
+                let block_end = block_start + rng.range_i32(-5, 300);
+                let got = major_high_conf_spans_cover_block(block_start, block_end, &index);
+                let want =
+                    major_high_conf_spans_cover_block_reference(block_start, block_end, &spans);
+                assert_eq!(
+                    got, want,
+                    "locus {locus_idx}: cover_block({block_start}, {block_end}) diverged \
+                     (spans {spans:?})"
+                );
+            }
+            for (block_start, block_end) in [
+                (100, 300),
+                (101, 300),
+                (300, 300),
+                (1000, gap_probe + 200),
+                (2000, 2400),
+            ] {
+                assert_eq!(
+                    major_high_conf_spans_cover_block(block_start, block_end, &index),
+                    major_high_conf_spans_cover_block_reference(block_start, block_end, &spans),
+                    "locus {locus_idx}: directed cover_block({block_start}, {block_end}) diverged"
+                );
+            }
+
+            // Exclusion queries: random edges plus anchors exactly at a span
+            // boundary (start-1 / start / end / end+1 asymmetry).
+            for _ in 0..8 {
+                let donor_end = rng.range_i32(5, 2000);
+                let acceptor_start = donor_end + rng.range_i32(1, 800);
+                let edge = MajorEdge {
+                    donor_end,
+                    acceptor_start,
+                    strand: '+',
+                };
+                assert_eq!(
+                    major_edge_has_high_conf_exclusion(edge, &index),
+                    major_edge_has_high_conf_exclusion_reference(edge, &spans),
+                    "locus {locus_idx}: exclusion edge {edge:?} diverged (spans {spans:?})"
+                );
+            }
+            for anchor in [1000, 1099, 1101, 1102] {
+                let edge = MajorEdge {
+                    donor_end: anchor,
+                    acceptor_start: anchor + 200,
+                    strand: '+',
+                };
+                assert_eq!(
+                    major_edge_has_high_conf_exclusion(edge, &index),
+                    major_edge_has_high_conf_exclusion_reference(edge, &spans),
+                    "locus {locus_idx}: boundary exclusion anchor {anchor} diverged"
+                );
+            }
+
+            // Restore verdict + emitted chain: the index-fed production call
+            // and the slice reference must agree on the boolean and leave the
+            // identical exon vector behind.
+            let edges: Vec<MajorEdge> = (0..rng.range_i32(0, 4) as usize)
+                .map(|_| {
+                    let donor_end = rng.range_i32(10, 2000);
+                    MajorEdge {
+                        donor_end,
+                        acceptor_start: donor_end + rng.range_i32(2, 400),
+                        strand: '+',
+                    }
+                })
+                .collect();
+            let mut exons_index = vec![(520, 700), (900, 1500)];
+            let mut exons_ref = exons_index.clone();
+            let got =
+                major_restore_read_proven_bases(&mut exons_index, 500, 3000, &edges, &index.proven);
+            let want = major_restore_read_proven_bases_reference(
+                &mut exons_ref,
+                500,
+                3000,
+                &edges,
+                &spans,
+            );
+            assert_eq!(
+                got, want,
+                "locus {locus_idx}: restore verdict diverged (edges {edges:?}, spans {spans:?})"
+            );
+            assert_eq!(
+                exons_index, exons_ref,
+                "locus {locus_idx}: restored exon chain diverged (edges {edges:?}, spans {spans:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn major_span_index_directed_gap_and_adjacency_cases() {
+        // Directed cases pinning the exact MIN_INTRON semantics the random
+        // generator can only sample: the merge rule `start <= last.1 +
+        // MIN_INTRON` keeps gaps up to MIN_INTRON-1 in one tiling interval
+        // and breaks at exactly MIN_INTRON; a block start inside a
+        // high-confidence gap is not tiled even when a merged interval
+        // spans the whole block; and a chain bridging into block_end through
+        // a span that starts past block_end must NOT count as tiling
+        // (endpoint coverage is required).
+        let spans = vec![
+            prop_span(100, 200, 1.0, true),
+            prop_span(269, 400, 1.0, true), // gap 68 < MIN_INTRON: merges
+            prop_span(470, 600, 1.0, true), // gap 69 == MIN_INTRON-1: merges
+            prop_span(671, 800, 1.0, true), // gap 70 == MIN_INTRON: breaks
+        ];
+        let index = MajorSpanIndex::new(50, 2000, &spans);
+
+        assert!(major_high_conf_spans_cover_block(100, 400, &index));
+        assert!(major_high_conf_spans_cover_block(100, 600, &index));
+        // Gap 70 between [100,600] and [671,800] splits the tiling.
+        assert!(!major_high_conf_spans_cover_block(100, 670, &index));
+        assert!(!major_high_conf_spans_cover_block(100, 690, &index));
+        assert!(major_high_conf_spans_cover_block(671, 800, &index));
+        // Block start inside a high-confidence gap (no span covers 220):
+        // the clipped walk fails on the first cursor check even though the
+        // merged interval [100, 600] spans the whole block.
+        assert!(!major_high_conf_spans_cover_block(220, 250, &index));
+        // Gap 71 = MIN_INTRON+1: never merges, so a block spanning the gap
+        // is not tiled even though both sides are individually covered.
+        let gap71 = vec![
+            prop_span(100, 200, 1.0, true),
+            prop_span(272, 400, 1.0, true),
+        ];
+        let gap71_index = MajorSpanIndex::new(50, 2000, &gap71);
+        assert!(!major_high_conf_spans_cover_block(100, 400, &gap71_index));
+        assert!(major_high_conf_spans_cover_block(100, 200, &gap71_index));
+        assert!(major_high_conf_spans_cover_block(272, 400, &gap71_index));
+        // Block whose start is covered but whose end is only reachable by a
+        // span starting past block_end: the reference walk sees no clipped
+        // piece reaching block_end, so this is not tiled.
+        let bridge = vec![
+            prop_span(100, 110, 1.0, true),
+            prop_span(150, 500, 1.0, true),
+        ];
+        let bridge_index = MajorSpanIndex::new(50, 2000, &bridge);
+        assert!(!major_high_conf_spans_cover_block(100, 149, &bridge_index));
+        assert!(major_high_conf_spans_cover_block(100, 150, &bridge_index));
+
+        // Adjacency in the detected (covered-bases) structure: touching
+        // spans merge and count once, one-base gaps stay two intervals.
+        let detected = vec![
+            prop_span(100, 150, 1.0, true),
+            prop_span(151, 200, 1.0, true),
+        ];
+        let detected_index = MajorSpanIndex::new(0, 1000, &detected);
+        assert_eq!(detected_index.covered_bases(100, 200), 101.0);
+        let separated = vec![
+            prop_span(100, 150, 1.0, true),
+            prop_span(152, 200, 1.0, true),
+        ];
+        let separated_index = MajorSpanIndex::new(0, 1000, &separated);
+        assert_eq!(separated_index.covered_bases(100, 200), 100.0);
+
+        // Empty span set and a weight-0-only set: no detected bases, no
+        // tiling, no exclusion, empty proven.
+        let empty_index = MajorSpanIndex::new(0, 1000, &[]);
+        assert_eq!(empty_index.covered_bases(0, 1000), 0.0);
+        assert!(!major_high_conf_spans_cover_block(0, 1000, &empty_index));
+        assert!(empty_index.proven.is_empty());
+        let zero_weight = vec![prop_span(0, 1000, 0.0, false)];
+        let zero_index = MajorSpanIndex::new(0, 1000, &zero_weight);
+        assert_eq!(zero_index.covered_bases(0, 1000), 0.0);
+        assert!(!major_high_conf_spans_cover_block(0, 1000, &zero_index));
     }
 }

@@ -1,12 +1,12 @@
 [package]
 name = "ciri-toolkit"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.85"
 description = "High-performance circRNA detection and isoform reconstruction toolkit"
 license = "GPL-2.0-or-later"
-repository = "https://bioinfo.ioz.ac.cn/git/zhangjy/CIRI-toolkit"
-homepage = "https://bioinfo.ioz.ac.cn/git/zhangjy/CIRI-toolkit"
+repository = "https://github.com/Kevinzjy/CIRI-toolkit"
+homepage = "https://github.com/Kevinzjy/CIRI-toolkit"
 readme = "README.md"
 keywords = ["circrna", "rna-seq", "bioinformatics", "ciri"]
 categories = ["command-line-utilities", "science"]

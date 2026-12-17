@@ -47,7 +47,7 @@ Single-sample run:
 
 ```bash
 # Step 1. Align reads with BWA-MEM and write a BAM file.
-# The BAM must stay in read-name order. Do not coordinate-sort it.
+# The BAM must stay in read-name order. **Do not coordinate-sort it.**
 bwa mem -t <threads> -T 19 <bwa_index> <R1.fastq.gz> <R2.fastq.gz> \
   | samtools view -bS -@ <threads> -o <bam_file> -
 
@@ -64,8 +64,9 @@ ciri \
   -t <threads>
 ```
 
-Use BWA-MEM when you need BSJ calls that match CIRI3. minibwa is faster, but
-its alignments can shift BSJ results slightly.
+Use BWA-MEM when you need the cleanest per-read BSJ assignments. minibwa is
+faster; its circRNA loci and junction ratios match BWA, but roughly twice as
+many false-positive BSJ reads.
 
 ### Differences from CIRI3
 
@@ -219,8 +220,9 @@ circular exons in a standard GTF file.
 - `type`: `mature` (evidence level 1–4) or `estimate` (evidence level 5–8)
 - `evidence`: [evidence-level tag](#isoform-assembly-levels)
 - `score`: percentage of bases covered by read segments (0–100)
-- `bsj_reads`, `weight`: estimated BSJ reads for this isoform
-- `weakness`: weakest edge on the chosen path, kept for debugging
+- `bsj_reads`: estimated BSJ reads for this isoform
+- `weight`: sum of effective edge weights on the chosen splice-graph path, kept for debugging
+- `weakness`: weakest edge weight on the chosen path, kept for debugging
 - `exon_count`: number of exons
 - `isoform_len`: length of the isoform
 - `low_confidence_junctions`: internal junctions with no BSJ or backward
@@ -282,8 +284,8 @@ ciri-assemble -i sample_list.tsv -o merged -r ref.fa -a annotation.gtf -t 16 --z
 ```
 
 `ciri-assemble` writes `merged.bedpe`, `merged.isoforms.gtf`,
-`merged.isoforms.all.fa`, and `merged.isoforms.mature.fa`, in the same form as
-the single-sample analysis. The additional files `merged.bsj.tsv`,
+`merged.isoforms.all.fa`, `merged.isoforms.mature.fa`, and `merged.log`, in
+the same form as the single-sample analysis. The additional files `merged.bsj.tsv`,
 `merged.ratio.tsv`, and `merged.isoforms.usage.tsv` report per-sample BSJ read
 counts, junction ratios, and isoform usage. `merged.switching.tsv` also records
 isoform switching events and the covariance of each isoform's usage.
@@ -346,7 +348,8 @@ three matrices. Each matrix group stores three 1-D Zarr arrays (`data`,
   call `eliminate_zeros()` on this matrix.
 
 Read it from Python (`pip install zarr numpy scipy pandas`) with the
-companion loader `scripts/ciri_matrix_zarr_load.py`, which applies the
+companion loader `scripts/ciri_matrix_zarr_load.py`, which validates the
+store's `.zattrs` `schema` / `schema_version` header and applies the
 absent-cell semantics for you (`bsj`/`ratio` fill 0, `usage` fills NaN for
 unmeasured samples and keeps stored zeros distinct):
 

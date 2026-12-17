@@ -35,14 +35,14 @@ pub struct Annotation {
     pub chr_exon_start_map: HashMap<String, String>,
     /// Maps from genomic coordinate string ("Chr\tEnd") to its exon metadata ("GeneID\tStrand").
     pub chr_exon_end_map: HashMap<String, String>,
-    /// Numeric exon-start lookup for post-Summary CIRI-AS boundary correction.
+    /// Numeric exon-start lookup for post-Summary segments boundary correction.
     ///
     /// Scan1/Scan2 keep using the Java-shaped string maps above for parity.
     /// Segments reconstruction tests thousands of nearby splice-site candidates,
     /// so it uses this side index to avoid formatting `"chr\tpos"` strings in
     /// the hot loop.
     pub chr_exon_start_index: HashMap<String, HashMap<i32, (String, char)>>,
-    /// Numeric exon-end lookup for post-Summary CIRI-AS boundary correction.
+    /// Numeric exon-end lookup for post-Summary segments boundary correction.
     pub chr_exon_end_index: HashMap<String, HashMap<i32, (String, char)>>,
     /// Maps from Gene ID to a vector of its exons (as start and end pairs).
     pub gene_exon_map: HashMap<String, Vec<(i32, i32)>>,
@@ -57,10 +57,10 @@ pub struct Annotation {
     ///
     /// This is intentionally a side lookup rather than a replacement for the
     /// Java-shaped exon-boundary maps above: CIRI3 parity paths still need the
-    /// boundary-only behavior, while CIRI-AS read-level segments can use adjacent
+    /// boundary-only behavior, while post-Summary read-level segments can use adjacent
     /// exon pairs from the same transcript to resolve ambiguous splice offsets.
     pub transcript_splice_map: HashSet<String>,
-    /// Numeric transcript-consistent splice-pair index for CIRI-AS hot loops.
+    /// Numeric transcript-consistent splice-pair index for segments hot loops.
     pub transcript_splice_index: HashMap<String, HashMap<char, HashSet<(i32, i32)>>>,
     /// Groups genes by chromosome with their outer exon span for Summary's
     /// exon/intron/intergenic fallback labeling.
@@ -254,48 +254,6 @@ impl Annotation {
             });
         }
         Ok(())
-    }
-
-    /// Checks whether a shifted junction pair matches known exon boundaries.
-    ///
-    /// This helper is mainly useful for tests and experiments; Scan1's hot path
-    /// now performs the same lookup inline to stay closer to Java branch order.
-    ///
-    /// # Arguments
-    /// * `chr` - Chromosome name.
-    /// * `tmp_site1` - Predicted upstream junction coordinate.
-    /// * `tmp_site2` - Predicted downstream junction coordinate.
-    /// * `adjt_bp` - Range of shift offsets to check.
-    ///
-    /// # Returns
-    /// `Some(shift, strand, donor_placeholder, acceptor_placeholder)` if a match is found.
-    #[allow(dead_code)]
-    pub fn find_exon_match(
-        &self,
-        chr: &str,
-        tmp_site1: i32,
-        tmp_site2: i32,
-        adjt_bp: i32,
-    ) -> Option<(i32, String, String, String)> {
-        for i in 0..=adjt_bp {
-            let s1 = tmp_site1 + i;
-            let s2 = tmp_site2 + i;
-            let start_key = format!("{}\t{}", chr, s1);
-            let end_key = format!("{}\t{}", chr, s2);
-
-            if let (Some(v1), Some(v2)) = (
-                self.chr_exon_start_map.get(&start_key),
-                self.chr_exon_end_map.get(&end_key),
-            ) {
-                let p1: Vec<&str> = v1.split('\t').collect();
-                let p2: Vec<&str> = v2.split('\t').collect();
-
-                if p1[0] == p2[0] {
-                    return Some((i, p1[1].to_string(), "GT".to_string(), "AG".to_string()));
-                }
-            }
-        }
-        None
     }
 }
 

@@ -137,22 +137,47 @@ struct Scan1ShardStats {
     mapped_reads: u64,
 }
 
+/// Returns the BAM sliding-window eviction threshold for Scan1.
+///
+/// This intentionally reuses the Scan2 threshold formula so both passes keep a
+/// common page-cache budget. `mem_limit` comes from CLI `--mem-per-thread` and
+/// lets small per-thread limits lower the window earlier; the fixed bounds keep
+/// normal shards from thrashing the hot path. Both the CLI default (`512M`) and
+/// the struct default (`2 GiB`) resolve to `64 MiB`, matching a typical BAM
+/// shard. Shards below that size therefore normally release their pages only at
+/// the shard tail, which is
+/// required to avoid retaining the whole BAM in page cache until Scan1 ends.
+fn scan1_eviction_threshold(mem_limit: u64) -> usize {
+    (mem_limit as usize / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
+}
+
 /// Advises the kernel that an already-processed BAM byte range can be evicted.
 ///
-/// The offset is aligned manually because `madvise` requires page alignment.
-/// This is a memory-footprint optimization, not a correctness requirement.
+/// Inputs are normalized to the page grid before `madvise`. An empty range or
+/// an offset at or past the mapping is a no-op, and the requested tail is capped
+/// by the page-aligned mapping length so this remains a safe cache hint for any
+/// shard boundary or record position.
 fn advise_dontneed_aligned(mmap: &Mmap, offset: usize, len: usize) {
-    if len == 0 {
+    if len == 0 || offset >= mmap.len() {
         return;
     }
-    // Page alignment is mandatory for madvise (typically 4096 bytes)
+    // Page alignment is mandatory for madvise; the mapping itself is rounded up
+    // to a whole page, so cap the hint there as well when the file ends mid-page.
     let page_size = 4096;
+    let end = offset.saturating_add(len).min(mmap.len());
+    if end <= offset {
+        return;
+    }
+    let page_aligned_map_len = mmap.len().div_ceil(page_size) * page_size;
     let aligned_offset = (offset / page_size) * page_size;
-    let aligned_len = (offset + len).div_ceil(page_size) * page_size - aligned_offset;
+    let requested_aligned_end = end.div_ceil(page_size) * page_size;
+    let aligned_end = requested_aligned_end.min(page_aligned_map_len);
+    let aligned_len = aligned_end - aligned_offset;
 
     unsafe {
-        // SAFETY: `aligned_offset` and `aligned_len` are page-aligned within the
-        // live mmap, and `madvise` only receives a non-mutating cache hint.
+        // SAFETY: `aligned_offset` starts on a page boundary inside the live
+        // mapping, `aligned_len` is page-sized and capped by the page-rounded
+        // mapping length, and `MADV_DONTNEED` is a non-mutating cache hint.
         let ptr = mmap.as_ptr().add(aligned_offset);
         libc::madvise(ptr as *mut libc::c_void, aligned_len, libc::MADV_DONTNEED);
     }
@@ -1308,7 +1333,8 @@ impl Scan1 {
         let mut leading_partial_id: Option<Vec<u8>> = None;
         let mut last_progress_pos = block_start.saturating_sub(pos);
         let mut last_evicted_pos = pos;
-        let eviction_threshold = 64 * 1024 * 1024;
+        let mut last_compressed_pos = 0usize;
+        let eviction_threshold = scan1_eviction_threshold(self.mem_limit);
         let mut shard_max_read_len = 0i32;
         let mut mapped_reads = 0u64;
         let mut cigar_buf = String::with_capacity(64);
@@ -1322,11 +1348,13 @@ impl Scan1 {
                 pb.inc((curr_c_pos - last_progress_pos) as u64);
                 last_progress_pos = curr_c_pos;
             }
-            if curr_c_pos - (last_evicted_pos - pos) > eviction_threshold {
+            last_compressed_pos = last_compressed_pos.max(curr_c_pos);
+            let evicted_rel = last_evicted_pos.saturating_sub(pos);
+            if curr_c_pos.saturating_sub(evicted_rel) > eviction_threshold {
                 advise_dontneed_aligned(
                     mmap,
                     last_evicted_pos,
-                    curr_c_pos - (last_evicted_pos - pos),
+                    curr_c_pos.saturating_sub(evicted_rel),
                 );
                 last_evicted_pos = pos + curr_c_pos;
             }
@@ -1637,6 +1665,14 @@ impl Scan1 {
                     }
                 }
             }
+        }
+        let evicted_rel = last_evicted_pos.saturating_sub(pos);
+        if last_compressed_pos > evicted_rel {
+            // A shard shorter than the threshold never triggers the in-loop
+            // window. Advise only its actually decoded compressed range before
+            // flush, otherwise every sub-threshold shard leaves BAM pages in
+            // resident page cache until the whole Scan1 stage completes.
+            advise_dontneed_aligned(mmap, last_evicted_pos, last_compressed_pos - evicted_rel);
         }
         writer.flush()?;
         if let Some(display_writer) = display_writer.as_mut() {
@@ -2282,5 +2318,50 @@ impl Scan1 {
         }
 
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advise_dontneed_aligned, scan1_eviction_threshold};
+    use memmap2::Mmap;
+    use std::fs::File;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn eviction_threshold_follows_mem_limit_with_stable_bounds() {
+        const MIB_U64: u64 = 1024 * 1024;
+        const MIB_USIZE: usize = 1024 * 1024;
+        assert_eq!(scan1_eviction_threshold(2 * 1024 * MIB_U64), 64 * MIB_USIZE);
+        assert_eq!(scan1_eviction_threshold(0), 8 * MIB_USIZE);
+        assert_eq!(scan1_eviction_threshold(16 * MIB_U64), 8 * MIB_USIZE);
+        assert_eq!(scan1_eviction_threshold(256 * MIB_U64), 32 * MIB_USIZE);
+        assert_eq!(
+            scan1_eviction_threshold(64 * 1024 * MIB_U64),
+            64 * MIB_USIZE
+        );
+    }
+
+    #[test]
+    fn dontneed_advise_handles_safe_and_page_boundaries() {
+        const PAYLOAD_LEN: usize = 4096 + 128;
+        let temp_dir = TempDir::new().expect("create temporary directory");
+        let file_path = temp_dir.path().join("alignment.bam");
+        let mut file = File::create(&file_path).expect("create temporary mapping file");
+        file.write_all(&[0_u8; PAYLOAD_LEN])
+            .expect("write temporary mapping payload");
+        file.flush().expect("flush temporary mapping payload");
+        drop(file);
+        // `Mmap::map` needs PROT_READ, so the write-only create handle must be
+        // replaced by a read handle before mapping.
+        let file = File::open(&file_path).expect("reopen temporary mapping file");
+        let mmap = unsafe { Mmap::map(&file).expect("map temporary alignment file") };
+
+        advise_dontneed_aligned(&mmap, 0, 0);
+        advise_dontneed_aligned(&mmap, mmap.len(), 4096);
+        advise_dontneed_aligned(&mmap, mmap.len() + 1, 4096);
+        advise_dontneed_aligned(&mmap, 1024, 2048);
+        advise_dontneed_aligned(&mmap, 4096, mmap.len() - 4096);
     }
 }

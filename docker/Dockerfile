@@ -1,5 +1,13 @@
 FROM rust:1.85-bookworm
 
+# SYMBOLS=1 keeps function symbols and DWARF line tables (-C debuginfo=1) and
+# skips stripping, so cluster `perf report` / `perf annotate` can resolve
+# function names and file:line when the deployment only has stripped binaries.
+# The default (SYMBOLS=0 or any other value) keeps the current release
+# behavior: stripped binaries only. Build with `--build-arg SYMBOLS=1`
+# (see `make -C docker export-symbols`).
+ARG SYMBOLS=0
+
 ENV CARGO_TERM_COLOR=never \
     CARGO_NET_RETRY=10
 
@@ -31,11 +39,18 @@ RUN cargo fetch --locked --target "$TARGET"
 
 COPY src ./src
 
-RUN cargo build --release --locked --target "$TARGET" \
+# SYMBOLS=1 appends -C debuginfo=1 to RUSTFLAGS (keeping the pinned
+# target-cpu/static-CRT flags from the ENV above) and leaves the /export
+# binaries unstripped (.symtab + DWARF line tables survive, so perf can
+# resolve function names + file:line). Any other value reproduces the plain
+# stripped build.
+RUN SYMBOL_FLAGS=""; \
+    if [ "$SYMBOLS" = "1" ]; then SYMBOL_FLAGS="-C debuginfo=1"; fi; \
+    RUSTFLAGS="$RUSTFLAGS $SYMBOL_FLAGS" cargo build --release --locked --target "$TARGET" \
     && mkdir -p /export \
     && for bin in ciri ciri-simulator ciri-merge ciri-assemble; do \
         cp "target/${TARGET}/release/${bin}" "/export/${bin}" \
-        && strip "/export/${bin}" \
+        && { if [ "$SYMBOLS" = "1" ]; then :; else strip "/export/${bin}"; fi; } \
         && chmod 0755 "/export/${bin}"; \
     done \
     && rm -rf /work/target

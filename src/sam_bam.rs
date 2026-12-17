@@ -126,10 +126,54 @@ pub fn check_bam_sorting(path: &str) -> Result<()> {
     let mut reader = bam::io::Reader::new(file);
     let header = reader.read_header()?;
 
-    // Convert header to string for robust sort-order check.
-    let header_str = format!("{:?}", header);
-    if header_str.contains("SO:coordinate") || header_str.contains("SortOrder(coordinate)") {
+    use noodles::sam::header::record::value::map::header as sam_header;
+
+    // noodles 0.66+ stores `SO` in structured `OtherFields`; formatting `Header`
+    // with `Debug` does not preserve a stable textual form and silently allowed
+    // coordinate-sorted BAM inputs.
+    let is_coordinate = header
+        .header()
+        .and_then(|hd| hd.other_fields().get(&sam_header::tag::SORT_ORDER))
+        // `sort_order` is noodles' byte-string value; direct equality against
+        // the documented `COORDINATE` constant avoids ambiguous `AsRef`
+        // inference.
+        .map(|sort_order| sort_order == sam_header::sort_order::COORDINATE)
+        .unwrap_or(false);
+    if is_coordinate {
         return Err(anyhow!("Coordinate-sorted BAM detected. CIRI-toolkit requires Name-sorted or Unsorted BAM. Please use 'samtools sort -n' first."));
+    }
+    Ok(())
+}
+
+/// Validates that a plain SAM file is not coordinate-sorted.
+///
+/// SAM headers are deliberately inspected as text because `@HD SO` is an
+/// optional, tab-delimited field on `@HD` header lines and the same
+/// coordinate-ordering rule as BAM must also protect the uncompressed text
+/// path. Non-`@HD` header lines (such as `@PG` command lines or `@CO`
+/// comments) are ignored, and parsing stops at the first non-`@` line so
+/// validation remains O(header) before alignment scanning.
+///
+/// # Arguments
+/// * `path` - Path to the SAM file.
+pub fn check_sam_sorting(path: &str) -> Result<()> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    for line in reader.lines() {
+        let line = line?;
+        // A SAM header block is contiguous; the first alignment line means all
+        // header records have been consumed.
+        if !line.starts_with('@') {
+            break;
+        }
+        if line.starts_with("@HD\t")
+            && line
+                .split('\t')
+                .skip(1)
+                .any(|field| field == "SO:coordinate")
+        {
+            return Err(anyhow!("Coordinate-sorted SAM detected. CIRI-toolkit requires Name-sorted or Unsorted SAM. Please use 'samtools sort -n' first."));
+        }
     }
     Ok(())
 }
@@ -139,6 +183,95 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    /// Returns noodles' canonical `SO:coordinate` byte value for BAM tests.
+    fn coordinate_sort_order() -> &'static [u8] {
+        use noodles::sam;
+        sam::header::record::value::map::header::sort_order::COORDINATE
+    }
+
+    /// Builds a BAM with an explicit `@HD` sort order (or no `@HD` at all).
+    ///
+    /// The real BAM writer exercises the same noodles header encoding used by
+    /// production inputs, avoiding assumptions about textual header formatting.
+    fn bam_with_sort_order(sort_order: Option<&[u8]>) -> NamedTempFile {
+        use noodles::sam;
+
+        let file = NamedTempFile::new().unwrap();
+        let mut header = sam::Header::default();
+        if let Some(sort_order) = sort_order {
+            use sam::header::record::value::map::header::{tag as hd_tag, Version};
+            use sam::header::record::value::map::{self, Map};
+            let hd = Map::<map::Header>::builder()
+                .set_version(Version::new(1, 6))
+                .insert(hd_tag::SORT_ORDER, sort_order)
+                .build()
+                .unwrap();
+            header = sam::Header::builder().set_header(hd).build();
+        }
+        let mut writer =
+            bam::io::writer::Builder.build_from_writer(File::create(file.path()).unwrap());
+        writer.write_header(&header).unwrap();
+        writer.try_finish().unwrap();
+        file
+    }
+
+    #[test]
+    fn bam_coordinate_sort_order_is_rejected() {
+        let file = bam_with_sort_order(Some(coordinate_sort_order()));
+        assert!(check_bam_sorting(file.path().to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn bam_non_coordinate_sort_orders_are_accepted() {
+        for sort_order in ["queryname", "unsorted"] {
+            let file = bam_with_sort_order(Some(sort_order.as_bytes()));
+            assert!(check_bam_sorting(file.path().to_str().unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn bam_without_hd_is_accepted() {
+        let file = bam_with_sort_order(None);
+        assert!(check_bam_sorting(file.path().to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn sam_coordinate_sort_order_is_rejected() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "@HD\tVN:1.6\tSO:coordinate").unwrap();
+        assert!(check_sam_sorting(file.path().to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn sam_non_coordinate_sort_orders_are_accepted() {
+        for sort_order in ["queryname", "unsorted"] {
+            let mut file = NamedTempFile::new().unwrap();
+            writeln!(file, "@HD\tVN:1.6\tSO:{sort_order}").unwrap();
+            assert!(check_sam_sorting(file.path().to_str().unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn sam_without_hd_is_accepted() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "r1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*").unwrap();
+        assert!(check_sam_sorting(file.path().to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn sam_non_hd_header_lines_mentioning_so_coordinate_are_ignored() {
+        // `@PG` command lines or `@CO` comments may quote `SO:coordinate`
+        // (for example, a tool invocation or note) without the SAM itself being
+        // coordinate-sorted; only `@HD` defines the file's sort order.
+        let mut file = NamedTempFile::new().unwrap();
+        write!(
+            file,
+            "@HD\tVN:1.6\tSO:queryname\n@PG\tID:tool\tCL:samtools sort -n # not SO:coordinate\n@CO\tSO:coordinate\nr1\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t*\n"
+        )
+        .unwrap();
+        assert!(check_sam_sorting(file.path().to_str().unwrap()).is_ok());
+    }
 
     #[test]
     fn test_detect_sam() {

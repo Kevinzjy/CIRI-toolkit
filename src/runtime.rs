@@ -6,12 +6,49 @@
 //! algorithm code can query "should I trace/profile?" without knowing whether
 //! the request came from an environment variable or an explicit command-line
 //! flag.
+//!
+//! Environment reads are cached per process (2026-12-14): `std::env::var`
+//! takes the process-wide environment lock and allocates on every call, so a
+//! per-read-group or per-candidate query that consults the environment
+//! directly serializes every rayon worker on that lock. Each switch below is
+//! therefore read exactly once and memoized in a `OnceLock`; the documented
+//! contract is that these variables are fixed for the lifetime of the process
+//! (they are set before the binary starts), which the previous uncached reads
+//! only appeared to relax.
 
 use anyhow::Result;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::sync::{Mutex, OnceLock};
+
+/// Shared boolean environment-switch convention for the `CIRI_*` knobs.
+///
+/// A switch is off when the variable is unset, empty, or one of the boolean
+/// false words (`0`, `false`, `off`, `no`, case-insensitive, surrounding
+/// whitespace ignored); any other non-empty value means on (`1`, `true`, `on`,
+/// `yes` or any other token). Centralizing the rule keeps the per-site
+/// statics from drifting into slightly different definitions of "enabled",
+/// and the explicit false words stop `CIRI_KEEP_SPILL=false` from silently
+/// meaning "keep". Callers on hot paths must still memoize the result with
+/// `OnceLock`; this helper only standardizes parsing.
+#[inline]
+pub(crate) fn env_flag(name: &'static str) -> bool {
+    std::env::var(name).is_ok_and(|value| env_flag_value(&value))
+}
+
+/// Applies the boolean switch convention to one already-read value.
+///
+/// Split from [`env_flag`] so the word table is unit-testable without
+/// mutating the process environment (which is unsound to race with other
+/// threads in the test harness).
+#[inline]
+fn env_flag_value(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "" | "0" | "false" | "off" | "no"
+    )
+}
 
 /// Process-wide runtime diagnostics options initialized from the CLI.
 struct RuntimeConfig {
@@ -73,15 +110,28 @@ pub fn should_trace_read(read_id: &str) -> bool {
             return true;
         }
     }
-    if let Ok(raw) = std::env::var("CIRI_TRACE_READS") {
-        for token in raw.split(',') {
-            let t = token.trim();
-            if !t.is_empty() && t == read_id {
-                return true;
-            }
-        }
-    }
-    false
+    env_trace_reads().contains(read_id)
+}
+
+/// Returns the `CIRI_TRACE_READS` id set parsed once per process.
+///
+/// This predicate runs per read group in Scan1/Scan2. The previous
+/// implementation re-read and re-split the environment on every call, so a
+/// 16-thread run paid the environment lock plus two allocations per read
+/// group even when tracing was off; the empty-set fast path below is a single
+/// hash lookup.
+fn env_trace_reads() -> &'static HashSet<String> {
+    static READS: OnceLock<HashSet<String>> = OnceLock::new();
+    READS.get_or_init(|| {
+        std::env::var("CIRI_TRACE_READS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|token| token.trim().to_string())
+                    .filter(|token| !token.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
 }
 
 /// Returns whether any CLI-provided trace reads are active.
@@ -109,26 +159,39 @@ pub fn with_trace_hg2_scope<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
 #[inline]
 pub fn trace_hg2_enabled() -> bool {
     TRACE_HG2_ACTIVE.with(|flag| flag.get())
-        || matches!(std::env::var("CIRI_TRACE_HG2"), Ok(v) if !v.is_empty() && v != "0")
+        || *CIRI_TRACE_HG2_ENV.get_or_init(|| env_flag("CIRI_TRACE_HG2"))
 }
 
+/// `CIRI_TRACE_HG2` parsed once per process (see `env_flag`).
+static CIRI_TRACE_HG2_ENV: OnceLock<bool> = OnceLock::new();
+
 /// Returns whether Scan1 profiling is enabled.
+///
+/// Called per validator candidate inside `is_bsj_hg2`; the environment half
+/// of the check is memoized so the default (profiling off) costs one atomic
+/// load instead of an environment read per candidate.
 #[inline]
 pub fn scan1_profile_enabled() -> bool {
     RUNTIME_CONFIG
         .get()
         .is_some_and(|config| config.perf_writer.is_some())
-        || matches!(std::env::var("CIRI_PROFILE_SCAN1"), Ok(v) if !v.is_empty() && v != "0")
+        || *CIRI_PROFILE_SCAN1_ENV.get_or_init(|| env_flag("CIRI_PROFILE_SCAN1"))
 }
 
-/// Returns whether Scan2 profiling is enabled.
+/// `CIRI_PROFILE_SCAN1` parsed once per process (see `env_flag`).
+static CIRI_PROFILE_SCAN1_ENV: OnceLock<bool> = OnceLock::new();
+
+/// Returns whether Scan2 profiling is enabled (see [`scan1_profile_enabled`]).
 #[inline]
 pub fn scan2_profile_enabled() -> bool {
     RUNTIME_CONFIG
         .get()
         .is_some_and(|config| config.perf_writer.is_some())
-        || matches!(std::env::var("CIRI_PROFILE_SCAN2"), Ok(v) if !v.is_empty() && v != "0")
+        || *CIRI_PROFILE_SCAN2_ENV.get_or_init(|| env_flag("CIRI_PROFILE_SCAN2"))
 }
+
+/// `CIRI_PROFILE_SCAN2` parsed once per process (see `env_flag`).
+static CIRI_PROFILE_SCAN2_ENV: OnceLock<bool> = OnceLock::new();
 
 /// Emits one targeted read-trace line either to the configured file or stderr.
 pub fn emit_trace_line(line: &str) {
@@ -154,4 +217,25 @@ pub fn emit_perf_line(line: &str) {
         }
     }
     eprintln!("{}", line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::env_flag_value;
+
+    #[test]
+    fn env_flag_boolean_words_are_off() {
+        for value in [
+            "", " ", "0", "false", "FALSE", "False", "off", "OFF", "no", "No", " no ",
+        ] {
+            assert!(!env_flag_value(value), "{value:?} must be off");
+        }
+    }
+
+    #[test]
+    fn env_flag_any_other_non_empty_value_is_on() {
+        for value in ["1", "true", "TRUE", "on", "yes", "2", "verbose", " 1 "] {
+            assert!(env_flag_value(value), "{value:?} must be on");
+        }
+    }
 }

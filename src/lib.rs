@@ -22,11 +22,13 @@ pub mod is_bsj_hg2;
 pub mod matrix_zarr;
 pub mod misd;
 pub mod progress;
+pub(crate) mod run_log;
 pub mod runtime;
 pub mod sam_bam;
 pub mod scan1;
 pub mod scan2;
 pub mod simulator;
 pub mod summary;
+#[cfg(test)]
 pub mod tests;
 pub mod utils;

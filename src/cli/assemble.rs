@@ -15,11 +15,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::annotation::Annotation;
-use crate::ciri_as::{
-    cohort_log_file_init, cohort_log_info, run_ciri_assemble, CohortAssembleConfig,
-    CohortSampleInput,
-};
+use crate::ciri_as::{run_ciri_assemble, CohortAssembleConfig, CohortSampleInput};
 use crate::fasta::FastaReader;
+use crate::run_log::CohortLogger;
 
 /// Parsed command-line arguments for `ciri-assemble`.
 #[derive(Parser, Debug)]
@@ -60,9 +58,10 @@ pub fn main() -> Result<()> {
     let run_started = Instant::now();
     let args = Args::parse();
     if args.threads > 0 {
-        // ciri-assemble uses Rayon for BSJ-locus EM and later output assembly;
-        // configure the global pool before any locus work. Sample ingest stays
-        // serial and is not governed by this pool.
+        // ciri-assemble uses Rayon for phase-2 evidence spill buckets, phase-3
+        // BSJ-locus EM, and later parallel output formatting; configure the
+        // global pool before any cohort work. Phase-1 `.out` catalog loading
+        // remains serial.
         ThreadPoolBuilder::new()
             .num_threads(args.threads)
             .build_global()?;
@@ -70,13 +69,13 @@ pub fn main() -> Result<()> {
     let samples = read_sample_list(&args.sample_list)?;
     // First-class run log (2026-12-01, user request): every INFO line from
     // here on mirrors into <prefix>.log so long cohort runs leave a durable
-    // record without re-capturing terminal output. Initialized before the
-    // parameter header so the log captures the full run.
-    cohort_log_file_init(&args.out_prefix)?;
-    cohort_log_info("Reference FASTA", &args.ref_fasta);
-    cohort_log_info("Annotation GTF", &args.gtf);
-    cohort_log_info("Inputs", &args.sample_list);
-    cohort_log_info(
+    // record without re-capturing terminal output. Owned by this entry point
+    // and passed into the library stage (no process-wide log static).
+    let logger = CohortLogger::create(&args.out_prefix)?;
+    logger.info("Reference FASTA", &args.ref_fasta);
+    logger.info("Annotation GTF", &args.gtf);
+    logger.info("Inputs", &args.sample_list);
+    logger.info(
         "Threads",
         &(if args.threads > 0 {
             args.threads.to_string()
@@ -88,39 +87,27 @@ pub fn main() -> Result<()> {
     // Run status starts here. The 3+ GB human genome load is a multi-second
     // fixed cost with no internal progress surface, so stage INFO lines
     // bracket it instead of leaving a silent window at startup.
-    // let fasta_started = Instant::now();
-    cohort_log_info("Loading genome", "Building genome index...");
+    logger.info("Loading genome", "Building genome index...");
     let mut fasta = FastaReader::new();
     fasta.read_fasta(&args.ref_fasta)?;
-    // let total_bp: u64 = fasta
-    //     .chr_tcga_map
-    //     .values()
-    //     .map(|sequence| sequence.len() as u64)
-    //     .sum();
-    // log_stderr(
-    //     "Genome loaded",
-    //     &format!(
-    //         "{} chr / {} bp",
-    //         fasta.chr_tcga_map.len(),
-    //         total_bp
-    //     ),
-    // );
 
-    // let gtf_started = Instant::now();
-    cohort_log_info("Loading GTF", "Building GTF index...");
+    logger.info("Loading GTF", "Building GTF index...");
     let mut annotation = Annotation::new();
     annotation.read_gtf(&args.gtf)?;
 
-    let summary = run_ciri_assemble(CohortAssembleConfig {
-        samples,
-        out_prefix: &args.out_prefix,
-        reference: &fasta.chr_tcga_map,
-        annotation: Some(&annotation),
-        zarr_output: args.zarr,
-    })?;
-    // ciri-assemble keeps its logs stderr-only (no `<prefix>.log` yet), but
-    // the line format must stay identical to the single-sample `log_info`
-    // protocol: timestamp + padded label + message.
+    let summary = run_ciri_assemble(
+        CohortAssembleConfig {
+            samples,
+            out_prefix: &args.out_prefix,
+            reference: &fasta.chr_tcga_map,
+            annotation: Some(&annotation),
+            zarr_output: args.zarr,
+        },
+        &logger,
+    )?;
+    // Every `logger.info` line mirrors to `<prefix>.log` (opened above)
+    // while preserving the single-sample `log_info` format: timestamp +
+    // padded label + message.
     // --zarr swaps the three matrix TSVs for the single CSR store; the rest
     // of the output list is unchanged (user contract, 2026-12-01).
     let matrix_outputs = if args.zarr {
@@ -131,14 +118,14 @@ pub fn main() -> Result<()> {
             args.out_prefix, args.out_prefix, args.out_prefix
         )
     };
-    cohort_log_info(
+    logger.info(
         "Isoform output",
         &format!(
             "{}, {}.isoforms.gtf, {}.isoforms.all.fa, {}.isoforms.mature.fa, {}.bedpe, {}.switching.tsv",
             matrix_outputs, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix, args.out_prefix
         ),
     );
-    cohort_log_info(
+    logger.info(
         "Isoform summary",
         &format!(
             "Assembled {} isoforms ({:.1}% full-length) from {} circRNAs loci",
@@ -151,14 +138,14 @@ pub fn main() -> Result<()> {
             summary.circ_rnas,
         ),
     );
-    cohort_log_info(
+    logger.info(
         "Isoform summary",
         &format!(
             "Identified {} isoform switching events",
             summary.switching_circ_rnas
         ),
     );
-    cohort_log_info(
+    logger.info(
         "Total runtime",
         &format!("{:.1}s", run_started.elapsed().as_secs_f64()),
     );

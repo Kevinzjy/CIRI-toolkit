@@ -4,13 +4,12 @@
 //! Keeping it separate from `src/bin/ciri.rs` lets the binary remain a thin
 //! wrapper while the behaviorally sensitive logic stays testable in the library.
 
-use anyhow::{bail, Result};
-use chrono::Local;
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::process::Command;
@@ -22,9 +21,11 @@ use crate::ciri_as::{
     rebuild_major_isoforms_from_segments, run_ciri_as, AsConfig, IsoformRunSummary,
 };
 use crate::fasta::FastaReader;
+use crate::run_log::format_info_line;
 use crate::runtime::init_runtime;
 use crate::sam_bam::{
-    check_bam_sorting, detect_format, read_header_references, HeaderReference, InputFormat,
+    check_bam_sorting, check_sam_sorting, detect_format, read_header_references, HeaderReference,
+    InputFormat,
 };
 use crate::scan1::Scan1;
 use crate::scan2::Scan2;
@@ -33,7 +34,7 @@ use crate::utils::{
     bsj1_path_for_output, bsj2_path_for_output, bsj_path_for_output, fsj_path_for_output,
     log_path_for_output, parse_mem_str, perf_path_for_output, result_path_for_output,
     segments1_path_for_output, segments2_path_for_output, segments_non_bsj_path_for_output,
-    trace_path_for_output,
+    trace_path_for_output, StagedOutputFile, StagedPath,
 };
 
 const IGV_BSJ_COLOR: &str = "220,53,69";
@@ -135,8 +136,7 @@ struct Args {
 /// Logs are mirrored to stdout and to `<prefix>.log` so the user can inspect a
 /// durable run record after the process exits.
 fn log_info(log_writer: &mut BufWriter<File>, label: &str, msg: &str) -> Result<()> {
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{} [INFO] {:<18}: {}", now, label, msg);
+    let line = format_info_line(label, msg);
     println!("{}", line);
     writeln!(log_writer, "{}", line)?;
     log_writer.flush()?;
@@ -182,11 +182,11 @@ fn write_display_bsj(final_bsj: &str, bsj1_path: &str, bsj2_path: &str) -> Resul
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(final_bsj)?);
+    let mut writer = StagedOutputFile::create(final_bsj, 1024 * 1024)?;
     for (_, _, _, _, line) in rows {
         writeln!(writer, "{}", line)?;
     }
-    writer.flush()?;
+    writer.commit()?;
     Ok(())
 }
 
@@ -205,7 +205,7 @@ fn write_bsj_bedpe(out_prefix: &str, result_output: &str) -> Result<(String, usi
 fn write_bsj_bedpe_from_out(out_path: &str, bedpe_path: &str) -> Result<usize> {
     let file = File::open(out_path)?;
     let reader = BufReader::new(file);
-    let mut writer = BufWriter::with_capacity(1024 * 1024, File::create(bedpe_path)?);
+    let mut writer = StagedOutputFile::create(bedpe_path, 1024 * 1024)?;
     let mut rows = 0usize;
     for line_result in reader.lines() {
         let line = line_result?;
@@ -247,7 +247,7 @@ fn write_bsj_bedpe_from_out(out_path: &str, bedpe_path: &str) -> Result<usize> {
         )?;
         rows += 1;
     }
-    writer.flush()?;
+    writer.commit()?;
     Ok(rows)
 }
 
@@ -1069,10 +1069,10 @@ fn igv_segment_mapq(type_name: &str) -> u8 {
 /// output contract. The SAM temp is deleted after successful conversion so the
 /// indexed BAM is the durable high-performance IGV artifact.
 ///
-/// A failed conversion must not leave a half-written `.segments.bam` or the
-/// `.segments.sam.tmp` source behind: only a complete `.bam` + `.bai` pair is
-/// a valid review output, and leftover multi-GB temp files would confuse users
-/// debugging a failed run.
+/// Both `.segments.bam` and `.segments.bam.bai` are staged to sibling temp
+/// paths and published via `rename()` only after both `samtools view` and
+/// `samtools index` succeed. Dropping uncommitted guards on failure removes
+/// the temporary SAM/BAM/BAI files while preserving any prior completed pair.
 fn write_segments_bam_from_sorted_rows(
     rows: &[IgvSegmentRow],
     bam_path: &str,
@@ -1082,64 +1082,57 @@ fn write_segments_bam_from_sorted_rows(
     threads: usize,
 ) -> Result<()> {
     let samtools = require_samtools()?;
-    let sam_path = format!("{}.segments.sam.tmp", out_prefix);
-    write_segments_sam_from_sorted_rows(rows, &sam_path, reference_lengths, header_references)?;
+    let mut sam_writer =
+        StagedOutputFile::create(format!("{}.segments.sam", out_prefix), 4 * 1024 * 1024)?;
+    write_segments_sam_from_sorted_rows(
+        rows,
+        &mut sam_writer,
+        reference_lengths,
+        header_references,
+    )?;
+    // Close and flush the temporary SAM under a Drop guard; it is deleted
+    // right after `samtools view` succeeds (or earlier on error).
+    let staged_sam = sam_writer.finish_staged()?;
+    let staged_bam = StagedPath::for_external_output(bam_path);
+    let staged_bai = StagedPath::for_external_output(format!("{}.bai", bam_path));
     let view_threads = threads.max(1).to_string();
-    // Closure captures the temp/output paths by reference so both the spawn
-    // error and the non-zero exit paths share one cleanup implementation.
-    let remove_failed_outputs = || {
-        let _ = fs::remove_file(&sam_path);
-        let _ = fs::remove_file(bam_path);
-    };
-    let status = match Command::new(&samtools)
+    let status = Command::new(&samtools)
         .arg("view")
         .arg("-@")
         .arg(&view_threads)
         .arg("-b")
         .arg("-o")
-        .arg(bam_path)
-        .arg(&sam_path)
+        .arg(staged_bam.temp_path())
+        .arg(staged_sam.temp_path())
         .status()
-    {
-        Ok(status) => status,
-        Err(error) => {
-            remove_failed_outputs();
-            return Err(error.into());
-        }
-    };
+        .with_context(|| format!("failed to spawn samtools view for {}", bam_path))?;
     if !status.success() {
-        remove_failed_outputs();
         bail!("samtools view failed while creating {}", bam_path);
     }
-    let status = match Command::new(&samtools)
+    drop(staged_sam);
+    let status = Command::new(&samtools)
         .arg("index")
         .arg("-@")
         .arg(&view_threads)
-        .arg(bam_path)
+        .arg(staged_bam.temp_path())
+        .arg(staged_bai.temp_path())
         .status()
-    {
-        Ok(status) => status,
-        Err(error) => {
-            remove_failed_outputs();
-            return Err(error.into());
-        }
-    };
+        .with_context(|| format!("failed to spawn samtools index for {}.bai", bam_path))?;
     if !status.success() {
-        remove_failed_outputs();
         bail!("samtools index failed while creating {}.bai", bam_path);
     }
-    let _ = fs::remove_file(&sam_path);
+    staged_bam.commit()?;
+    staged_bai.commit()?;
     Ok(())
 }
 
 /// Writes sorted SAM records used as the conversion source for the review BAM.
-fn write_segments_sam_from_sorted_rows(
+fn write_segments_sam_from_sorted_rows<W: Write>(
     rows: &[IgvSegmentRow],
-    sam_path: &str,
+    writer: &mut W,
     reference_lengths: &HashMap<String, usize>,
     header_references: &[HeaderReference],
 ) -> Result<()> {
-    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, File::create(sam_path)?);
     writeln!(writer, "@HD\tVN:1.6\tSO:coordinate")?;
     for (chrom, len) in segments_bam_reference_list(rows, reference_lengths, header_references) {
         writeln!(writer, "@SQ\tSN:{}\tLN:{}", chrom, len)?;
@@ -1400,7 +1393,10 @@ pub fn main() -> Result<()> {
             check_bam_sorting(input_path)?;
             "BAM (queryname-sorted)"
         }
-        InputFormat::Sam => "SAM (text-based)",
+        InputFormat::Sam => {
+            check_sam_sorting(input_path)?;
+            "SAM (text-based)"
+        }
     };
     log_info(&mut log_writer, "Input format", format_str)?;
 
@@ -1425,7 +1421,6 @@ pub fn main() -> Result<()> {
                 &args.out_prefix,
                 &fasta.chr_tcga_map,
                 args.gtf.as_ref().map(|_| &annotation),
-                None,
             )?;
             log_info(
                 &mut log_writer,
@@ -1587,7 +1582,9 @@ pub fn main() -> Result<()> {
         &fasta.chr_tcga_map,
         &annotation,
     )?;
-    scan2.release_working_set();
+    // Summary has consumed `scan2.fsj_map`, so drop the remaining Scan2 state
+    // before the segments/isoforms phase starts.
+    drop(scan2);
 
     log_info(
         &mut log_writer,
@@ -1629,7 +1626,7 @@ pub fn main() -> Result<()> {
         return Ok(());
     }
     if summary.circ_count == 0 {
-        File::create(&bsj_output)?;
+        StagedOutputFile::create(&bsj_output, 8 * 1024)?.commit()?;
         let (bedpe_path, _bedpe_rows) = write_bsj_bedpe(&args.out_prefix, &result_output)?;
         log_info(&mut log_writer, "Output BEDPE file", &bedpe_path)?;
         log_info(
@@ -1680,7 +1677,6 @@ pub fn main() -> Result<()> {
         .map(String::as_str)
         .collect();
     let segment_summary_result = run_ciri_as(AsConfig {
-        input_path,
         circ_path: &result_output,
         bsj_path: Some(&bsj_output),
         segment_evidence_paths: vec![&segments1_output, &segments2_output],
@@ -1764,7 +1760,6 @@ pub fn main() -> Result<()> {
         &args.out_prefix,
         &fasta.chr_tcga_map,
         args.gtf.as_ref().map(|_| &annotation),
-        None,
     )?;
     log_info(
         &mut log_writer,
@@ -2086,5 +2081,87 @@ mod tests {
         assert!(line.contains("\t4M\t"));
         assert!(line.contains("\tNNNN\t"));
         assert!(!line.contains("\tcs:Z:"));
+    }
+
+    #[test]
+    fn write_segments_bam_stages_atomically_and_preserves_prior_on_failure() {
+        if find_samtools().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("sample");
+        let prefix_str = prefix.to_str().unwrap();
+        let bam_path = format!("{}.segments.bam", prefix_str);
+        let bai_path = format!("{}.bai", bam_path);
+
+        let mut ref_lengths = HashMap::new();
+        ref_lengths.insert("chr1".to_string(), 1000usize);
+        let header_refs = vec![HeaderReference {
+            name: "chr1".to_string(),
+            length: 1000,
+        }];
+        let valid_rows = vec![IgvSegmentRow {
+            chrom: "chr1".to_string(),
+            chrom_order: 0,
+            chrom_start: 10,
+            chrom_end: 20,
+            name: "read1|bsj|chr1:10|20|R1|part1".to_string(),
+            sam_line: Some(
+                "read1|bsj|chr1:10|20|R1|part1\t0\tchr1\t10\t60\t10M\t*\t0\t0\tACGTACGTAC\t*\tRG:Z:bsj\n"
+                    .to_string(),
+            ),
+        }];
+
+        write_segments_bam_from_sorted_rows(
+            &valid_rows,
+            &bam_path,
+            prefix_str,
+            &ref_lengths,
+            &header_refs,
+            1,
+        )
+        .unwrap();
+        let original_bam = std::fs::read(&bam_path).unwrap();
+        let original_bai = std::fs::read(&bai_path).unwrap();
+        assert!(!original_bam.is_empty());
+        assert!(!original_bai.is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // Unsorted rows cause `samtools index` to fail; prior BAM/BAI must stay
+        // intact with zero leftover staging files.
+        let unsorted_rows = vec![
+            IgvSegmentRow {
+                chrom: "chr1".to_string(),
+                chrom_order: 0,
+                chrom_start: 100,
+                chrom_end: 110,
+                name: "r2".to_string(),
+                sam_line: Some(
+                    "r2\t0\tchr1\t100\t60\t10M\t*\t0\t0\tACGTACGTAC\t*\tRG:Z:bsj\n".to_string(),
+                ),
+            },
+            IgvSegmentRow {
+                chrom: "chr1".to_string(),
+                chrom_order: 0,
+                chrom_start: 10,
+                chrom_end: 20,
+                name: "r1".to_string(),
+                sam_line: Some(
+                    "r1\t0\tchr1\t10\t60\t10M\t*\t0\t0\tACGTACGTAC\t*\tRG:Z:bsj\n".to_string(),
+                ),
+            },
+        ];
+        assert!(write_segments_bam_from_sorted_rows(
+            &unsorted_rows,
+            &bam_path,
+            prefix_str,
+            &ref_lengths,
+            &header_refs,
+            1,
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&bam_path).unwrap(), original_bam);
+        assert_eq!(std::fs::read(&bai_path).unwrap(), original_bai);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
